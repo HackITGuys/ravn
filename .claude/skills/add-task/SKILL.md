@@ -23,7 +23,6 @@ Answer these questions before writing the file:
 | Providers | Which sources, in display order. Start with `local_intel` for lookup tasks. Mark phase-2 or paid sources `optional: true`. A lookup task must not list a submit-only provider |
 | Verdict | `worst` (default; the most severe verdict wins), or `weighted` with a weight per provider |
 | Timeout | Default 15 s. Long-running submit tasks rely on the job mechanism (FR-ENG-07) |
-| Who may use it | Which teams in `teams.yaml`? Tasks that are paid, submit data or return personal data should not go to broad community teams |
 
 **Discord's limit is 25 subcommands under `/ravn`.** Count the existing tasks first. If the new task would exceed the limit, stop and raise it, because grouping commands needs a design decision (a new ADR).
 
@@ -34,7 +33,7 @@ Answer these questions before writing the file:
 
 ## 3. Access
 
-Add the task to the right `tasks:` lists in `config/teams.example.yaml`, and add it to `docs/configuration.md` if the examples there list tasks.
+Nothing to configure: every task is available to everyone who can use Ravn ([ADR-0006](../../../docs/adr/0006-open-access.md)). If the task uses a paid quota, submits data or returns personal data, say so in its row in `docs/commands.md`, so analysts know before they run it.
 
 ## 4. Documentation
 
@@ -66,6 +65,6 @@ uv run pytest -q
 ## Done when
 
 - [ ] `tasks/<name>.yaml` validates, and the task count is still 25 or fewer.
-- [ ] `teams.example.yaml`, `docs/commands.md` and the README (if v1) are updated.
+- [ ] `docs/commands.md` and the README (if v1) are updated.
 - [ ] Strings are extracted.
 - [ ] Tests pass.

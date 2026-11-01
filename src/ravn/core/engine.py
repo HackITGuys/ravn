@@ -1,16 +1,19 @@
-"""The task engine (docs/architecture.md §6). Every interface runs tasks through here."""
+"""The task engine (docs/architecture.md §6). Every interface runs tasks through here.
+
+There is no access control (ADR-0006): everyone who can reach Ravn may run every task and
+sees every finding, whatever its TLP. The query TLP still keeps sensitive questions away
+from services that publish what they are asked.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import time
 import uuid
-from collections import Counter
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from ravn.config import Settings
-from ravn.core.access import AccessPolicy, Team
 from ravn.core.ioc import extract_iocs, parse_ioc
 from ravn.core.models import Finding, IoC, IoCType, Request, TaskResult, Verdict
 from ravn.core.stores import ResultStore
@@ -45,7 +48,7 @@ EXTRACT_CONCURRENCY = 3
 
 
 class TaskRefusedError(Exception):
-    """The request is not allowed. `msgid` is an English message for the user."""
+    """The request cannot run (unknown task, OPSEC). `msgid` is an English message for the user."""
 
     def __init__(self, msgid: str, reason: str, **params: str) -> None:
         super().__init__(msgid)
@@ -59,39 +62,14 @@ class Prepared:
     task: TaskDef
     ioc: IoC
     request: Request
-    team: Team | None
 
 
-@dataclass
-class TLPOutcome:
-    visible: list[Finding] = field(default_factory=list)
-    private: list[Finding] = field(default_factory=list)
-    withheld: dict[TLP, int] = field(default_factory=dict)
+def result_tlp(findings: Iterable[Finding]) -> TLP:
+    """The label of the whole result: the most restrictive TLP among findings with data.
 
-
-def apply_tlp(findings: Iterable[Finding], team: Team | None) -> TLPOutcome:
-    """THE single TLP enforcement point (FR-TLP-03, FR-TLP-07).
-
-    Findings at or below the team's ceiling are visible. Above it they go privately to the
-    requester when the team allows that, and are otherwise withheld (only counted).
-    Without a team (DMs, unmatched channels) the ceiling is CLEAR.
-
-    Rows without data (not found, skipped, error, timeout) carry no source information, so
-    they are always visible: counting them as "withheld" would suggest data that is not there.
+    An empty "no data" row carries no source information, so its TLP does not count.
     """
-    ceiling = team.max_tlp if team else TLP.CLEAR
-    private_allowed = bool(team and team.ephemeral_above_ceiling)
-    outcome = TLPOutcome()
-    withheld: Counter[TLP] = Counter()
-    for finding in findings:
-        if finding.status != "ok" or finding.tlp <= ceiling:
-            outcome.visible.append(finding)
-        elif private_allowed:
-            outcome.private.append(finding)
-        else:
-            withheld[finding.tlp] += 1
-    outcome.withheld = dict(withheld)
-    return outcome
+    return TLP.most_restrictive((f.tlp for f in findings if f.status == "ok"), TLP.CLEAR)
 
 
 def aggregate_verdict(findings: Iterable[Finding], config: VerdictConfig) -> Verdict:
@@ -123,7 +101,7 @@ class ExtractResult:
     skipped: int
     """IoCs beyond RAVN_EXTRACT_MAX_IOCS."""
     unsupported: list[IoC]
-    """IoCs for which this team has no matching task."""
+    """IoCs for which there is no lookup task (e.g. phase-2 types)."""
 
 
 class Engine:
@@ -132,41 +110,29 @@ class Engine:
         settings: Settings,
         tasks: Mapping[str, TaskDef],
         providers: Mapping[str, BaseProvider],
-        policy: AccessPolicy,
         results: ResultStore,
     ) -> None:
         self.settings = settings
         self.tasks = dict(tasks)
         self.providers = dict(providers)
-        self.policy = policy
         self.results = results
 
-    # --- access
+    def known(self, name: str) -> bool:
+        return name in self.tasks or name in SYSTEM_COMMANDS
 
-    def allowed(self, team: Team | None, name: str) -> bool:
-        known = name in self.tasks or name in SYSTEM_COMMANDS
-        return known and self.policy.allowed(team, name)
-
-    def tasks_for(self, team: Team | None) -> list[TaskDef]:
-        return [task for task in self.tasks.values() if self.policy.allowed(team, task.name)]
-
-    def query_tlp(self, team: Team | None, requested: str | None) -> TLP:
+    def query_tlp(self, requested: str | None) -> TLP:
+        """The TLP of a question: the requested label, else RAVN_DEFAULT_QUERY_TLP."""
         if requested:
             return TLP.parse(requested)
-        if team and team.default_query_tlp:
-            return team.default_query_tlp
         return self.settings.default_query_tlp
 
     # --- running tasks
 
     def prepare(self, request: Request, raw_value: str) -> Prepared:
-        """Check access, OPSEC and input before any work starts (raises on refusal)."""
+        """Check OPSEC and input before any work starts (raises on refusal)."""
         task = self.tasks.get(request.task)
-        team = self.policy.team(request.team)
         if task is None:
             raise self._refuse(N_("Unknown command."), "unknown")
-        if not self.policy.allowed(team, task.name):
-            raise self._refuse(N_("This command is not available here."), "access")
         if task.kind == "submit" and request.query_tlp >= SUBMIT_BLOCKED_FROM:
             raise self._refuse(
                 N_("Queries labelled {tlp} or higher are never submitted to other services."),
@@ -174,7 +140,7 @@ class Engine:
                 tlp=SUBMIT_BLOCKED_FROM.label,
             )
         ioc = parse_ioc(raw_value, task.accepts)
-        return Prepared(task=task, ioc=ioc, request=request, team=team)
+        return Prepared(task=task, ioc=ioc, request=request)
 
     async def run(self, request: Request, raw_value: str) -> TaskResult:
         return await self.execute(self.prepare(request, raw_value))
@@ -183,20 +149,14 @@ class Engine:
         task, ioc, request = prepared.task, prepared.ioc, prepared.request
         started, clock = utcnow(), time.monotonic()
         findings = await self._fan_out(prepared)
-        outcome = apply_tlp(findings, prepared.team)
         result = TaskResult(
             id=str(uuid.uuid7()),
             task=task.name,
             ioc=ioc,
             request=request,
-            findings=outcome.visible,
-            private_findings=outcome.private,
-            withheld=outcome.withheld,
-            verdict=aggregate_verdict(outcome.visible, task.verdict),
-            # Only findings with data count: an empty "no data" row carries no information.
-            tlp=TLP.most_restrictive(
-                (f.tlp for f in outcome.visible if f.status == "ok"), TLP.CLEAR
-            ),
+            findings=findings,
+            verdict=aggregate_verdict(findings, task.verdict),
+            tlp=result_tlp(findings),
             started_at=started,
             finished_at=utcnow(),
         )
@@ -211,7 +171,6 @@ class Engine:
                 "guild": context.guild_id,
                 "channel": context.channel_id,
                 "user": request.user_id,
-                "team": request.team,
                 "task": task.name,
                 "ioc_type": ioc.type.value,
                 "verdict": result.verdict.value,
@@ -266,23 +225,19 @@ class Engine:
 
     async def extract(self, request: Request, text: str) -> ExtractResult:
         """Find every IoC in a text and run the matching lookup task for each (FR-IOC-05)."""
-        team = self.policy.team(request.team)
-        if not self.policy.allowed(team, "extract"):
-            raise self._refuse(N_("This command is not available here."), "access")
         iocs, skipped = extract_iocs(text, self.settings.extract_max_iocs)
         prepared: list[Prepared] = []
         unsupported: list[IoC] = []
         for ioc in iocs:
             name = EXTRACT_TASKS.get(ioc.type)
             task = self.tasks.get(name) if name else None
-            if task is None or task.kind != "lookup" or not self.policy.allowed(team, task.name):
+            if task is None or task.kind != "lookup":
                 unsupported.append(ioc)
                 continue
             prepared.append(
                 Prepared(
                     task=task,
                     ioc=ioc,
-                    team=team,
                     request=request.model_copy(update={"task": task.name}),
                 )
             )

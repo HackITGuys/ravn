@@ -32,18 +32,8 @@ class _StubProvider(BaseProvider):
 
 
 @pytest.fixture
-def services(
-    tmp_path: Path, settings_factory: Callable[..., Settings], monkeypatch: pytest.MonkeyPatch
-) -> Services:
-    config = tmp_path / "config"
-    config.mkdir()
-    (config / "teams.yaml").write_text(
-        "teams:\n  - name: api\n    match: {api_token_env: RAVN_TOKEN_TEST}\n"
-        "    tasks: [ip, export]\n    max_tlp: green\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("RAVN_TOKEN_TEST", TOKEN)
-    built = build_services(settings_factory(config_dir=config), database=":memory:")
+def services(settings_factory: Callable[..., Settings]) -> Services:
+    built = build_services(settings_factory(api_token=TOKEN), database=":memory:")
     stub = _StubProvider(built.settings, built.http)
     built.engine.providers = {"abuseipdb": stub}
     return built
@@ -61,7 +51,8 @@ async def test_health_and_auth(services: Services) -> None:
         bad = await client.get("/v1/tasks", headers={"Authorization": "Bearer nope"})
         assert bad.status_code == 401
         ok = await client.get("/v1/tasks", headers={"Authorization": f"Bearer {TOKEN}"})
-        assert [t["name"] for t in ok.json()] == ["ip"]
+        names = {t["name"] for t in ok.json()}
+        assert {"ip", "hash", "cve", "misp"} <= names  # every task, no filter
         assert (await client.get("/metrics")).status_code == 404  # off by default
 
 
@@ -71,13 +62,28 @@ async def test_run_task_and_export(services: Services) -> None:
         response = await client.post("/v1/tasks/ip", json={"value": "8.8.8.8"}, headers=auth)
         assert response.status_code == 200
         body = response.json()
-        assert body["verdict"] == "malicious" and body["request"]["team"] == "api"
+        assert body["verdict"] == "malicious" and "team" not in body["request"]
         stix = await client.get(f"/v1/results/{body['id']}/stix", headers=auth)
         assert stix.status_code == 200 and stix.json()["type"] == "bundle"
-        refused = await client.post("/v1/tasks/hash", json={"value": "a" * 64}, headers=auth)
-        assert refused.status_code == 403
+        unknown = await client.post("/v1/tasks/nosuch", json={"value": "x"}, headers=auth)
+        assert unknown.status_code == 403
         invalid = await client.post("/v1/tasks/ip", json={"value": "10.0.0.1"}, headers=auth)
         assert invalid.status_code == 422
+
+
+async def test_api_without_a_token_refuses_every_call(
+    settings_factory: Callable[..., Settings],
+) -> None:
+    """FR-ACC-08: without RAVN_API_TOKEN there is no API access at all (fail closed)."""
+    built = build_services(settings_factory(), database=":memory:")
+    try:
+        async with _client(create_app(built)) as client:
+            assert (await client.get("/healthz")).status_code == 200
+            assert (await client.get("/v1/tasks")).status_code == 401
+            response = await client.get("/v1/tasks", headers={"Authorization": "Bearer x"})
+            assert response.status_code == 401
+    finally:
+        await built.aclose()
 
 
 async def test_metrics_can_be_enabled(services: Services) -> None:
@@ -88,25 +94,15 @@ async def test_metrics_can_be_enabled(services: Services) -> None:
 
 
 def test_check_config_with_examples(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    shutil.copy(REPO / "config" / "teams.example.yaml", tmp_path / "teams.yaml")
     shutil.copy(REPO / "config" / "feeds.example.yaml", tmp_path / "feeds.yaml")
     monkeypatch.setenv("RAVN_CONFIG_DIR", str(tmp_path))
     result = CliRunner().invoke(main, ["check-config"])
     assert result.exit_code == 0, result.output
-    assert "7 tasks, 2 teams, 4 feeds" in result.output
-
-
-def test_check_config_reports_unknown_team_tasks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (tmp_path / "teams.yaml").write_text(
-        "teams:\n  - name: x\n    match: {discord: {guild_ids: ['1']}}\n"
-        "    tasks: [nosuch]\n    max_tlp: green\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("RAVN_CONFIG_DIR", str(tmp_path))
+    assert "7 tasks, 4 feeds" in result.output
+    assert "RAVN_API_TOKEN is not set" in result.output
+    monkeypatch.setenv("RAVN_API_TOKEN", TOKEN)
     result = CliRunner().invoke(main, ["check-config"])
-    assert result.exit_code != 0 and "nosuch" in result.output
+    assert result.exit_code == 0 and "RAVN_API_TOKEN" not in result.output
 
 
 def test_i18n_check_passes() -> None:

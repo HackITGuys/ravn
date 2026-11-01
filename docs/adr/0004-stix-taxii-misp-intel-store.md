@@ -1,6 +1,6 @@
 # ADR-0004: STIX, TAXII and MISP support with a local intel store
 
-- **Status:** Accepted; the MISP client choice is amended by [ADR-0005](0005-misp-over-rest.md)
+- **Status:** Accepted; the MISP client choice is amended by [ADR-0005](0005-misp-over-rest.md), and the "team ceiling" consequence is superseded by [ADR-0006](0006-open-access.md)
 - **Date:** 2026-10-31
 
 ## Context

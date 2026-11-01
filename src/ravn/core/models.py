@@ -66,7 +66,7 @@ class Fact(BaseModel):
     """True only when `value` is one of Ravn's own msgids (e.g. "yes"), never for source data."""
 
 
-FindingStatus = Literal["ok", "not_found", "error", "timeout", "skipped", "withheld"]
+FindingStatus = Literal["ok", "not_found", "error", "timeout", "skipped"]
 
 
 class Finding(BaseModel):
@@ -91,8 +91,6 @@ class Finding(BaseModel):
 class PlatformContext(BaseModel):
     guild_id: str | None = None
     channel_id: str | None = None
-    parent_channel_id: str | None = None
-    """Set for threads and forum posts: access is matched on this, not on `channel_id`."""
     is_dm: bool = False
 
 
@@ -100,7 +98,6 @@ class Request(BaseModel):
     platform: Literal["discord", "api", "mcp", "cli"]
     context: PlatformContext = PlatformContext()
     user_id: str
-    team: str | None
     locale: str = "en"
     task: str
     args: dict[str, str] = {}
@@ -114,13 +111,9 @@ class TaskResult(BaseModel):
     ioc: IoC
     request: Request
     findings: list[Finding]
-    """Findings at or below the team's TLP ceiling."""
-    private_findings: list[Finding] = []
-    """Findings above the ceiling, for the requester only (team `ephemeral_above_ceiling`)."""
-    withheld: dict[TLP, int] = {}
-    """Count of findings withheld by the TLP ceiling, per label."""
+    """Every finding, whatever its TLP (ADR-0006: no output ceiling)."""
     verdict: Verdict
     tlp: TLP
-    """Highest TLP among `findings`."""
+    """Highest TLP among the findings with data: how the whole result may be shared."""
     started_at: datetime
     finished_at: datetime

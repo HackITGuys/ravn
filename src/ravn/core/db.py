@@ -17,7 +17,6 @@ CREATE TABLE IF NOT EXISTS cache (
 );
 CREATE TABLE IF NOT EXISTS results (
     id TEXT PRIMARY KEY,
-    team TEXT,
     platform TEXT NOT NULL,
     channel_id TEXT,
     user_id TEXT NOT NULL,

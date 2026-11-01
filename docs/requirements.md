@@ -17,7 +17,6 @@ Everything marked **Must** is implemented, except where this table says otherwis
 | FR-OUT-05 (threads) | Not implemented. `extract` posts one summary message |
 | FR-INT-05 (MISP add) | Search done; adding events and sightings is phase 2 |
 | FR-INT-07 (MISP↔STIX via misp-stix) | Not implemented. `export` writes native MISP and STIX ([ADR-0005](adr/0005-misp-over-rest.md)) |
-| FR-ACC-07 (reload on SIGHUP) | Not implemented: restart to reload `teams.yaml` |
 
 ## Functional requirements
 
@@ -27,8 +26,8 @@ Everything marked **Must** is implemented, except where this table says otherwis
 |---|---|---|---|
 | FR-IF-01 | Discord slash commands under one `/ravn` group | Every task in [commands.md](commands.md) is registered as a `/ravn` subcommand. Registration needs no privileged gateway intents | Must |
 | FR-IF-02 | Discord message context-menu command "Ravn: extract & enrich" | Right-clicking a message → Apps → "Ravn: extract & enrich" behaves like `/ravn extract` on that message's text | Must |
-| FR-IF-03 | REST API | `POST /v1/tasks/{task}` runs any task the caller's token allows. `GET /v1/tasks` lists them. OpenAPI is served at `/openapi.json` | Must |
-| FR-IF-04 | MCP server | One MCP tool per task. Served over Streamable HTTP at `/mcp` (bearer token) and over stdio (`ravn mcp --stdio`). Team rules apply. Data from sources is returned in a labelled `untrusted_data` field | Should |
+| FR-IF-03 | REST API | `POST /v1/tasks/{task}` runs any task for a caller with the `RAVN_API_TOKEN` bearer token. `GET /v1/tasks` lists them. OpenAPI is served at `/openapi.json` | Must |
+| FR-IF-04 | MCP server | One MCP tool per task. Served over Streamable HTTP at `/mcp` (the same bearer token as the REST API) and over stdio (`ravn mcp --stdio`). Data from sources is returned in a labelled `untrusted_data` field | Should |
 | FR-IF-05 | CLI | `ravn lookup <task> <value>` prints a text summary, or JSON with `--json`. The other subcommands are listed in [architecture.md §2](architecture.md#2-runtime-model) | Must |
 | FR-IF-06 | One engine for all interfaces | Adapters contain no task logic. The same input gives the same `TaskResult` through every interface | Must |
 
@@ -68,17 +67,20 @@ Everything marked **Must** is implemented, except where this table says otherwis
 | FR-OUT-05 | Threads | `extract` and long-running jobs post their results in a thread under the reply | Should |
 | FR-OUT-06 | Export | `export` returns the user's latest result in the channel, or a result by ID, as a STIX 2.1 bundle or a MISP event, as a file | Must |
 
-### FR-ACC: Access control
+### FR-ACC: Access
+
+Ravn has no access control of its own ([ADR-0006](adr/0006-open-access.md)). Who can use it is decided by the platform (for Discord: server membership and the app's integration permissions) and by `RAVN_API_TOKEN` for the REST API.
 
 | ID | Requirement | Acceptance criteria | Priority |
 |---|---|---|---|
-| FR-ACC-01 | Team definitions | `teams.yaml` defines teams with `match` (Discord `guild_ids` / `channel_ids`, `api_token_env`), `tasks` and `max_tlp` | Must |
-| FR-ACC-02 | Most specific match | A channel match beats a guild match. Ties go to the first team in the file | Must |
-| FR-ACC-03 | Threads use their parent | Threads and forum posts are matched by their parent channel ID | Must |
-| FR-ACC-04 | Unmatched contexts | DMs and unmatched channels can only run `help` and `language` | Must |
-| FR-ACC-05 | Refusal | A task the team may not use is not run. The user gets a localised ephemeral "not available here" | Must |
-| FR-ACC-06 | Invocation log | Each invocation is logged at NOTICE with platform, guild, channel, user ID, team, task and IoC type. The IoC value is logged only at INFO | Must |
-| FR-ACC-07 | Reload | `teams.yaml` is reloaded on `SIGHUP` without a restart | Could |
+| FR-ACC-01 | Team definitions | Withdrawn by [ADR-0006](adr/0006-open-access.md) | — |
+| FR-ACC-02 | Most specific match | Withdrawn by ADR-0006 | — |
+| FR-ACC-03 | Threads use their parent | Withdrawn by ADR-0006 | — |
+| FR-ACC-04 | Unmatched contexts | Withdrawn by ADR-0006 | — |
+| FR-ACC-05 | Refusal | Withdrawn by ADR-0006 | — |
+| FR-ACC-06 | Invocation log | Each invocation is logged at NOTICE with platform, guild, channel, user ID, task and IoC type. The IoC value is logged only at INFO | Must |
+| FR-ACC-07 | Reload | Withdrawn by ADR-0006 (there is no `teams.yaml` to reload) | — |
+| FR-ACC-08 | Open access | Everyone who can use Ravn may run every task, in any channel, thread or DM, and sees every finding whatever its TLP. Stored results can be opened by anyone with their ID. The REST API accepts only the bearer token in `RAVN_API_TOKEN`, compared in constant time, and refuses every `/v1` call when it is not set | Must |
 
 ### FR-TLP: Traffic Light Protocol
 
@@ -88,11 +90,11 @@ What TLP is and how Ravn uses it: [architecture.md §9](architecture.md#9-traffi
 |---|---|---|---|
 | FR-TLP-01 | TLP model | TLP 2.0 labels ordered CLEAR < GREEN < AMBER < AMBER+STRICT < RED. TLP 1.0 WHITE is read as CLEAR | Must |
 | FR-TLP-02 | Every result is labelled | Every `Finding` and every stored indicator has a TLP. Sources use the default in [providers.md](providers.md) unless `RAVN_<PROVIDER>_TLP` overrides it. Imported data keeps its own marking, and the most restrictive one applies when there are several | Must |
-| FR-TLP-03 | Output ceiling | Findings with data above the team's `max_tlp` are withheld with a note giving their count and TLP. With `ephemeral_above_ceiling: true` they go to the requester ephemerally. Rows without data are never counted as withheld | Must |
-| FR-TLP-04 | Query TLP | Every task has an optional `tlp` option. The default is the team's `default_query_tlp`, else `RAVN_DEFAULT_QUERY_TLP`. At AMBER or higher, submit tasks are refused and `discloses_query` providers are skipped | Must |
-| FR-TLP-05 | Result label | Each result shows the highest TLP among the findings actually displayed | Must |
-| FR-TLP-06 | TLP on export | STIX exports carry TLP marking-definitions. MISP exports carry `tlp:*` tags. Exports never include findings above the team ceiling | Must |
-| FR-TLP-07 | Single enforcement point | TLP filtering happens in one engine function, covered by a decision-matrix test (finding TLP × team ceiling × ephemeral flag × query TLP × task kind) | Must |
+| FR-TLP-03 | Output ceiling | Withdrawn by [ADR-0006](adr/0006-open-access.md): every finding is shown, whatever its TLP | — |
+| FR-TLP-04 | Query TLP | Every task has an optional `tlp` option. The default is `RAVN_DEFAULT_QUERY_TLP`. At AMBER or higher, submit tasks are refused and `discloses_query` providers are skipped | Must |
+| FR-TLP-05 | Result label | Each result shows the most restrictive TLP among its findings with data. Rows without data do not count | Must |
+| FR-TLP-06 | TLP on export | STIX exports carry TLP marking-definitions. MISP exports carry `tlp:*` tags | Must |
+| FR-TLP-07 | Single enforcement point | Withdrawn by ADR-0006: there is no TLP filtering left to enforce | — |
 
 ### FR-INT: Threat-intel formats
 

@@ -1,6 +1,6 @@
 ---
 name: test-engineer
-description: Writes and extends Ravn's pytest test suite, using pytest-asyncio and respx with sanitised recorded fixtures, and never touching live APIs. Covers provider failure modes, the engine, the team-access and TLP decision matrices, IoC refang/defang/validation, STIX/MISP round-trips, output safety and i18n. Use after adding or changing a provider, task, adapter or core module, or to close coverage gaps.
+description: Writes and extends Ravn's pytest test suite, using pytest-asyncio and respx with sanitised recorded fixtures, and never touching live APIs. Covers provider failure modes, the engine, open access, TLP labels and query OPSEC, IoC refang/defang/validation, STIX/MISP round-trips, output safety and i18n. Use after adding or changing a provider, task, adapter or core module, or to close coverage gaps.
 tools: Read, Edit, Write, Glob, Grep, Bash
 ---
 
@@ -25,7 +25,7 @@ You write tests for **Ravn**, HackITGuys' threat-intelligence bot (Python 3.14).
 
 - Layout mirrors `src/ravn/`: `tests/core/`, `tests/intel/`, `tests/providers/`, `tests/adapters/`.
 - File names are `test_<module>.py`, test names are `test_<behaviour>`. One behaviour per test, and `@pytest.mark.parametrize` for tables.
-- Put the requirement IDs a test proves in its docstring: `"""FR-TLP-03: findings above the ceiling are withheld."""`.
+- Put the requirement IDs a test proves in its docstring: `"""FR-TLP-05: the result label ignores rows without data."""`.
 - pytest-asyncio runs in `asyncio_mode = "auto"`, so async tests need no decorator.
 - Shared fixtures are in `tests/conftest.py`: `settings_factory`, `settings`, `db`, `store`, `http_client`, `make_provider(cls, **settings)` and `fixture_json(provider, case)`. Reuse them; don't duplicate.
 - Every HTTP provider must be listed in `HTTP_CASES` in `tests/providers/test_providers.py`. That gives it the shared failure-mode tests.
@@ -51,15 +51,13 @@ You write tests for **Ravn**, HackITGuys' threat-intelligence bot (Python 3.14).
    - `local_intel` is consulted first.
    - Cache hit and miss, and the cache key does not include the user.
    - The circuit breaker opens and closes.
-3. **Access (team level).**
-   - A channel match beats a guild match; ties go to the first team.
-   - A thread resolves to its parent channel.
-   - DMs and unmatched channels get only `help` and `language`.
-   - API token → team, compared in constant time.
-   - Refusal is ephemeral (FR-ACC-*).
-4. **TLP decision matrix (FR-TLP-07).** Parametrise over:
-   - finding TLP × team `max_tlp` × `ephemeral_above_ceiling` × query TLP × task kind × `discloses_query`
-   - the expected outcome: shown, withheld with a note, ephemeral, skipped or refused
+3. **Open access (FR-ACC-08, ADR-0006).**
+   - Every task runs for every request, whatever the context (channel, thread, DM).
+   - Every finding is returned whatever its TLP, TLP:RED included. Nothing is withheld.
+   - The REST API refuses every `/v1` call when `RAVN_API_TOKEN` is not set or the token is wrong.
+4. **TLP labels and query OPSEC (FR-TLP-02/04/05).** Parametrise over:
+   - finding TLP × finding status: the result label is the most restrictive TLP among the findings with data
+   - query TLP × task kind × `discloses_query`: the expected outcome is run, skipped or refused
 
    Also cover the TLP 1.0 WHITE→CLEAR mapping and the most-restrictive-marking rule.
 5. **IoC handling.**

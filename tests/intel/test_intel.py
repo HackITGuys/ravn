@@ -168,7 +168,7 @@ def _result(ioc: IoC, verdict: Verdict = Verdict.MALICIOUS) -> TaskResult:
         tlp=TLP.GREEN,
         fetched_at="2026-10-31T12:00:00Z",
     )  # type: ignore[arg-type]
-    request = Request(platform="cli", context=PlatformContext(), user_id="u", team="t", task="ip")
+    request = Request(platform="cli", context=PlatformContext(), user_id="u", task="ip")
     return TaskResult(
         id="0190",
         task="ip",

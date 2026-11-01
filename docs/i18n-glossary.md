@@ -39,10 +39,8 @@ Preferred translations. Cells marked "—" are still open; the translator fills 
 | unknown | — | — | Verdict |
 | indicator of compromise (IoC) | — | — | Keep "IoC" as the abbreviation |
 | threat intelligence | — | — | |
-| withheld (result withheld) | — | — | TLP ceiling notice |
 | not configured | — | — | Provider status |
 | feed | — | — | Intel feed |
-| team | — | — | Access-control team |
 
 ## Style
 

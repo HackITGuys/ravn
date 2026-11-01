@@ -1,6 +1,6 @@
 # ADR-0002: Team-level access control and TLP enforcement
 
-- **Status:** Accepted
+- **Status:** Superseded by [ADR-0006](0006-open-access.md)
 - **Date:** 2026-10-31
 
 ## Context

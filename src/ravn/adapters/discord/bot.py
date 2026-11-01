@@ -1,8 +1,9 @@
 """The Discord bot: `/ravn` slash commands, a message context menu and result buttons.
 
-No privileged intents are used. Access is resolved per interaction from the server/channel
-(threads use their parent channel). Refusals and input errors are answered ephemerally
-before anything is deferred, so they are never shown to the channel.
+No privileged intents are used. Everyone who can use the bot may run every command
+(ADR-0006); limit who can use it with Discord's own settings (docs/platform.md). Refusals
+and input errors are answered ephemerally before anything is deferred, so they are never
+shown to the channel.
 """
 
 from __future__ import annotations
@@ -17,7 +18,6 @@ from discord.app_commands import locale_str
 
 from ravn.adapters.discord import render as embeds
 from ravn.adapters.discord.translator import RavnTranslator
-from ravn.core.access import Team
 from ravn.core.engine import ExtractResult, TaskRefusedError
 from ravn.core.ioc import IoCError
 from ravn.core.models import PlatformContext, Request, TaskResult
@@ -48,7 +48,10 @@ TLP_CHOICES = [app_commands.Choice(name=t.label, value=t.value) for t in TLP]
 LANGUAGE_NAMES = {"en": "English", "nb": "Norsk bokmål", "es": "Español"}
 
 _TASK_HELP = NP_("discord:option-description", "The indicator to look up")
-_TLP_HELP = NP_("discord:option-description", "TLP label of your question (default: the team's)")
+_TLP_HELP = NP_(
+    "discord:option-description",
+    "TLP label of your question (AMBER+ keeps it from services that publish queries)",
+)
 
 
 class ResultButton(
@@ -92,12 +95,9 @@ def result_view(result: TaskResult, tr: Translator) -> discord.ui.View:
 
 
 def platform_context(interaction: discord.Interaction[Any]) -> PlatformContext:
-    channel = interaction.channel
-    parent = channel.parent_id if isinstance(channel, discord.Thread) else None
     return PlatformContext(
         guild_id=str(interaction.guild_id) if interaction.guild_id else None,
         channel_id=str(interaction.channel_id) if interaction.channel_id else None,
-        parent_channel_id=str(parent) if parent else None,
         is_dm=interaction.guild_id is None,
     )
 
@@ -108,7 +108,7 @@ type Handler = Callable[[discord.Interaction[Any]], Awaitable[None]]
 class RavnBot(discord.Client):
     def __init__(self, services: Services) -> None:
         intents = discord.Intents.none()
-        intents.guilds = True  # not privileged; needed to know thread parents
+        intents.guilds = True  # not privileged; discord.py relies on it for its channel cache
         super().__init__(intents=intents, allowed_mentions=NONE)
         self.services = services
         self.tree = app_commands.CommandTree(self)
@@ -240,7 +240,7 @@ class RavnBot(discord.Client):
         specs: list[tuple[str, str, Any]] = [
             (
                 "help",
-                NP_("discord:command-description", "What Ravn can do in this channel"),
+                NP_("discord:command-description", "What Ravn can do"),
                 help_cmd,
             ),
             (
@@ -294,15 +294,6 @@ class RavnBot(discord.Client):
 
     # --- shared request handling
 
-    def team_for(self, context: PlatformContext) -> Team | None:
-        if context.is_dm:
-            return None  # DMs never match a team (FR-ACC-04)
-        return self.services.policy.resolve_discord(
-            guild_id=context.guild_id,
-            channel_id=context.channel_id,
-            parent_channel_id=context.parent_channel_id,
-        )
-
     async def locale_for(self, interaction: discord.Interaction[Any]) -> str:
         choice = await self.services.prefs.get_locale(PLATFORM, str(interaction.user.id))
         return resolve_locale(
@@ -312,15 +303,8 @@ class RavnBot(discord.Client):
     async def guarded(
         self, interaction: discord.Interaction[Any], handler: Handler, *, task: str | None = None
     ) -> None:
-        """Access check for a system command, then run it with error handling."""
+        """Run a system command with error handling."""
         tr = get_translator(await self.locale_for(interaction))
-        if task is not None:
-            team = self.team_for(platform_context(interaction))
-            if not self.services.engine.allowed(team, task):
-                await self._reply(
-                    interaction, tr.gettext(N_("This command is not available here."))
-                )
-                return
         try:
             await handler(interaction)
         except Exception:
@@ -342,7 +326,6 @@ class RavnBot(discord.Client):
         self,
         interaction: discord.Interaction[Any],
         task: str,
-        team: Team | None,
         locale: str,
         query_tlp: TLP,
         args: dict[str, str] | None = None,
@@ -351,7 +334,6 @@ class RavnBot(discord.Client):
             platform=PLATFORM,
             context=platform_context(interaction),
             user_id=str(interaction.user.id),
-            team=team.name if team else None,
             locale=locale,
             task=task,
             args=args or {},
@@ -366,10 +348,9 @@ class RavnBot(discord.Client):
         engine = self.services.engine
         locale = await self.locale_for(interaction)
         tr = get_translator(locale)
-        team = self.team_for(platform_context(interaction))
         try:
             request = self._request(
-                interaction, task, team, locale, engine.query_tlp(team, tlp), {"value": value}
+                interaction, task, locale, engine.query_tlp(tlp), {"value": value}
             )
             prepared = engine.prepare(request, value)  # refusals and bad input: ephemeral
         except (TaskRefusedError, IoCError) as exc:
@@ -389,28 +370,21 @@ class RavnBot(discord.Client):
     ) -> None:
         embed, truncated = embeds.result_embed(result, tr)
         files = (
-            [embeds.json_file(embeds.public_json(result), f"ravn-{result.id}.json")]
+            [embeds.json_file(embeds.result_json(result), f"ravn-{result.id}.json")]
             if truncated
             else []
         )
         await interaction.followup.send(
             embed=embed, view=result_view(result, tr), files=files, allowed_mentions=NONE
         )
-        if result.private_findings:
-            await interaction.followup.send(
-                embed=embeds.private_embed(result, tr), ephemeral=True, allowed_mentions=NONE
-            )
 
     async def handle_button(
         self, interaction: discord.Interaction[Any], action: str, result_id: str
     ) -> None:
         tr = get_translator(await self.locale_for(interaction))
-        team = self.team_for(platform_context(interaction))
-        result = await self.services.results.get(result_id, team=team.name if team else None)
+        result = await self.services.results.get(result_id)
         if result is None:
-            await self._reply(
-                interaction, tr.gettext(N_("This result is no longer available here."))
-            )
+            await self._reply(interaction, tr.gettext(N_("This result is no longer available.")))
             return
         if action == "lang":
             embed, _ = embeds.result_embed(result, tr)
@@ -419,7 +393,7 @@ class RavnBot(discord.Client):
             )
         elif action == "json":
             await interaction.response.send_message(
-                file=embeds.json_file(embeds.public_json(result), f"ravn-{result.id}.json"),
+                file=embeds.json_file(embeds.result_json(result), f"ravn-{result.id}.json"),
                 ephemeral=True,
             )
         else:
@@ -432,9 +406,7 @@ class RavnBot(discord.Client):
 
     async def handle_help(self, interaction: discord.Interaction[Any], task: str | None) -> None:
         tr = get_translator(await self.locale_for(interaction))
-        team = self.team_for(platform_context(interaction))
-        engine = self.services.engine
-        tasks = {t.name: t for t in engine.tasks_for(team)}
+        tasks = self.services.engine.tasks
         if task and task in tasks:
             t = tasks[task]
             accepts = ", ".join(a.value for a in t.accepts)
@@ -447,16 +419,8 @@ class RavnBot(discord.Client):
                 f"**/ravn {t.name}** — {tr.pgettext(CTX_COMMAND_DESCRIPTION, t.description)}"
                 for t in tasks.values()
             ]
-            system = [
-                name
-                for name in ("extract", "export", "import", "feeds", "status")
-                if engine.allowed(team, name)
-            ]
-            if system:
-                lines.append("**/ravn** " + " · ".join(system))
+            lines.append("**/ravn** extract · export · import · feeds · status")
             lines.append("**/ravn language** · **/ravn help**")
-            if team is None:
-                lines.append(tr.gettext(N_("No enrichment commands are enabled in this channel.")))
             lines.append(
                 tr.gettext(
                     N_(
@@ -536,39 +500,27 @@ class RavnBot(discord.Client):
     async def handle_extract(self, interaction: discord.Interaction[Any], text: str) -> None:
         locale = await self.locale_for(interaction)
         tr = get_translator(locale)
-        team = self.team_for(platform_context(interaction))
         request = self._request(
-            interaction, "extract", team, locale, self.services.engine.query_tlp(team, None)
+            interaction, "extract", locale, self.services.engine.query_tlp(None)
         )
         await interaction.response.defer(thinking=True)
         extract: ExtractResult = await self.services.engine.extract(request, text)
         await interaction.followup.send(
             embed=embeds.extract_embed(extract, tr), allowed_mentions=NONE
         )
-        private = [r for r in extract.results if r.private_findings][:10]
-        if private:
-            await interaction.followup.send(
-                embeds=[embeds.private_embed(r, tr) for r in private],
-                ephemeral=True,
-                allowed_mentions=NONE,
-            )
 
     async def handle_export(
         self, interaction: discord.Interaction[Any], fmt: str, result_id: str | None
     ) -> None:
         tr = get_translator(await self.locale_for(interaction))
-        context = platform_context(interaction)
-        team = self.team_for(context)
-        team_name = team.name if team else None
         results = self.services.results
         if result_id:
-            result = await results.get(result_id.strip(), team=team_name)
+            result = await results.get(result_id.strip())
         else:
             result = await results.latest(
                 platform=PLATFORM,
-                channel_id=context.channel_id,
+                channel_id=platform_context(interaction).channel_id,
                 user_id=str(interaction.user.id),
-                team=team_name,
             )
         if result is None:
             await self._reply(interaction, tr.gettext(N_("No result to export here.")))
@@ -579,7 +531,7 @@ class RavnBot(discord.Client):
         elif fmt == "misp":
             payload, name = misp.export_event(result), f"ravn-{result.id}.misp.json"
         else:
-            payload, name = embeds.public_json(result), f"ravn-{result.id}.json"
+            payload, name = embeds.result_json(result), f"ravn-{result.id}.json"
         await interaction.response.send_message(
             file=embeds.json_file(payload, name), ephemeral=True
         )
@@ -592,7 +544,6 @@ class RavnBot(discord.Client):
     ) -> None:
         settings = self.services.settings
         tr = get_translator(await self.locale_for(interaction))
-        team = self.team_for(platform_context(interaction))
         if attachment.size > settings.import_max_bytes:
             await self._reply(interaction, tr.gettext(N_("The file is too large.")))
             return
@@ -600,7 +551,7 @@ class RavnBot(discord.Client):
         try:
             data = load_json_limited(await attachment.read(), max_bytes=settings.import_max_bytes)
             default = TLP.parse(tlp_value) if tlp_value else None
-            indicators = _parse_import(data, team, default, settings.import_max_objects)
+            indicators = _parse_import(data, default, settings.import_max_objects)
         except (JSONLimitError, ValueError) as exc:
             log.warning("import rejected", extra={"reason": str(exc)[:200]})
             await self._reply(
@@ -614,27 +565,28 @@ class RavnBot(discord.Client):
             )
             return
         count = await self.services.store.upsert_indicators(indicators)
-        log.notice("intel imported", extra={"team": team.name if team else None, "count": count})
+        log.notice("intel imported", extra={"user": str(interaction.user.id), "count": count})
         await self._reply(
             interaction, tr.ngettext("{n} indicator imported.", "{n} indicators imported.", count)
         )
 
 
-def _parse_import(
-    data: object, team: Team | None, default: TLP | None, max_objects: int
-) -> list[StoredIndicator]:
+IMPORT_FEED = "import"
+"""The intel-store feed name for files uploaded with `/ravn import`."""
+
+
+def _parse_import(data: object, default: TLP | None, max_objects: int) -> list[StoredIndicator]:
     """Indicators from an uploaded STIX bundle or MISP event (FR-INT-08)."""
-    feed = f"import:{team.name if team else 'none'}"
     if not isinstance(data, dict):
         raise ValueError("not a JSON object")
     if data.get("type") == "bundle":
         if default is None and not stix.has_tlp_markings(data):
             raise ValueError("no TLP markings and no tlp option")
         return stix.parse_bundle(
-            data, feed=feed, default_tlp=default or TLP.RED, max_objects=max_objects
+            data, feed=IMPORT_FEED, default_tlp=default or TLP.RED, max_objects=max_objects
         ).indicators
     if "Event" in data or "Attribute" in data:
         if default is None and not misp.has_tlp_tags(data):
             raise ValueError("no TLP tags and no tlp option")
-        return misp.event_indicators(data, feed=feed, default_tlp=default or TLP.RED)
+        return misp.event_indicators(data, feed=IMPORT_FEED, default_tlp=default or TLP.RED)
     raise ValueError("neither a STIX bundle nor a MISP event")

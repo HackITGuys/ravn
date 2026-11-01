@@ -3,7 +3,7 @@
 Ravn is configured in three places:
 
 - **Environment variables** (`RAVN_*`): settings and credentials.
-- **YAML files** in `RAVN_CONFIG_DIR` (default `/config`): `teams.yaml` and `feeds.yaml`.
+- **A YAML file** in `RAVN_CONFIG_DIR` (default `/config`): `feeds.yaml`.
 - **Task files** in `tasks/`, plus any extra directory you set in `RAVN_TASKS_DIR`.
 
 Run `ravn check-config` to validate everything without starting the bot. It exits non-zero and explains the problem if anything is wrong.
@@ -21,7 +21,7 @@ GitHub Actions builds Ravn and pushes it to **`ghcr.io/hackitguys/ravn`** for `l
 | Path / port | Purpose |
 |---|---|
 | `/data` | **Writable volume.** Holds the SQLite database (cache, intel store, results, user preferences) and log files |
-| `/config` | `teams.yaml`, `feeds.yaml` (mount read-only) |
+| `/config` | `feeds.yaml` (mount read-only) |
 | `/run/secrets` | Docker secrets (optional, see below) |
 | `8080/tcp` | REST API, MCP (`/mcp`), `/healthz`, `/readyz`, `/metrics` (when enabled) |
 
@@ -46,11 +46,11 @@ Every setting can come from an environment variable or from a file in `/run/secr
 | Variable | Default | Description |
 |---|---|---|
 | `RAVN_DATA_DIR` | `/data` | Database and log location |
-| `RAVN_CONFIG_DIR` | `/config` | Location of `teams.yaml` and `feeds.yaml` |
+| `RAVN_CONFIG_DIR` | `/config` | Location of `feeds.yaml` |
 | `RAVN_TASKS_DIR` | — | Extra task directory. Its files override built-in tasks with the same `name` |
 | `RAVN_BUILTIN_TASKS_DIR` | `/app/tasks` in the image | Where the built-in task files are (rarely changed) |
 | `RAVN_DEFAULT_LOCALE` | `en` | Language for users who have not chosen one and whose client locale Ravn lacks. Prepared: `en`, `nb`, `es` |
-| `RAVN_DEFAULT_QUERY_TLP` | `green` | Default `tlp` of a query when the team sets none |
+| `RAVN_DEFAULT_QUERY_TLP` | `green` | Default `tlp` of a query when the user sets none |
 | `RAVN_EXTRACT_MAX_IOCS` | `20` | Maximum IoCs handled by one `extract` |
 | `RAVN_TASK_TIMEOUT_SECONDS` | `15` | Overall timeout for one task |
 | `RAVN_PROVIDER_TIMEOUT_SECONDS` | `10` | Default timeout per provider call |
@@ -69,6 +69,7 @@ Every setting can come from an environment variable or from a file in `/run/secr
 | `RAVN_DISCORD_TOKEN` | — | Bot token (secret) |
 | `RAVN_DISCORD_SYNC_GUILD_IDS` | — | Comma-separated guild IDs for instant command registration (development) |
 | `RAVN_API_HOST` / `RAVN_API_PORT` | `0.0.0.0` / `8080` | HTTP listener |
+| `RAVN_API_TOKEN` | — | Bearer token for the REST API (secret). Anyone with it can run every task ([ADR-0006](adr/0006-open-access.md)). Not set = every `/v1` call is refused |
 | `RAVN_MCP_ENABLED` | `false` | Serve MCP at `/mcp`. **Not implemented yet**: setting it only logs a warning |
 | `RAVN_METRICS_ENABLED` | `false` | Serve Prometheus metrics at `/metrics` |
 
@@ -115,39 +116,6 @@ A provider is **enabled automatically when its required credentials are set**, a
 | `RAVN_FRESHRSS_URL`, `RAVN_FRESHRSS_USER`, `RAVN_FRESHRSS_API_PASSWORD`, `RAVN_FRESHRSS_VERIFY_TLS` | FreshRSS |
 
 Sources that need no credentials are enabled by default and can be switched off with `RAVN_PROVIDERS_DISABLED`. They are: RDAP, crt.sh, CIRCL hashlookup, CISA KEV, FIRST EPSS, CIRCL Vulnerability-Lookup, ransomwhe.re, the Tor exit list and the cloud ranges.
-
-## `teams.yaml`
-
-Decides who can use which tasks. Access is granted per team, not per user ([ADR-0002](adr/0002-team-level-access-and-tlp.md)). Example: [config/teams.example.yaml](../config/teams.example.yaml).
-
-```yaml
-default:                      # applies to DMs and to channels that match no team
-  tasks: [help, language]     # fixed in v1; cannot be widened
-
-teams:
-  - name: soc                 # shown in logs and `status`
-    match:
-      discord:
-        guild_ids: ["111111111111111111"]       # everyone on this server…
-        channel_ids: []                         # …or only these channels (more specific, wins)
-      api_token_env: RAVN_TOKEN_SOC             # REST/MCP callers presenting this token are "soc"
-    tasks: [ip, domain, url, hash, cve, attack, extract, export, feeds, status, help, language]
-    max_tlp: amber            # results above this are withheld
-    ephemeral_above_ceiling: false  # true: send withheld results privately to the requester
-    default_query_tlp: green  # default `tlp` option for this team's queries
-```
-
-| Key | Required | Meaning |
-|---|---|---|
-| `name` | yes | Unique team name |
-| `match.discord.guild_ids` / `channel_ids` | at least one `match` entry | Discord IDs, as strings. Threads match by their parent channel |
-| `match.api_token_env` | | Name of the env var or secret holding this team's bearer token for REST and MCP |
-| `tasks` | yes | Task names, or `["*"]` for all tasks |
-| `max_tlp` | yes | `clear`, `green`, `amber`, `amber+strict` or `red` |
-| `ephemeral_above_ceiling` | no (`false`) | See above |
-| `default_query_tlp` | no | Overrides `RAVN_DEFAULT_QUERY_TLP` for this team |
-
-**Matching:** a channel match beats a guild match, and ties go to the first team in the file.
 
 ## `feeds.yaml`
 

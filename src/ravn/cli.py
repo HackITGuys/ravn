@@ -12,7 +12,6 @@ import click
 
 from ravn import __version__
 from ravn.config import Settings, load_settings
-from ravn.core.access import OPERATOR_TEAM
 from ravn.core.engine import TaskRefusedError
 from ravn.core.ioc import IoCError
 from ravn.core.models import Request, TaskResult
@@ -73,6 +72,8 @@ async def _serve(settings: Settings) -> None:
         log.warning("Discord is enabled but RAVN_DISCORD_TOKEN is not set")
     if settings.mcp_enabled:
         log.warning("RAVN_MCP_ENABLED is set, but the MCP server is not implemented yet")
+    if settings.api_token is None:
+        log.warning("RAVN_API_TOKEN is not set: the REST API refuses every /v1 call")
 
     app = create_app(services, readiness=(lambda: bot.is_ready()) if bot else None)
     server = uvicorn.Server(
@@ -134,36 +135,30 @@ async def _housekeeping(services: Services) -> None:
 @click.argument("task")
 @click.argument("value")
 @click.option("--json", "as_json", is_flag=True, help="Print the full result as JSON.")
-@click.option("--team", default=None, help="Run as this team (default: all tasks).")
 @click.option("--tlp", default=None, help="TLP label of the query, e.g. amber.")
-def lookup(task: str, value: str, as_json: bool, team: str | None, tlp: str | None) -> None:
+def lookup(task: str, value: str, as_json: bool, tlp: str | None) -> None:
     """Run one task, e.g. `ravn lookup ip 1.2.3.4`, or `ravn lookup extract "text"`."""
     settings = _settings()
-    _run(_lookup(settings, task, value, as_json, team, tlp))
+    _run(_lookup(settings, task, value, as_json, tlp))
 
 
 async def _lookup(
-    settings: Settings,
-    task: str,
-    value: str,
-    as_json: bool,
-    team_name: str | None,
-    tlp: str | None,
+    settings: Settings, task: str, value: str, as_json: bool, tlp: str | None
 ) -> None:
     from ravn.adapters.text import render_text
 
     services = build_services(settings)
     try:
-        team = services.policy.team(team_name or OPERATOR_TEAM)
-        if team is None:
-            raise click.ClickException(f"unknown team {team_name!r}")
+        try:
+            query_tlp = services.engine.query_tlp(tlp)
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
         request = Request(
             platform="cli",
             user_id="cli",
-            team=team.name,
             task=task,
             locale=settings.default_locale,
-            query_tlp=services.engine.query_tlp(team, tlp),
+            query_tlp=query_tlp,
         )
         results: list[TaskResult]
         try:
@@ -210,24 +205,19 @@ async def _feeds_sync(settings: Settings, name: str | None) -> None:
 
 @main.command("check-config")
 def check_config() -> None:
-    """Validate settings, teams.yaml, feeds.yaml and task files, then exit."""
-    from ravn.core.access import load_teams
+    """Validate settings, feeds.yaml and task files, then exit."""
     from ravn.intel.feeds import load_feeds
 
     try:
         settings = load_settings()
         parse_level(settings.log_level)
         tasks = load_and_validate_tasks(settings)
-        teams = load_teams(settings.config_dir / "teams.yaml")
         feeds_config = load_feeds(settings.config_dir / "feeds.yaml")
     except (ConfigError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
-    known = set(tasks) | {"extract", "export", "import", "feeds", "language", "status", "help"}
-    for team in teams.teams:
-        unknown = set(team.tasks) - known - {"*"}
-        if unknown:
-            raise click.ClickException(f"team {team.name!r}: unknown tasks {sorted(unknown)}")
-    click.echo(f"ok: {len(tasks)} tasks, {len(teams.teams)} teams, {len(feeds_config.feeds)} feeds")
+    if settings.api_token is None:
+        click.echo("warning: RAVN_API_TOKEN is not set; the REST API refuses every /v1 call")
+    click.echo(f"ok: {len(tasks)} tasks, {len(feeds_config.feeds)} feeds")
 
 
 @main.group()

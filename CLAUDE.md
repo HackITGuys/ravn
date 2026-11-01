@@ -24,7 +24,7 @@ uv run ravn i18n extract     # refresh messages.pot after changing user-facing t
 
 ## Layout
 
-- `src/ravn/core/`: engine, IoC handling, models, access, tasks, cache, rate limiting, stores, db
+- `src/ravn/core/`: engine, IoC handling, models, tasks, cache, rate limiting, stores, db
 - `src/ravn/intel/`: TLP, STIX, TAXII, MISP, feeds, intel store
 - `src/ravn/providers/`: one module per source (or per family, e.g. `abusech.py`), registered in `__init__.py`
 - `src/ravn/adapters/`: `discord/`, `api.py` (REST), `text.py` (CLI), `render.py` (shared, safe output)
@@ -54,9 +54,10 @@ uv run ravn i18n extract     # refresh messages.pot after changing user-facing t
 - Never log secrets, and never put them in chat errors.
 - `lookup()` must not change anything at the source. Anything that sends data goes in `submit()`.
 
-**TLP**
+**TLP and access**
 - Every `Finding` carries a TLP.
-- Enforcement happens only in the engine's single TLP step. Don't filter in adapters or providers.
+- Ravn labels with TLP but never filters by it, and it has no access control: everyone who can use it sees everything (ADR-0006). Don't add filtering or per-user checks in adapters or providers; a change to this needs a new ADR.
+- The query TLP is OPSEC: at AMBER or higher, submit tasks are refused and `discloses_query` providers are skipped. That check lives only in the engine.
 
 **i18n**
 - Every user-facing string goes through gettext. Only English (`en`) has content; `nb` and `es` catalogs exist and fall back to English.

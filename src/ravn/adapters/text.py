@@ -10,7 +10,7 @@ from ravn.i18n import N_, get_translator
 def render_text(result: TaskResult) -> str:
     tr = get_translator(result.request.locale)
     lines = [render.title(result, tr), "─" * 60]
-    for finding in result.findings + result.private_findings:
+    for finding in result.findings:
         if finding.status != "ok":
             lines.append(f"  {render.status_line(finding, tr)}")
             continue
@@ -21,8 +21,5 @@ def render_text(result: TaskResult) -> str:
         if finding.tags:
             tags = ", ".join(render.safe_text(t, 40) for t in finding.tags[:8])
             lines.append(f"  {tr.gettext(N_('Tags'))}: {tags}")
-    withheld = render.withheld_line(result, tr)
-    if withheld:
-        lines.append(withheld)
     lines.append(f"{result.tlp.label} · result {result.id}")
     return "\n".join(lines)

@@ -5,10 +5,11 @@ Each significant decision gets a short record covering its context, the decision
 | ADR | Title | Status |
 |---|---|---|
 | [0001](0001-ports-and-adapters.md) | Ports and adapters, one engine for every interface | Accepted |
-| [0002](0002-team-level-access-and-tlp.md) | Team-level access control and TLP enforcement | Accepted |
+| [0002](0002-team-level-access-and-tlp.md) | Team-level access control and TLP enforcement | Superseded by 0006 |
 | [0003](0003-sdk-policy.md) | SDK policy for sources and platforms | Accepted |
-| [0004](0004-stix-taxii-misp-intel-store.md) | STIX, TAXII and MISP support with a local intel store | Accepted, amended by 0005 |
+| [0004](0004-stix-taxii-misp-intel-store.md) | STIX, TAXII and MISP support with a local intel store | Accepted, amended by 0005 and 0006 |
 | [0005](0005-misp-over-rest.md) | MISP over its REST API; MISP↔STIX conversion deferred | Accepted |
+| [0006](0006-open-access.md) | Open access: no team restrictions and no TLP ceiling | Accepted |
 
 Template for new ADRs:
 

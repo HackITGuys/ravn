@@ -45,6 +45,8 @@ class Settings(BaseSettings):
     discord_sync_guild_ids: str = ""
     api_host: str = "0.0.0.0"
     api_port: int = 8080
+    api_token: SecretStr | None = None
+    """Bearer token for the REST API. Without it, every /v1 call is refused."""
     mcp_enabled: bool = False
     metrics_enabled: bool = False
 

@@ -39,7 +39,6 @@ jobs:
       - name: Example configuration is valid
         run: |
           mkdir -p "$RUNNER_TEMP/ravn-config"
-          cp config/teams.example.yaml "$RUNNER_TEMP/ravn-config/teams.yaml"
           cp config/feeds.example.yaml "$RUNNER_TEMP/ravn-config/feeds.yaml"
           RAVN_CONFIG_DIR="$RUNNER_TEMP/ravn-config" uv run ravn check-config
 

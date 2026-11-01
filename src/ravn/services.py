@@ -9,7 +9,6 @@ import httpx
 
 from ravn import USER_AGENT
 from ravn.config import Settings
-from ravn.core.access import AccessPolicy, load_teams
 from ravn.core.cache import Cache
 from ravn.core.db import Database
 from ravn.core.engine import Engine
@@ -35,7 +34,6 @@ class Services:
     store: IntelStore
     providers: dict[str, BaseProvider]
     tasks: dict[str, TaskDef]
-    policy: AccessPolicy
     results: ResultStore
     prefs: PreferenceStore
     engine: Engine
@@ -59,8 +57,6 @@ def load_and_validate_tasks(settings: Settings) -> dict[str, TaskDef]:
 def build_services(settings: Settings, *, database: Path | str | None = None) -> Services:
     REDACTOR.add(*settings.secret_values())
     tasks = load_and_validate_tasks(settings)
-    policy = AccessPolicy(load_teams(settings.config_dir / "teams.yaml"))
-    REDACTOR.add(*policy.secret_values())
     db = Database(database if database is not None else settings.database_path)
     http = httpx.AsyncClient(
         timeout=httpx.Timeout(settings.provider_timeout_seconds),
@@ -71,7 +67,7 @@ def build_services(settings: Settings, *, database: Path | str | None = None) ->
     store = IntelStore(db)
     providers = build_providers(settings, http, cache=cache, store=store)
     results = ResultStore(db, settings.result_retention)
-    engine = Engine(settings, tasks, providers, policy, results)
+    engine = Engine(settings, tasks, providers, results)
     feeds = FeedManager(load_feeds(settings.config_dir / "feeds.yaml"), store)
     return Services(
         settings=settings,
@@ -81,7 +77,6 @@ def build_services(settings: Settings, *, database: Path | str | None = None) ->
         store=store,
         providers=providers,
         tasks=tasks,
-        policy=policy,
         results=results,
         prefs=PreferenceStore(db),
         engine=engine,

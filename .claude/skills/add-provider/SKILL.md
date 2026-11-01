@@ -1,6 +1,6 @@
 ---
 name: add-provider
-description: Add a new threat-intelligence source (provider) to Ravn end to end. Covers researching the API (auth, rate limits, IoC types, lookup vs submit, cost, TLP, SDK licence), the docs/providers.md row, the provider module from the template, settings and .env.example, rate limits and cache TTL, sanitised fixtures and tests, English strings, and the quality gates. Use when asked to add, integrate or support a new CTI source, API, feed or lookup service.
+description: Add a new threat-intelligence source (provider) to Ravn end to end. Covers researching the API (auth, rate limits, IoC types, lookup vs submit, cost, TLP, SDK licence), the docs/providers.md row, the provider module from the template, settings and env.example, rate limits and cache TTL, sanitised fixtures and tests, English strings, and the quality gates. Use when asked to add, integrate or support a new CTI source, API, feed or lookup service.
 ---
 
 # Add a provider to Ravn
@@ -63,7 +63,7 @@ If the source was listed under "Candidates", move it.
 1. Add the fields to `src/ravn/config.py`:
    - `<name>_api_key: SecretStr | None = None` (or whatever the source needs), plus tier/visibility/allow flags if relevant.
    - Secret fields must be `SecretStr`.
-2. Add the same variables to `.env.example`, in the right phase section.
+2. Add the same variables to `env.example`, in the right phase section.
 3. Add them to the provider table in `docs/configuration.md`. If the source needs no credentials, add it to the "enabled by default" list instead.
 
 ## 5. Tests and fixtures
@@ -101,7 +101,7 @@ uv run ravn check-config
 
 - [ ] The `docs/providers.md` row is complete, with any `TODO: verify` left visible, and the client licence is recorded.
 - [ ] The module follows the template, with `base_urls`, `rate_limit`, `cache_ttl`, `default_tlp` and `discloses_query` set.
-- [ ] The settings are `SecretStr` and listed in `.env.example` and `docs/configuration.md`.
+- [ ] The settings are `SecretStr` and listed in `env.example` and `docs/configuration.md`.
 - [ ] The fixtures are sanitised, and the tests cover ok, not found, 401, 429, 5xx, timeout, malformed and not configured.
 - [ ] The strings are extracted, and the tasks and `docs/commands.md` are updated.
 - [ ] ruff, mypy and pytest pass.

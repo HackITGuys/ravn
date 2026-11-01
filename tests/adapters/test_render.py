@@ -16,7 +16,6 @@ from ravn.core.models import (
     Verdict,
 )
 from ravn.i18n import Translator
-from ravn.intel.tlp import TLP
 
 TR = Translator("en")
 
@@ -50,7 +49,6 @@ def _finding(
 def _result(
     findings: list[Finding],
     ioc_type: IoCType = IoCType.IPV4,
-    withheld: dict[TLP, int] | None = None,
 ) -> TaskResult:
     value = {"ipv4": "8.8.8.8", "cve": "CVE-2021-44228", "attack": "T1059"}[ioc_type.value]
     return TaskResult.model_validate(
@@ -58,11 +56,8 @@ def _result(
             "id": "0190f5a0-0000-7000-8000-000000000001",
             "task": "ip",
             "ioc": IoC(type=ioc_type, value=value, original=value),
-            "request": Request(
-                platform="cli", context=PlatformContext(), user_id="u", team="t", task="ip"
-            ),
+            "request": Request(platform="cli", context=PlatformContext(), user_id="u", task="ip"),
             "findings": findings,
-            "withheld": withheld or {},
             "verdict": "malicious",
             "tlp": "green",
             "started_at": "2026-10-31T12:00:00Z",
@@ -102,20 +97,18 @@ def test_titles_and_cve_wording() -> None:
     assert render.title(attack, TR) == "T1059"
 
 
-def test_unavailable_and_withheld_sources_are_listed() -> None:
+def test_unavailable_sources_are_listed() -> None:
     result = _result(
         [
             _finding("A", [Fact(label="Score", value="1")]),
             _finding("B", [], status="not_found"),
             _finding("C", [], status="timeout", error="no answer in time"),
         ],
-        withheld={TLP.AMBER: 2},
     )
     embed, _ = embeds.result_embed(result, TR)
     names = [f.name for f in embed.fields]
-    assert names[1:] == ["No data", "Not available", "Withheld"]
+    assert names[1:] == ["No data", "Not available"]
     assert embed.fields[2].value == "C: no answer in time"
-    assert embed.fields[3].value == "2 results withheld (TLP:AMBER)"
     assert embed.footer.text is not None and embed.footer.text.startswith("TLP:GREEN")
 
 

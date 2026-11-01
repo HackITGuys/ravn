@@ -352,10 +352,6 @@ msgid "No data"
 msgstr ""
 
 #: src/ravn/adapters/discord/bot.py
-msgid "No enrichment commands are enabled in this channel."
-msgstr ""
-
-#: src/ravn/adapters/discord/bot.py
 msgid "No feeds are configured."
 msgstr ""
 
@@ -377,10 +373,6 @@ msgstr ""
 
 #: src/ravn/providers/abusech.py
 msgid "Online now"
-msgstr ""
-
-#: src/ravn/adapters/discord/render.py
-msgid "Only for you: results above this channel's TLP limit"
 msgstr ""
 
 #: src/ravn/adapters/discord/render.py
@@ -578,7 +570,7 @@ msgstr ""
 
 #: src/ravn/adapters/discord/bot.py
 msgctxt "discord:option-description"
-msgid "TLP label of your question (default: the team's)"
+msgid "TLP label of your question (AMBER+ keeps it from services that publish queries)"
 msgstr ""
 
 #: src/ravn/providers/local.py
@@ -620,16 +612,12 @@ msgstr ""
 msgid "This command does not accept {kind} values."
 msgstr ""
 
-#: src/ravn/adapters/discord/bot.py src/ravn/core/engine.py
-msgid "This command is not available here."
-msgstr ""
-
 #: src/ravn/core/ioc.py
 msgid "This does not look like an indicator Ravn understands."
 msgstr ""
 
 #: src/ravn/adapters/discord/bot.py
-msgid "This result is no longer available here."
+msgid "This result is no longer available."
 msgstr ""
 
 #: src/ravn/core/ioc.py
@@ -709,11 +697,7 @@ msgstr ""
 
 #: src/ravn/adapters/discord/bot.py
 msgctxt "discord:command-description"
-msgid "What Ravn can do in this channel"
-msgstr ""
-
-#: src/ravn/adapters/discord/render.py
-msgid "Withheld"
+msgid "What Ravn can do"
 msgstr ""
 
 #: src/ravn/adapters/discord/bot.py
@@ -830,10 +814,6 @@ msgstr ""
 msgid "unexpected response from the source"
 msgstr ""
 
-#: src/ravn/adapters/render.py
-msgid "withheld"
-msgstr ""
-
 #: src/ravn/providers/base.py
 msgid "yes"
 msgstr ""
@@ -852,8 +832,8 @@ msgstr[1] ""
 
 #: src/ravn/adapters/discord/render.py
 #, python-brace-format
-msgid "{n} indicator has no matching command here"
-msgid_plural "{n} indicators have no matching command here"
+msgid "{n} indicator has no matching command"
+msgid_plural "{n} indicators have no matching command"
 msgstr[0] ""
 msgstr[1] ""
 
@@ -873,13 +853,6 @@ msgstr ""
 #, python-brace-format
 msgid "{n} more indicator skipped (limit)"
 msgid_plural "{n} more indicators skipped (limit)"
-msgstr[0] ""
-msgstr[1] ""
-
-#: src/ravn/adapters/render.py
-#, python-brace-format
-msgid "{n} result withheld ({tlp})"
-msgid_plural "{n} results withheld ({tlp})"
 msgstr[0] ""
 msgstr[1] ""
 

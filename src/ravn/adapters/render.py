@@ -38,11 +38,10 @@ STATUS_LABELS = {
     "error": N_("error"),
     "timeout": N_("timed out"),
     "skipped": N_("skipped"),
-    "withheld": N_("withheld"),
 }
 NO_VERDICT_TYPES = frozenset({IoCType.ATTACK, IoCType.TEXT})
 
-_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f​-‏‪-‮⁦-⁩]")
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
 
 
 def safe_text(value: str, limit: int) -> str:
@@ -82,15 +81,3 @@ def title(result: TaskResult, tr: Translator) -> str:
         return subject
     emoji = VERDICT_EMOJI[result.verdict]
     return f"{emoji} {verdict_label(result, result.verdict, tr)} · {subject}"
-
-
-def withheld_line(result: TaskResult, tr: Translator) -> str | None:
-    if not result.withheld:
-        return None
-    parts = [
-        tr.ngettext(
-            "{n} result withheld ({tlp})", "{n} results withheld ({tlp})", count, tlp=tlp.label
-        )
-        for tlp, count in sorted(result.withheld.items())
-    ]
-    return " · ".join(parts)

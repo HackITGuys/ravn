@@ -17,11 +17,10 @@ class ResultStore:
     async def save(self, result: TaskResult) -> None:
         request = result.request
         await self._db.execute(
-            "INSERT OR REPLACE INTO results (id, team, platform, channel_id, user_id, created_at,"
-            " payload) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO results (id, platform, channel_id, user_id, created_at,"
+            " payload) VALUES (?, ?, ?, ?, ?, ?)",
             (
                 result.id,
-                request.team,
                 request.platform,
                 request.context.channel_id,
                 request.user_id,
@@ -30,24 +29,25 @@ class ResultStore:
             ),
         )
 
-    async def get(self, result_id: str, *, team: str | None) -> TaskResult | None:
-        """A result by ID, only if it belongs to the same team (no cross-team leaks)."""
+    async def get(self, result_id: str) -> TaskResult | None:
+        """A result by ID. Everyone may fetch any result (ADR-0006)."""
         row = await self._db.fetchone(
-            "SELECT team, payload, created_at FROM results WHERE id = ?", (result_id,)
+            "SELECT payload, created_at FROM results WHERE id = ?", (result_id,)
         )
-        if row is None or row["team"] != team or self._expired(row["created_at"]):
+        if row is None or self._expired(row["created_at"]):
             return None
         return TaskResult.model_validate_json(row["payload"])
 
     async def latest(
-        self, *, platform: str, channel_id: str | None, user_id: str, team: str | None
+        self, *, platform: str, channel_id: str | None, user_id: str
     ) -> TaskResult | None:
+        """The user's most recent result in this channel (for `export` without an ID)."""
         row = await self._db.fetchone(
-            "SELECT team, payload, created_at FROM results WHERE platform = ? AND user_id = ?"
+            "SELECT payload, created_at FROM results WHERE platform = ? AND user_id = ?"
             " AND channel_id IS ? ORDER BY created_at DESC LIMIT 1",
             (platform, user_id, channel_id),
         )
-        if row is None or row["team"] != team or self._expired(row["created_at"]):
+        if row is None or self._expired(row["created_at"]):
             return None
         return TaskResult.model_validate_json(row["payload"])
 

@@ -92,7 +92,7 @@ this document is planned.
 | Provider | Capabilities | IoC types | Mode | Auth / cost | Rate limit | TLP | Client | Phase | Docs |
 |---|---|---|---|---|---|---|---|---|---|
 | MISP (our instance) | Attribute search (L), add event/sighting (S), feed sync (F). See [architecture.md §10](architecture.md#10-threat-intel-formats-and-the-local-intel-store) | all | L, S, F | API key (self-hosted) | n/a | From event tags; AMBER if untagged | httpx (REST API; [ADR-0005](adr/0005-misp-over-rest.md)) | 1 (search), 2 (add, feeds) | https://www.misp-project.org/openapi/ |
-| MISP feeds | Public MISP-format feeds, e.g. CIRCL OSINT | all | F | None (public feeds) | n/a | From event tags | httpx | 2 | https://www.circl.lu/doc/misp/feed-osint/ |
+| MISP feeds | Public MISP-format feeds, e.g. CIRCL OSINT | all | F | None (public feeds) | n/a | From event tags | httpx | 1 | https://www.circl.lu/doc/misp/feed-osint/ |
 | TAXII 2.1 servers | Any TAXII 2.1 collection configured in `feeds.yaml` | all | F | Per feed | Per feed | From object markings, else the feed's `default_tlp` | `taxii2-client`, `stix2` (BSD-3-Clause) | 1 | https://docs.oasis-open.org/cti/taxii/v2.1/taxii-v2.1.html |
 | MITRE ATT&CK | Techniques, tactics, groups, software, mitigations (`attack` task) | attack | F (TAXII) / D (STIX bundle) | None | n/a | CLEAR | `taxii2-client`, `stix2` | 1 | https://attack.mitre.org/resources/attack-data-and-tools/ · https://github.com/mitre-attack/attack-stix-data |
 | AlienVault OTX | Pulses and related indicators | ipv4, ipv6, domain, url, hashes, cve | L | Free API key | TODO | CLEAR | httpx (TODO: check `OTXv2` SDK licence) | 1 | https://otx.alienvault.com/assets/static/external_api.html |

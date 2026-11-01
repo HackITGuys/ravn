@@ -34,8 +34,7 @@ The MCP server and the phase-2 commands are next (see [Roadmap](#roadmap)). The 
    - Everything a source returns is treated as untrusted, and @mentions are never triggered.
    - Ravn never fetches user-supplied URLs itself.
 3. **TLP and OPSEC aware.**
-   - Every result carries a [Traffic Light Protocol](docs/architecture.md#9-traffic-light-protocol-tlp) label.
-   - Each team has a TLP ceiling.
+   - Every result carries a [Traffic Light Protocol](docs/architecture.md#9-traffic-light-protocol-tlp) label, so analysts know how far they may share it.
    - Sensitive queries are never sent to services that publish them.
 4. **Configuration over code.** Enrichment tasks are YAML files. Adding a task that combines existing sources needs no Python.
 5. **Open source.** Ravn is MIT-licensed. It uses open-source or free-to-use libraries, and every chat platform on the roadmap can be self-hosted or has a free tier.
@@ -57,8 +56,8 @@ The MCP server and the phase-2 commands are next (see [Roadmap](#roadmap)). The 
   - TAXII 2.1 feed polling.
   - MISP search, import and export.
   - A local intel store that every lookup checks first.
-- **Access control:** team-level toolsets. Everyone in a configured Discord server or channel gets that team's tasks.
-- **TLP management:** source labels, a ceiling per team, query OPSEC, and TLP markings on exports.
+- **Open to the whole team:** everyone who can use the bot can run every task and sees every result, TLP:RED included. Who can use it is controlled in Discord and by the API token ([ADR-0006](docs/adr/0006-open-access.md)).
+- **TLP management:** every result is labelled with its TLP, queries can be labelled for OPSEC, and exports carry TLP markings.
 - **i18n:**
   - Every text Ravn writes is translatable, and each user can pick their own language.
   - English ships first; Norwegian Bokmål and Spanish catalogs are prepared.
@@ -104,7 +103,7 @@ docker run -d --name ravn \
 ```
 
 - `/data` holds the SQLite cache, the intel store, user preferences and log files.
-- `/config` holds `teams.yaml` (who may use which tasks) and `feeds.yaml` (TAXII/MISP feeds). Examples are in [config/](config/).
+- `/config` holds `feeds.yaml` (TAXII/MISP feeds). An example is in [config/](config/).
 - Port 8080 serves the REST API, MCP and the health endpoints. The Discord connection is outbound only.
 
 ## Configuration
@@ -120,7 +119,7 @@ All settings are `RAVN_*` environment variables. Each one can also be supplied a
 | `RAVN_LOG_FILE` | — | Path to a rotating JSONL log file |
 | `RAVN_METRICS_ENABLED` | `false` | Expose Prometheus `/metrics` |
 
-The full reference, including the YAML schemas, is in [docs/configuration.md](docs/configuration.md). A starting template is in [.env.example](.env.example).
+The full reference, including the YAML schemas, is in [docs/configuration.md](docs/configuration.md). A starting template is in [env.example](env.example).
 
 ## Tech stack
 
@@ -145,9 +144,10 @@ The full reference, including the YAML schemas, is in [docs/configuration.md](do
 | [docs/providers.md](docs/providers.md) | Every intelligence source: capabilities, auth, cost, rate limits, TLP, phase |
 | [docs/platform.md](docs/platform.md) | Chat platform integrations, current and planned |
 | [docs/commands.md](docs/commands.md) | Task catalogue and example output |
-| [docs/configuration.md](docs/configuration.md) | Environment variables, secrets, `teams.yaml`, `feeds.yaml`, task files |
+| [docs/configuration.md](docs/configuration.md) | Environment variables, secrets, `feeds.yaml`, task files |
 | [docs/i18n-glossary.md](docs/i18n-glossary.md) | Terms that must not be translated, and preferred translations |
 | [docs/adr/](docs/adr/) | Architecture decision records |
+| [TODO.md](TODO.md) | Missing and planned work, in brief |
 | [CLAUDE.md](CLAUDE.md) | Conventions for contributors and AI assistants |
 
 ## Roadmap
@@ -161,13 +161,7 @@ The full reference, including the YAML schemas, is in [docs/configuration.md](do
   - Norwegian Bokmål and Spanish translations.
 - **Later:** Slack, Mattermost, Microsoft Teams. See [platform.md](docs/platform.md).
 
-### TODO
-
-- [ ] Matrix integration (mautrix-python)
-- [ ] Per-user roles on top of team-level access
-- [ ] Audit log (append-only record of who queried what, where and when)
-- [ ] Image vulnerability scan, SBOM and image signing in CI
-- [ ] Remote syslog output
+Open and planned work, in brief, is tracked in [TODO.md](TODO.md).
 
 ## Contributing
 

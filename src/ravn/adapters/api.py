@@ -1,13 +1,13 @@
 """REST API, health and metrics (FR-IF-03, NFR-OPS-03/04).
 
-Callers authenticate with a bearer token; the token decides the team (teams.yaml
-`match.api_token_env`). The API returns requester-only findings too, because the response
-goes to the requester alone.
+Callers authenticate with the bearer token in RAVN_API_TOKEN. A valid token gives access to
+every task (ADR-0006). Without a configured token, every /v1 call is refused.
 """
 
 # No `from __future__ import annotations` here: FastAPI must resolve the closure-local
 # dependency annotations (Python 3.14 evaluates annotations lazily anyway).
 
+import hmac
 from collections.abc import Callable
 from typing import Annotated, Any
 
@@ -17,7 +17,6 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, Field
 
 from ravn import __version__
-from ravn.core.access import Team
 from ravn.core.engine import TaskRefusedError
 from ravn.core.ioc import IoCError
 from ravn.core.models import Request as RavnRequest
@@ -57,33 +56,28 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
         title="Ravn", version=__version__, description="HackITGuys threat-intelligence enrichment"
     )
     engine = services.engine
+    api_token = services.settings.api_token
+    expected = api_token.get_secret_value().encode() if api_token else None
 
-    def team_of(
+    def authenticated(
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
-    ) -> Team:
-        team = services.policy.resolve_token(credentials.credentials) if credentials else None
-        if team is None:
+    ) -> None:
+        given = credentials.credentials.encode() if credentials else b""
+        if expected is None or not hmac.compare_digest(expected, given):
             raise HTTPException(
                 status.HTTP_401_UNAUTHORIZED,
                 "invalid or missing bearer token",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        return team
 
-    TeamDep = Annotated[Team, Depends(team_of)]
+    Auth = Depends(authenticated)
 
-    def build_request(team: Team, task: str, tlp: str | None) -> RavnRequest:
+    def build_request(task: str, tlp: str | None) -> RavnRequest:
         try:
-            query_tlp = engine.query_tlp(team, tlp)
+            query_tlp = engine.query_tlp(tlp)
         except ValueError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
-        return RavnRequest(
-            platform="api",
-            user_id=f"token:{team.name}",
-            team=team.name,
-            task=task,
-            query_tlp=query_tlp,
-        )
+        return RavnRequest(platform="api", user_id="api", task=task, query_tlp=query_tlp)
 
     @app.get("/healthz", include_in_schema=False)
     async def healthz() -> dict[str, str]:
@@ -106,8 +100,8 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
         async def metrics() -> Response:
             return Response(generate_latest(REGISTRY), media_type=CONTENT_TYPE_LATEST)
 
-    @app.get("/v1/tasks")
-    async def list_tasks(team: TeamDep) -> list[TaskInfo]:
+    @app.get("/v1/tasks", dependencies=[Auth])
+    async def list_tasks() -> list[TaskInfo]:
         return [
             TaskInfo(
                 name=t.name,
@@ -115,12 +109,12 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
                 description=t.description,
                 accepts=[a.value for a in t.accepts],
             )
-            for t in engine.tasks_for(team)
+            for t in engine.tasks.values()
         ]
 
-    @app.post("/v1/tasks/{task}")
-    async def run_task(task: str, body: TaskInput, team: TeamDep) -> TaskResult:
-        request = build_request(team, task, body.tlp)
+    @app.post("/v1/tasks/{task}", dependencies=[Auth])
+    async def run_task(task: str, body: TaskInput) -> TaskResult:
+        request = build_request(task, body.tlp)
         try:
             return await engine.run(request, body.value)
         except TaskRefusedError as exc:
@@ -130,26 +124,21 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
                 status.HTTP_422_UNPROCESSABLE_CONTENT, exc.msgid.format(**exc.params)
             ) from exc
 
-    @app.post("/v1/extract")
-    async def run_extract(body: ExtractInput, team: TeamDep) -> ExtractOutput:
-        request = build_request(team, "extract", body.tlp)
-        try:
-            extract = await engine.extract(request, body.text)
-        except TaskRefusedError as exc:
-            raise HTTPException(status.HTTP_403_FORBIDDEN, exc.msgid) from exc
+    @app.post("/v1/extract", dependencies=[Auth])
+    async def run_extract(body: ExtractInput) -> ExtractOutput:
+        request = build_request("extract", body.tlp)
+        extract = await engine.extract(request, body.text)
         return ExtractOutput(
             results=extract.results,
             skipped=extract.skipped,
             unsupported=[i.value for i in extract.unsupported],
         )
 
-    @app.get("/v1/results/{result_id}/{fmt}")
-    async def export(result_id: str, fmt: str, team: TeamDep) -> dict[str, Any]:
-        if not engine.allowed(team, "export"):
-            raise HTTPException(status.HTTP_403_FORBIDDEN, "export is not available")
-        result = await services.results.get(result_id, team=team.name)
+    @app.get("/v1/results/{result_id}/{fmt}", dependencies=[Auth])
+    async def export(result_id: str, fmt: str) -> dict[str, Any]:
+        result = await services.results.get(result_id)
         if result is None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "no such result for this team")
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "no such result")
         if fmt == "stix":
             return stix.export_bundle(result)
         if fmt == "misp":

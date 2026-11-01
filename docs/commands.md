@@ -2,7 +2,7 @@
 
 Every command is a **task**, defined in a YAML file in `tasks/` ([configuration.md](configuration.md#task-files)). In Discord, tasks are subcommands of `/ravn`. The same tasks are available through the REST API (`POST /v1/tasks/<task>`), the MCP server (one tool per task) and the CLI (`ravn lookup <task> <value>`).
 
-Which tasks a channel can use is set per team in `teams.yaml` ([architecture.md §7](architecture.md#7-access-control-team-level)). In DMs and unconfigured channels only `help` and `language` are available.
+Everyone who can use Ravn can run every task, in any channel, thread or DM ([architecture.md §7](architecture.md#7-access)). To limit who can use it, use Discord's own settings ([platform.md](platform.md#discord-v1)).
 
 ## Task catalogue
 
@@ -26,7 +26,7 @@ The **Sources** column lists the default providers in each task file. Sources ma
 | `misp` | `/ravn misp <value>` | any IoC | MISP | lookup | 1 |
 | `extract` | `/ravn extract <text>`, or right-click a message → *Ravn: extract & enrich* | free text | Finds every IoC (up to `RAVN_EXTRACT_MAX_IOCS`) and runs the matching task for each one, in a condensed form | lookup | 1 |
 | `export` | `/ravn export <stix\|misp\|json> [result-id]` | — | Your latest result in this channel, or the given result, as a STIX 2.1 bundle, a MISP event or JSON | — | 1 |
-| `import` | `/ravn import <file> [tlp]` | STIX 2.1 bundle or MISP event JSON | Adds indicators to the local intel store (feed `import:<team>`). `tlp` is required if the file has no TLP markings | — | 1 |
+| `import` | `/ravn import <file> [tlp]` | STIX 2.1 bundle or MISP event JSON | Adds indicators to the local intel store (feed `import`). `tlp` is required if the file has no TLP markings | — | 1 |
 | `feeds` | `/ravn feeds` | — | Lists TAXII and MISP feeds: last sync, number of objects, last error | — | 1 |
 | `language` | `/ravn language <code\|reset>` | `en`, `nb`, `es`, `reset` | Sets **your own** language for Ravn's replies. It affects no one else | — | 1 |
 | `status` | `/ravn status` | — | Each provider's state (ok / not configured / circuit open), remaining quota where known, cache hit rate | — | 1 |
@@ -36,14 +36,14 @@ The **Sources** column lists the default providers in each task file. Sources ma
 
 Every lookup and submit task takes an optional `tlp` option. It labels **your question**, not the answer. Example: `/ravn domain example.com tlp:amber`.
 
-- **CLEAR or GREEN** (the default comes from the team, else `RAVN_DEFAULT_QUERY_TLP`, which defaults to `green`): every configured source may be asked.
+- **CLEAR or GREEN** (the default comes from `RAVN_DEFAULT_QUERY_TLP`, which defaults to `green`): every configured source may be asked.
 - **AMBER, AMBER+STRICT or RED:**
   - Ravn only uses lookup sources that do not publish what they are asked.
   - `submit` tasks such as `url-scan` are refused.
 
   Use this for indicators from an ongoing investigation that must not reach the adversary.
 
-**Results carry TLP too.** Each source's results have a TLP label ([providers.md](providers.md)). If a result is above the channel's team ceiling (`max_tlp`), it is withheld and the reply says so, for example "1 result withheld (TLP:AMBER)". [architecture.md §9](architecture.md#9-traffic-light-protocol-tlp) explains TLP in full.
+**Results carry TLP too.** Each source's results have a TLP label ([providers.md](providers.md)), and every result is shown, TLP:RED included ([ADR-0006](adr/0006-open-access.md)). The embed footer shows the most restrictive label among the results with data, so you can see at a glance how far you may share the reply. [architecture.md §9](architecture.md#9-traffic-light-protocol-tlp) explains TLP in full.
 
 ## Example output (Discord)
 
@@ -60,10 +60,10 @@ ThreatFox      botnet_cc · Mirai · confidence 75 %
 OTX            Seen in 3 pulses
 Tor exit       No
 Cloud ranges   Not a cloud provider address
-Local intel    1 result withheld (TLP:AMBER)
+Local intel    Seen in feed partner-taxii (TLP:AMBER)
 Not available  VirusTotal: not configured
 ───────────────────────────────────────────────────────────────────────
-TLP:GREEN · ravn · 019a… (result ID)
+TLP:AMBER · ravn · 019a… (result ID)
 [🌐 Show in my language]  [JSON]  [STIX]
 ```
 

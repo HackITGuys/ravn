@@ -76,16 +76,10 @@ class _Budget:
         return True
 
 
-def result_embed(
-    result: TaskResult,
-    tr: Translator,
-    *,
-    findings: list[Finding] | None = None,
-    heading: str | None = None,
-) -> tuple[discord.Embed, bool]:
+def result_embed(result: TaskResult, tr: Translator) -> tuple[discord.Embed, bool]:
     """The embed for a result, and whether it had to be truncated (then attach JSON)."""
-    shown = result.findings if findings is None else findings
-    title = _clip(heading or render.title(result, tr), TITLE_MAX)
+    shown = result.findings
+    title = _clip(render.title(result, tr), TITLE_MAX)
     embed = discord.Embed(title=title, colour=COLOURS[result.verdict])
     footer = _clip(f"{result.tlp.label} · ravn · {result.id}", FOOTER_MAX)
     budget = _Budget(len(title) + len(footer))
@@ -102,14 +96,11 @@ def result_embed(
     unavailable = [
         escape(render.status_line(f, tr)) for f in shown if f.status not in ("ok", "not_found")
     ]
-    withheld = render.withheld_line(result, tr) if findings is None else None
     for label, items in ((N_("No data"), no_data), (N_("Not available"), unavailable)):
         if items:
             name, value = tr.gettext(label), _clip(" · ".join(items), FIELD_VALUE_MAX)
             if budget.take(name, value):
                 embed.add_field(name=name, value=value, inline=False)
-    if withheld and budget.take(tr.gettext(N_("Withheld")), withheld):
-        embed.add_field(name=tr.gettext(N_("Withheld")), value=withheld, inline=False)
     if budget.truncated:
         embed.description = tr.gettext(N_("Too many results to show; see the attached JSON."))
     embed.set_footer(text=footer)
@@ -121,13 +112,6 @@ def _verdict_suffix(result: TaskResult, finding: Finding, tr: Translator) -> str
         return ""
     emoji = render.VERDICT_EMOJI[finding.verdict]
     return f" · {emoji} {render.verdict_label(result, finding.verdict, tr)}"
-
-
-def private_embed(result: TaskResult, tr: Translator) -> discord.Embed:
-    heading = tr.gettext(N_("Only for you: results above this channel's TLP limit"))
-    embed, _ = result_embed(result, tr, findings=result.private_findings, heading=heading)
-    embed.colour = discord.Colour.dark_grey()
-    return embed
 
 
 def extract_embed(extract: ExtractResult, tr: Translator) -> discord.Embed:
@@ -163,8 +147,8 @@ def extract_embed(extract: ExtractResult, tr: Translator) -> discord.Embed:
     if extract.unsupported:
         notes.append(
             tr.ngettext(
-                "{n} indicator has no matching command here",
-                "{n} indicators have no matching command here",
+                "{n} indicator has no matching command",
+                "{n} indicators have no matching command",
                 len(extract.unsupported),
             )
         )
@@ -178,6 +162,6 @@ def json_file(payload: object, filename: str) -> discord.File:
     return discord.File(BytesIO(data), filename=filename)
 
 
-def public_json(result: TaskResult) -> dict[str, object]:
-    """The result as JSON without the requester-only findings."""
-    return result.model_dump(mode="json", exclude={"private_findings"})
+def result_json(result: TaskResult) -> dict[str, object]:
+    """The full result as JSON, for attachments, the JSON button and `export json`."""
+    return result.model_dump(mode="json")

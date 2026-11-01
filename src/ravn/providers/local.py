@@ -1,7 +1,7 @@
 """Pseudo-providers backed by the local intel store (ADR-0004).
 
 - `local_intel`: indicators from TAXII collections, MISP feeds and imports. One finding per
-  feed, each with that feed's TLP, so the team ceiling can apply per feed.
+  feed, each with that feed's TLP.
 - `attack`: the MITRE ATT&CK knowledge base loaded from a feed with `purpose: attack`.
 """
 
