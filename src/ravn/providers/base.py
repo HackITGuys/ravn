@@ -1,0 +1,353 @@
+"""Provider base classes (docs/architecture.md §5).
+
+The engine calls `BaseProvider.run()`. It goes through the cache, the circuit breaker, the
+rate limiter and the timeout, and turns every exception into an error/timeout `Finding`,
+so provider code can simply let HTTP and parsing errors raise.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from datetime import timedelta
+from typing import Any, ClassVar
+
+import httpx
+
+from ravn.config import Settings
+from ravn.core.cache import Cache
+from ravn.core.models import Fact, Finding, FindingStatus, IoC, IoCType, Verdict
+from ravn.core.ratelimit import CircuitBreaker, Limiter, QuotaExhaustedError, RateLimit
+from ravn.i18n import N_
+from ravn.intel.store import IntelStore
+from ravn.intel.tlp import TLP
+from ravn.logging import get_logger
+from ravn.metrics import PROVIDER_CALLS
+from ravn.util import parse_duration, utcnow
+
+log = get_logger(__name__)
+
+MAX_TAGS = 20
+MAX_TAG_LENGTH = 64
+
+
+class UnsafeURLError(Exception):
+    """A provider tried to call a URL outside its `base_urls` (SSRF guard, NFR-SEC-02)."""
+
+
+class ProviderHTTP:
+    """HTTP for one provider: allowlist, rate limiting and retries on 429/5xx."""
+
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        base_urls: Sequence[str],
+        limiter: Limiter,
+        *,
+        max_retries: int = 2,
+        backoff: float = 0.5,
+        max_wait: float = 30.0,
+        wait_scale: float = 1.0,
+    ) -> None:
+        self._client = client
+        self.base_urls = tuple(base_urls)
+        self._limiter = limiter
+        self._max_retries = max_retries
+        self._backoff = backoff
+        self._max_wait = max_wait
+        self._wait_scale = wait_scale
+
+    def check(self, url: str) -> None:
+        if not any(base.endswith("/") and url.startswith(base) for base in self.base_urls):
+            raise UnsafeURLError(url.split("?", 1)[0])
+
+    async def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        self.check(url)
+        attempt = 0
+        while True:
+            await self._limiter.acquire()
+            response = await self._client.request(method, url, **kwargs)
+            retryable = response.status_code == 429 or response.status_code >= 500
+            if not retryable or attempt >= self._max_retries:
+                return response
+            if response.status_code == 429:
+                delay = _retry_after(response.headers.get("Retry-After"), self._backoff)
+            else:
+                delay = self._backoff * 2**attempt
+            attempt += 1
+            await asyncio.sleep(min(delay, self._max_wait) * self._wait_scale)
+
+    async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+        return await self.request("GET", url, **kwargs)
+
+    async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+        return await self.request("POST", url, **kwargs)
+
+
+def _retry_after(value: str | None, default: float) -> float:
+    try:
+        return max(0.0, float(value)) if value else default
+    except ValueError:
+        return default  # HTTP-date form: fall back to the normal backoff
+
+
+_STATUS_MESSAGES = {
+    401: N_("authentication failed (check the API key)"),
+    403: N_("access denied by the source"),
+    429: N_("rate limited by the source"),
+}
+
+
+class BaseProvider(ABC):
+    name: ClassVar[str]
+    display_name: ClassVar[str]
+    ioc_types: ClassVar[frozenset[IoCType]]
+    default_tlp: ClassVar[TLP] = TLP.CLEAR
+    discloses_query: ClassVar[bool] = False
+    rate_limit: ClassVar[RateLimit] = RateLimit()
+    cache_ttl: ClassVar[timedelta] = timedelta(hours=1)
+    timeout_seconds: ClassVar[float | None] = None
+    """Default timeout for this provider; None = RAVN_PROVIDER_TIMEOUT_SECONDS."""
+    base_urls: ClassVar[tuple[str, ...]] = ()
+    supports_lookup: ClassVar[bool] = True
+    supports_submit: ClassVar[bool] = False
+
+    def __init__(
+        self,
+        settings: Settings,
+        client: httpx.AsyncClient,
+        *,
+        cache: Cache | None = None,
+        store: IntelStore | None = None,
+        wait_scale: float = 1.0,
+    ) -> None:
+        self.settings = settings
+        self.cache = cache
+        self.store = store
+        self.limiter = Limiter(self.effective_rate_limit())
+        self.circuit = CircuitBreaker(settings.circuit_failures, settings.circuit_cooldown_seconds)
+        self.http = ProviderHTTP(
+            client, self.allowed_base_urls(), self.limiter, wait_scale=wait_scale
+        )
+        self.tlp = self._override("tlp", TLP.parse) or self.default_tlp
+        self.timeout = self._override("timeout_seconds", float) or (
+            self.timeout_seconds or settings.provider_timeout_seconds
+        )
+        self.ttl = self._override("cache_ttl", parse_duration) or self.cache_ttl
+
+    def _override[T](self, key: str, convert: Callable[[str], T]) -> T | None:
+        raw = self.settings.provider_override(self.name, key)
+        if raw is None:
+            return None
+        try:
+            value: T = convert(raw)
+        except ValueError:
+            log.warning("ignoring invalid RAVN_%s_%s", self.name.upper(), key.upper())
+            return None
+        return value
+
+    # --- for subclasses
+
+    def allowed_base_urls(self) -> Sequence[str]:
+        return self.base_urls
+
+    def effective_rate_limit(self) -> RateLimit:
+        return self.rate_limit
+
+    def is_configured(self) -> bool:
+        return True
+
+    @abstractmethod
+    async def lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding: ...
+
+    async def submit(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
+        raise NotImplementedError
+
+    async def aclose(self) -> None:  # noqa: B027 - optional hook, empty by default
+        """Release provider-owned resources (e.g. a client with custom TLS settings)."""
+
+    # --- called by the engine
+
+    def supports(self, ioc_type: IoCType) -> bool:
+        return ioc_type in self.ioc_types
+
+    async def run(self, ioc: IoC, params: Mapping[str, Any]) -> list[Finding]:
+        """Findings for the engine. Most providers return one; some split by TLP."""
+        return [await self.run_lookup(ioc, params)]
+
+    async def run_lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
+        if not self.is_configured():
+            return self.skipped(ioc, N_("not configured"))
+        key = Cache.key(self.name, ioc, params) if self.cache else None
+        if self.cache and key:
+            cached = await self.cache.get(key)
+            if cached is not None:
+                return cached.model_copy(update={"cached": True})
+        if not self.circuit.allow():
+            return self.error(ioc, N_("paused after repeated failures"))
+
+        started = time.monotonic()
+        finding = await self._guarded(ioc, params)
+        PROVIDER_CALLS.labels(provider=self.name, status=finding.status).inc()
+        log.info(
+            "provider call",
+            extra={
+                "provider": self.name,
+                "status": finding.status,
+                "duration_ms": round((time.monotonic() - started) * 1000),
+            },
+        )
+        if self.cache and key and finding.status in ("ok", "not_found"):
+            await self.cache.set(key, finding, self.ttl)
+        return finding
+
+    async def _guarded(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
+        try:
+            async with asyncio.timeout(self.timeout):
+                finding = await self.lookup(ioc, params)
+        except TimeoutError, httpx.TimeoutException:
+            self.circuit.record_failure()
+            return self.timeout_finding(ioc)
+        except QuotaExhaustedError:
+            return self.error(ioc, N_("daily quota used up"))
+        except httpx.HTTPStatusError as exc:
+            self.circuit.record_failure()
+            code = exc.response.status_code
+            log.warning("provider HTTP error", extra={"provider": self.name, "http_status": code})
+            message = _STATUS_MESSAGES.get(code) or (
+                N_("the source had an internal error")
+                if code >= 500
+                else N_("unexpected response from the source")
+            )
+            return self.error(ioc, message)
+        except UnsafeURLError as exc:
+            log.error(
+                "blocked request outside the provider allowlist",
+                extra={"provider": self.name, "url": str(exc)},
+            )
+            return self.error(ioc, N_("blocked an unsafe request"))
+        except httpx.HTTPError:
+            self.circuit.record_failure()
+            return self.error(ioc, N_("could not reach the source"))
+        except ValueError, KeyError, TypeError, IndexError:
+            self.circuit.record_failure()
+            log.warning(
+                "could not parse provider response", extra={"provider": self.name}, exc_info=True
+            )
+            return self.error(ioc, N_("unexpected response from the source"))
+        except Exception:
+            log.exception("provider failed", extra={"provider": self.name})
+            return self.error(ioc, N_("internal error"))
+        self.circuit.record_success()
+        return finding
+
+    # --- helpers for building findings
+
+    def finding(
+        self,
+        ioc: IoC,
+        *,
+        verdict: Verdict = Verdict.UNKNOWN,
+        score: int | None = None,
+        facts: Iterable[Fact] = (),
+        tags: Iterable[str] = (),
+        links: Iterable[str] = (),
+        raw: Mapping[str, Any] | None = None,
+        tlp: TLP | None = None,
+        status: FindingStatus = "ok",
+    ) -> Finding:
+        clean_tags = [str(t)[:MAX_TAG_LENGTH] for t in tags if str(t).strip()][:MAX_TAGS]
+        return Finding(
+            provider=self.name,
+            provider_name=self.display_name,
+            ioc=ioc,
+            status=status,
+            verdict=verdict,
+            score=None if score is None else max(0, min(100, score)),
+            facts=[f for f in facts if f.value],
+            tags=clean_tags,
+            links=[link for link in links if link.startswith("https://")],
+            tlp=tlp or self.tlp,
+            raw=dict(raw or {}),
+            fetched_at=utcnow(),
+        )
+
+    def not_found(self, ioc: IoC, *, raw: Mapping[str, Any] | None = None) -> Finding:
+        return self.finding(ioc, status="not_found", raw=raw)
+
+    def error(self, ioc: IoC, msgid: str) -> Finding:
+        return self.finding(ioc, status="error").model_copy(update={"error": msgid})
+
+    def skipped(self, ioc: IoC, msgid: str) -> Finding:
+        return self.finding(ioc, status="skipped").model_copy(update={"error": msgid})
+
+    def timeout_finding(self, ioc: IoC) -> Finding:
+        finding = self.finding(ioc, status="timeout")
+        return finding.model_copy(update={"error": N_("no answer in time")})
+
+    @staticmethod
+    def secret(value: Any) -> str:
+        """The plain value of a SecretStr setting (call only after `is_configured()`)."""
+        if value is None:
+            raise ValueError("secret is not configured")
+        return str(value.get_secret_value())
+
+
+def fact(label: str, value: object | None, *, translate: bool = False) -> Fact:
+    """A fact; empty values are dropped by `BaseProvider.finding`."""
+    text = "" if value is None else str(value)
+    return Fact(label=label, value=text, translate_value=translate)
+
+
+def flag(label: str, value: bool) -> Fact:
+    """A yes/no fact; the value is one of Ravn's own msgids, so it is translated."""
+    return Fact(label=label, value=N_("yes") if value else N_("no"), translate_value=True)
+
+
+class DatasetProvider(BaseProvider):
+    """A provider backed by a downloaded list that is refreshed periodically."""
+
+    refresh_interval: ClassVar[timedelta] = timedelta(hours=1)
+    cache_ttl: ClassVar[timedelta] = timedelta(0)  # local lookups: nothing to cache
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._loaded_at: float | None = None
+        self._load_lock = asyncio.Lock()
+
+    @abstractmethod
+    async def load(self) -> None:
+        """Download and parse the dataset into memory."""
+
+    @abstractmethod
+    async def lookup_loaded(self, ioc: IoC, params: Mapping[str, Any]) -> Finding: ...
+
+    def _fresh(self) -> bool:
+        return (
+            self._loaded_at is not None
+            and time.monotonic() - self._loaded_at < self.refresh_interval.total_seconds()
+        )
+
+    async def ensure_loaded(self) -> None:
+        if self._fresh():
+            return
+        async with self._load_lock:
+            if self._fresh():
+                return
+            try:
+                await self.load()
+            except Exception:
+                if self._loaded_at is None:
+                    raise
+                log.warning(
+                    "dataset refresh failed; keeping the previous copy",
+                    extra={"provider": self.name},
+                    exc_info=True,
+                )
+            self._loaded_at = time.monotonic()
+
+    async def lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
+        await self.ensure_loaded()
+        return await self.lookup_loaded(ioc, params)

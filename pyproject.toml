@@ -1,0 +1,87 @@
+[project]
+name = "ravn"
+version = "0.1.0"
+description = "HackITGuys' threat-intelligence enrichment bot"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "HackITGuys" }]
+requires-python = ">=3.14"
+dependencies = [
+    "aiolimiter>=1.1",
+    "babel>=2.14",
+    "click>=8.1",
+    "discord.py>=2.4",
+    "fastapi>=0.115",
+    "httpx>=0.27",
+    "prometheus-client>=0.20",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "pyyaml>=6.0.2",
+    "stix2>=3.0.1",
+    "taxii2-client>=2.3.0",
+    "uvicorn>=0.30",
+]
+
+[project.scripts]
+ravn = "ravn.cli:main"
+
+[project.urls]
+Repository = "https://github.com/HackITGuys/ravn"
+
+[dependency-groups]
+dev = [
+    "mypy>=1.13",
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "respx>=0.21",
+    "ruff>=0.8",
+    "types-pyyaml>=6.0",
+    "types-requests>=2.32",
+]
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ravn"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "ASYNC", "SIM", "RUF", "PTH", "DTZ"]
+ignore = [
+    "S104",   # binding to 0.0.0.0 is intended inside the container
+    "RUF001", # typographic characters (·, –, …) are used on purpose in user-facing text
+    "RUF002",
+    "RUF003",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106"]
+".claude/skills/**" = ["S101", "S105", "S106", "F401"]
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+mypy_path = "src"
+packages = ["ravn"]
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["stix2.*", "taxii2client.*", "babel.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-ra"
+filterwarnings = [
+    # upstream discord.py on Python 3.13+, not ours
+    "ignore:'count' is passed as positional argument:DeprecationWarning:discord.utils",
+]

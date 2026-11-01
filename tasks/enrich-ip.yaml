@@ -1,0 +1,27 @@
+# Built-in task: /ravn ip <address>
+# Schema: docs/configuration.md#task-files
+
+name: ip
+kind: lookup
+description: "Enrich an IP address"
+accepts: [ipv4, ipv6]
+timeout_seconds: 15
+verdict:
+  strategy: worst
+
+providers:
+  - name: local_intel            # TAXII / MISP / imported intel, checked first
+  - name: abuseipdb
+    params: {max_age_days: 90}
+  - name: greynoise
+  - name: ipinfo
+  - name: shodan
+  - name: abusech_threatfox
+  - name: abusech_urlhaus
+  - name: otx
+  - name: misp
+  - name: rdap
+    optional: true
+  - name: tor_exits
+  - name: cloud_ranges
+  # Phase 2 (CriminalIP, c99 reverse IP, passive DNS) is added once those providers exist.

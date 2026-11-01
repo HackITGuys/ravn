@@ -1,0 +1,21 @@
+# Built-in task: /ravn domain <domain>
+# Schema: docs/configuration.md#task-files
+
+name: domain
+kind: lookup
+description: "Enrich a domain name"
+accepts: [domain]
+timeout_seconds: 25            # crt.sh is slow
+verdict:
+  strategy: worst
+
+providers:
+  - name: local_intel
+  - name: rdap
+  - name: crtsh
+  - name: abusech_urlhaus
+  - name: abusech_threatfox
+  - name: virustotal
+  - name: urlscan
+  - name: otx
+  - name: misp

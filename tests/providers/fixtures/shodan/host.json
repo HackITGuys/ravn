@@ -1,0 +1,24 @@
+{
+  "_comment": "Synthesised from the provider API documentation, not recorded. Documentation values only.",
+  "ip_str": "203.0.113.10",
+  "ports": [
+    8080,
+    22,
+    80
+  ],
+  "hostnames": [
+    "host.example.net"
+  ],
+  "org": "Example Hosting",
+  "isp": "Example Hosting",
+  "os": null,
+  "country_name": "Netherlands",
+  "tags": [
+    "c2"
+  ],
+  "vulns": [
+    "CVE-2024-0001",
+    "CVE-2024-0002"
+  ],
+  "last_update": "2026-10-30T12:00:00.000000"
+}

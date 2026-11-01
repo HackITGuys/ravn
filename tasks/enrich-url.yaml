@@ -1,0 +1,19 @@
+# Built-in task: /ravn url <url>
+# Schema: docs/configuration.md#task-files
+
+name: url
+kind: lookup
+description: "Enrich a URL (lookup only, no new scan)"
+accepts: [url]
+timeout_seconds: 15
+verdict:
+  strategy: worst
+
+providers:
+  - name: local_intel
+  - name: abusech_urlhaus
+  - name: abusech_threatfox
+  - name: virustotal
+  - name: urlscan
+  - name: otx
+  - name: misp

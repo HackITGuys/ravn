@@ -1,0 +1,30 @@
+# Ravn teams: who may use which tasks. Copy to /config/teams.yaml.
+# Schema: docs/configuration.md#teamsyaml  ·  Decision: docs/adr/0002-team-level-access-and-tlp.md
+#
+# Access is per team: everyone in a matching Discord server/channel gets the team's tasks.
+# A channel match beats a guild match. Ties go to the first team in this file.
+# DMs and unmatched channels only get the `default` tasks.
+
+default:
+  tasks: [help, language]
+
+teams:
+  # Core CTI analysts: all tasks, sees up to AMBER+STRICT, results above it are sent privately.
+  - name: cti-core
+    match:
+      discord:
+        channel_ids: ["222222222222222222"]   # #cti-core
+      api_token_env: RAVN_TOKEN_CTI_CORE
+    tasks: ["*"]
+    max_tlp: amber+strict
+    ephemeral_above_ceiling: true
+    default_query_tlp: amber                  # investigations stay quiet by default
+
+  # Everyone on the HackITGuys server: free lookups only, community-shareable results only.
+  - name: community
+    match:
+      discord:
+        guild_ids: ["111111111111111111"]
+    tasks: [ip, domain, url, hash, cve, attack, extract, feeds, status, help, language]
+    max_tlp: green
+    default_query_tlp: green

@@ -1,0 +1,25 @@
+{
+  "_comment": "Synthesised from the provider API documentation, not recorded. Documentation values only.",
+  "query_status": "ok",
+  "data": {
+    "metadata": {
+      "sha256_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
+      "first_seen": "2026-10-30 10:00:00"
+    },
+    "tasks": [
+      {
+        "static_results": [
+          {
+            "rule_name": "Example_Rule"
+          },
+          {
+            "rule_name": "Another_Rule"
+          },
+          {
+            "rule_name": "Example_Rule"
+          }
+        ]
+      }
+    ]
+  }
+}

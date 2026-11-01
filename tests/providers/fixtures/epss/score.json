@@ -1,0 +1,12 @@
+{
+  "_comment": "Synthesised from the provider API documentation, not recorded. Documentation values only.",
+  "status": "OK",
+  "data": [
+    {
+      "cve": "CVE-2021-44228",
+      "epss": "0.944",
+      "percentile": "0.999",
+      "date": "2026-10-31"
+    }
+  ]
+}

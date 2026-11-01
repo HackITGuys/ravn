@@ -1,0 +1,20 @@
+# Built-in task: /ravn hash <md5|sha1|sha256|sha512>
+# Schema: docs/configuration.md#task-files
+
+name: hash
+kind: lookup
+description: "Enrich a file hash"
+accepts: [md5, sha1, sha256, sha512]
+timeout_seconds: 15
+verdict:
+  strategy: worst
+
+providers:
+  - name: local_intel
+  - name: virustotal
+  - name: abusech_malwarebazaar
+  - name: abusech_yaraify
+  - name: abusech_threatfox
+  - name: circl_hashlookup      # known-good files: a "harmless" signal
+  - name: otx
+  - name: misp

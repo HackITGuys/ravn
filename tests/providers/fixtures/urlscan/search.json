@@ -1,0 +1,21 @@
+{
+  "_comment": "Synthesised from the provider API documentation, not recorded. Documentation values only.",
+  "results": [
+    {
+      "task": {
+        "uuid": "0b5f6a6e-0000-4000-8000-000000000001",
+        "time": "2026-10-30T12:00:00.000Z",
+        "url": "https://example.com/"
+      },
+      "page": {
+        "ip": "203.0.113.10",
+        "country": "NL",
+        "server": "nginx",
+        "domain": "example.com"
+      },
+      "_id": "0b5f6a6e-0000-4000-8000-000000000001"
+    }
+  ],
+  "total": 41,
+  "has_more": false
+}

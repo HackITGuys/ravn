@@ -1,0 +1,23 @@
+{
+  "_comment": "Synthesised from the provider API documentation, not recorded. Documentation values only.",
+  "version": "1.0",
+  "services": [
+    [
+      [
+        "com",
+        "net"
+      ],
+      [
+        "https://rdap.registry.example/com/v1/"
+      ]
+    ],
+    [
+      [
+        "org"
+      ],
+      [
+        "http://insecure.registry.example/"
+      ]
+    ]
+  ]
+}
