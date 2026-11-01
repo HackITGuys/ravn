@@ -218,3 +218,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# --- Ravn ---
+# Runtime data, logs and real configuration (examples in config/*.example.yaml are tracked)
+/data/
+/config/teams.yaml
+/config/feeds.yaml
+ravn.env
+*.jsonl
+# The translation template is source, not a build artefact (the stock rule above ignores *.pot)
+!src/ravn/i18n/locales/messages.pot
