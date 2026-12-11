@@ -38,7 +38,7 @@ HTTP client (bearer token, RAVN_API_TOKEN)
 - **`python -m ravn` is equivalent.** There are no subcommands: `run`, `lookup`, `feeds sync`, `check-config` and `i18n` are gone ([ADR-0008](adr/0008-remove-chat-interfaces.md)).
 - **`ravn --check`** validates the environment, the task files and `feeds.yaml`, prints a one-line summary and exits; it exits non-zero on a configuration error. This is what CI runs.
 - **The API is the component whose death matters.** If uvicorn stops, Ravn logs CRITICAL and cancels the other jobs.
-- **Sync SDKs** (e.g. `shodan`, `pymisp`) are called through `asyncio.to_thread` so they never block the loop.
+- **Vendor SDKs** ([ADR-0003](adr/0003-sdk-policy.md)): asynchronous ones (`vt-py`, `ipinfo`) run on the loop; synchronous ones (`shodan`, `OTXv2`) go through `self.sdk_call()`, which uses `asyncio.to_thread` so they never block it.
 - **One image.** The Dockerfile has `ENTRYPOINT ["ravn"]` and no `CMD`.
 - **State lives in one SQLite database** under `RAVN_DATA_DIR` (default `/data`). See §8.
 
@@ -193,6 +193,7 @@ The registry (`providers/__init__.py`) holds: `local_intel`, `attack`, `abuseipd
   - enforces the timeout
   - verifies TLS
   - sets the `User-Agent: Ravn/<version>` header
+- **`self.sdk_call(call, *args)` / `self.sdk_await(call, *args)`.** The seam for a vendor SDK: both take the rate limiter first, and the timeout and circuit breaker come from `run_lookup()`. They do **not** check `base_urls`, because the SDK does its own transport — only SDKs that call fixed vendor endpoints may use them.
 - **Helpers.**
   - `self.finding(...)`, `self.not_found()`, `self.error(message)` and `self.skipped(message)`. These fill in `provider`, `tlp` and `fetched_at`.
   - `self.secret(setting)` for API keys.
@@ -202,7 +203,7 @@ The registry (`providers/__init__.py`) holds: `local_intel`, `attack`, `abuseipd
 
 **Rules:**
 
-- Use an SDK only if it is open source or free to use and actively maintained ([ADR-0003](adr/0003-sdk-policy.md)). Otherwise write a thin `httpx` client.
+- Prefer the vendor's own SDK when it is official, open source, maintained, installable as a wheel and cheap to import; otherwise write a thin `httpx` client ([ADR-0003](adr/0003-sdk-policy.md)). Swapping one for the other touches nothing else. The choice per provider is in [providers.md](providers.md).
 - `lookup()` never changes anything at the source. Anything that sends data to a source (scan, upload, report, add) belongs in `submit()`, and only `kind: submit` tasks may call it.
 - No exception ever reaches the engine. The engine calls `BaseProvider.run_lookup()` / `run_submit()`, which wrap `lookup()` / `submit()` and turn exceptions into a `Finding` with `status="error"` or `"timeout"`. Provider code can therefore let HTTP and parsing errors raise.
 - IoC values inserted into URL paths are always percent-encoded (`urllib.parse.quote(value, safe="")`).

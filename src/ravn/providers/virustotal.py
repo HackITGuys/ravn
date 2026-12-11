@@ -3,7 +3,8 @@
 API docs: https://docs.virustotal.com/reference
 Mode:     lookup. File upload (submit) is phase 2 and stays off unless
           RAVN_VIRUSTOTAL_ALLOW_UPLOAD=true.
-Client:   httpx
+Client:   vt-py, VirusTotal's official SDK (Apache-2.0). It is asynchronous, so it runs on
+          the event loop; Ravn's rate limiter still gates every call.
 """
 
 from __future__ import annotations
@@ -14,12 +15,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 from urllib.parse import quote
 
+import vt
+
 from ravn.core.models import Finding, IoC, IoCType, Verdict
 from ravn.core.ratelimit import RateLimit
 from ravn.intel.tlp import TLP
-from ravn.providers.base import BaseProvider, fact
+from ravn.providers.base import BaseProvider, ProviderError, fact
 
-BASE_URL = "https://www.virustotal.com/api/v3/"
 UI_URL = "https://www.virustotal.com/gui/"
 MALICIOUS_AT = 3
 
@@ -33,10 +35,26 @@ _COLLECTIONS = {
     IoCType.URL: ("urls", "url"),
 }
 
+_UNAUTHENTICATED = frozenset(
+    {"UnauthorizedError", "AuthenticationRequiredError", "WrongCredentialsError"}
+)
+_THROTTLED = frozenset({"QuotaExceededError", "TooManyRequestsError"})
+
 
 def url_id(url: str) -> str:
     """VirusTotal's identifier for a URL: unpadded URL-safe base64."""
     return base64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
+
+
+def _message(code: str) -> str:
+    """Turn a VirusTotal error code into something an operator can act on."""
+    if code in _UNAUTHENTICATED:
+        return "authentication failed (check the API key)"
+    if code in _THROTTLED:
+        return "rate limited by the source"
+    if code == "ServerError":
+        return "the source had an internal error"
+    return "unexpected response from the source"
 
 
 class VirusTotalProvider(BaseProvider):
@@ -46,22 +64,39 @@ class VirusTotalProvider(BaseProvider):
     default_tlp: ClassVar[TLP] = TLP.GREEN  # terms of service restrict redistribution
     rate_limit: ClassVar[RateLimit] = RateLimit(per_minute=4, per_day=500)  # public API
     cache_ttl: ClassVar[timedelta] = timedelta(hours=6)
-    base_urls: ClassVar[tuple[str, ...]] = (BASE_URL,)
-
     credential_attr: ClassVar[str] = "virustotal_api_key"
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._sdk: vt.Client | None = None
+
+    @property
+    def sdk(self) -> vt.Client:
+        """The SDK client. It is built on first use so that a disabled source allocates nothing."""
+        if self._sdk is None:
+            self._sdk = vt.Client(
+                self.secret(self.settings.virustotal_api_key),
+                agent="ravn",
+                timeout=max(1, round(self.timeout)),
+            )
+        return self._sdk
+
+    async def aclose(self) -> None:
+        if self._sdk is not None:
+            await self._sdk.close_async()
 
     async def lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
         collection, ui = _COLLECTIONS[ioc.type]
         object_id = url_id(ioc.value) if ioc.type is IoCType.URL else ioc.value
-        response = await self.http.get(
-            f"{BASE_URL}{collection}/{quote(object_id, safe='')}",
-            headers={"x-apikey": self.secret(self.settings.virustotal_api_key)},
-        )
-        if response.status_code == 404:
-            return self.not_found(ioc)
-        response.raise_for_status()
-        data: dict[str, Any] = response.json()
-        attributes: dict[str, Any] = data["data"]["attributes"]
+        path = f"/{collection}/{quote(object_id, safe='')}"
+        try:
+            obj = await self.sdk_await(self.sdk.get_object_async, path)
+        except vt.error.APIError as exc:
+            if exc.code == "NotFoundError":
+                return self.not_found(ioc)
+            raise ProviderError(_message(exc.code)) from exc
+        data: dict[str, Any] = obj.to_dict()
+        attributes: dict[str, Any] = data.get("attributes") or {}
         stats: dict[str, int] = attributes.get("last_analysis_stats") or {}
         malicious = int(stats.get("malicious", 0))
         suspicious = int(stats.get("suspicious", 0))

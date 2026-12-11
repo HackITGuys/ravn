@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import timedelta
 from typing import Any, ClassVar
 
@@ -39,6 +39,15 @@ def _env_name(setting: str) -> str:
 
 class UnsafeURLError(Exception):
     """A provider tried to call a URL outside its `base_urls` (SSRF guard, NFR-SEC-02)."""
+
+
+class ProviderError(Exception):
+    """A failure a provider has already translated into a user-facing message.
+
+    Vendor SDKs raise exception types of their own. Providers catch those and raise this,
+    so that the message an operator reads does not depend on which SDK a source uses
+    ([ADR-0003](../docs/adr/0003-sdk-policy.md)).
+    """
 
 
 class ProviderHTTP:
@@ -176,12 +185,19 @@ class BaseProvider(ABC):
 
     @classmethod
     def missing_settings_for(cls, settings: Settings) -> list[str]:
-        """Settings this provider needs and does not have, as RAVN_* names."""
-        missing: list[str] = []
-        for attr in (cls.credential_attr, *cls.required_settings):
-            if attr is not None and getattr(settings, attr) is None:
-                missing.append(_env_name(attr))
-        return missing
+        """Settings this provider needs and does not have, as RAVN_* names.
+
+        A `free_tier` credential is never required: the source answers without it, at a
+        lower quota.
+        """
+        needed = list(cls.required_settings)
+        if cls.credential_attr is not None and not cls.free_tier:
+            needed.insert(0, cls.credential_attr)
+        return [
+            _env_name(attr)
+            for attr in needed
+            if attr is not None and getattr(settings, attr) is None
+        ]
 
     def missing_settings(self) -> list[str]:
         return self.missing_settings_for(self.settings)
@@ -203,6 +219,23 @@ class BaseProvider(ABC):
 
     async def aclose(self) -> None:  # noqa: B027 - optional hook, empty by default
         """Release provider-owned resources (e.g. a client with custom TLS settings)."""
+
+    # --- vendor SDKs (ADR-0003)
+
+    async def sdk_call[T](self, call: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+        """Run a synchronous SDK call in a worker thread, under our rate limit.
+
+        An SDK brings its own HTTP stack, so it cannot go through `ProviderHTTP`: the
+        request is not checked against `base_urls`. The limiter still applies here, and the
+        timeout and circuit breaker around `lookup` cover the wait.
+        """
+        await self.limiter.acquire()
+        return await asyncio.to_thread(call, *args, **kwargs)
+
+    async def sdk_await[T](self, call: Callable[..., Awaitable[T]], *args: Any, **kwargs: Any) -> T:
+        """Await an asynchronous SDK call, under our rate limit."""
+        await self.limiter.acquire()
+        return await call(*args, **kwargs)
 
     # --- called by the engine
 
@@ -264,6 +297,13 @@ class BaseProvider(ABC):
                 extra={"provider": self.name, "url": str(exc)},
             )
             return self.error(ioc, "blocked an unsafe request")
+        except ProviderError as exc:
+            self.circuit.record_failure()
+            log.warning(
+                "provider reported a failure",
+                extra={"provider": self.name, "reason": str(exc)},
+            )
+            return self.error(ioc, str(exc))
         except httpx.HTTPError:
             self.circuit.record_failure()
             return self.error(ioc, "could not reach the source")
