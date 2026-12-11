@@ -1,0 +1,62 @@
+# Dependency updates. Dependabot owns the Python packages (pyproject.toml + uv.lock), the
+# Dockerfile base images and the GitHub Actions. Docker Compose image tags are left to
+# Renovate (renovate.json) so the two bots never open a pull request for the same file.
+#
+# Every entry targets `develop` and runs weekly, one grouped pull request per ecosystem.
+# `directories` is the plural form: list more paths here as manifests are added.
+
+version: 2
+updates:
+  # Python dependencies, resolved against uv.lock.
+  - package-ecosystem: "uv"
+    directories:
+      - "/"
+    target-branch: "develop"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "05:00"
+      timezone: "Europe/Amsterdam"
+    # Raise the floor in pyproject.toml, so the pinned lock file follows.
+    versioning-strategy: "increase"
+    groups:
+      python:
+        patterns:
+          - "*"
+
+  # Base images: every FROM line in the Dockerfile.
+  # No versioning-strategy: images are updated by tag, which is what an upgrade means here.
+  - package-ecosystem: "docker"
+    directories:
+      - "/"
+    target-branch: "develop"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "05:00"
+      timezone: "Europe/Amsterdam"
+    ignore:
+      # Python stays on the 3.14 line until .python-version and requires-python move with it.
+      - dependency-name: "python"
+        versions:
+          - ">=3.15"
+    groups:
+      docker:
+        patterns:
+          - "*"
+
+  # Actions used by .github/workflows.
+  # No versioning-strategy: it does not apply to Actions, which are updated by tag.
+  - package-ecosystem: "github-actions"
+    directories:
+      - "/"
+    target-branch: "develop"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "05:00"
+      timezone: "Europe/Amsterdam"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
