@@ -19,6 +19,7 @@ from ravn.core.tasks import TaskDef
 from ravn.intel.feeds import load_feeds
 from ravn.logging import get_logger, parse_level, setup_logging
 from ravn.providers import PROVIDERS
+from ravn.providers.base import BaseProvider
 from ravn.services import ConfigError, Services, build_services, load_and_validate_tasks
 
 log = get_logger(__name__)
@@ -36,14 +37,14 @@ def _settings() -> Settings:
     return settings
 
 
-def _provider_ready(cls: type, settings: Settings) -> tuple[bool, str]:
+def _provider_ready(cls: type[BaseProvider], settings: Settings) -> tuple[bool, str]:
     """(enabled, why) for one provider class, without building it."""
-    missing = cls.missing_settings_for(settings)  # type: ignore[attr-defined]
+    missing = cls.missing_settings_for(settings)
     if missing:
         return False, "set " + ", ".join(missing)
-    credential = cls.credential_attr  # type: ignore[attr-defined]
+    credential = cls.credential_attr
     if credential is not None and getattr(settings, credential) is None:
-        return True, f"free tier (no {cls.credential_env()})"  # type: ignore[attr-defined]
+        return True, f"free tier (no RAVN_{credential.upper()})"
     return True, "ready"
 
 
@@ -59,7 +60,7 @@ def _provider_report(settings: Settings, tasks: dict[str, TaskDef]) -> list[str]
         used = [ref.name for ref in task.providers if ref.name in states]
         if used and not any(states[name][0] for name in used):
             lines.append(
-                f"warning: task {task.name} has no enabled provider: it will answer with skipped rows only"
+                f"warning: task {task.name} has no enabled provider; every row will be skipped"
             )
     return lines
 

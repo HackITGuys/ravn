@@ -2,7 +2,9 @@
 
 API docs: https://ipinfo.io/developers/lite-api · https://ipinfo.io/developers/max-api
 Mode:     lookup
-Client:   httpx. Only the `lite` tier is implemented; `max` is phase 2 (TODO).
+Client:   ipinfo, the official SDK (Apache-2.0). Its asynchronous handler runs on the event
+          loop, so no thread hop is needed. Only the `lite` tier is implemented; `max` is
+          phase 2 (TODO).
 """
 
 from __future__ import annotations
@@ -12,27 +14,18 @@ from datetime import timedelta
 from typing import Any, ClassVar
 from urllib.parse import quote
 
-from pydantic import BaseModel, ConfigDict
+import ipinfo
+from ipinfo.error import APIError as IpinfoAPIError
+from ipinfo.exceptions import RequestQuotaExceededError, TimeoutExceededError
 
 from ravn.core.models import Finding, IoC, IoCType
 from ravn.core.ratelimit import RateLimit
 from ravn.intel.tlp import TLP
-from ravn.providers.base import BaseProvider, fact
+from ravn.providers.base import BaseProvider, ProviderError, fact
 
-LITE_URL = "https://api.ipinfo.io/lite/"
 UI_URL = "https://ipinfo.io/"
-
-
-class _Lite(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    asn: str | None = None
-    as_name: str | None = None
-    as_domain: str | None = None
-    country: str | None = None
-    country_code: str | None = None
-    continent: str | None = None
-    bogon: bool = False
+_IPINFO_NOT_FOUND = 404
+_IPINFO_UNAUTHENTICATED = frozenset({401, 403})
 
 
 class IPinfoProvider(BaseProvider):
@@ -42,34 +35,50 @@ class IPinfoProvider(BaseProvider):
     default_tlp: ClassVar[TLP] = TLP.CLEAR
     rate_limit: ClassVar[RateLimit] = RateLimit(per_second=10)
     cache_ttl: ClassVar[timedelta] = timedelta(hours=24)
-    base_urls: ClassVar[tuple[str, ...]] = (LITE_URL,)
 
     credential_attr: ClassVar[str] = "ipinfo_token"
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._sdk: ipinfo.AsyncHandlerLite | None = None
+
+    @property
+    def sdk(self) -> ipinfo.AsyncHandlerLite:
+        """The SDK handler. It is built on first use so that a disabled source allocates nothing."""
+        if self._sdk is None:
+            self._sdk = ipinfo.AsyncHandlerLite(self.secret(self.settings.ipinfo_token))
+        return self._sdk
+
+    async def aclose(self) -> None:
+        if self._sdk is not None:
+            await self._sdk.deinit()
 
     async def lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
         if self.settings.ipinfo_tier != "lite":
             return self.error(ioc, "this tier is not supported yet")
-        response = await self.http.get(
-            f"{LITE_URL}{quote(ioc.value, safe='')}",
-            headers={
-                "Authorization": f"Bearer {self.secret(self.settings.ipinfo_token)}",
-                "Accept": "application/json",
-            },
-        )
-        if response.status_code == 404:
-            return self.not_found(ioc)
-        response.raise_for_status()
-        data = _Lite.model_validate(response.json())
-        if data.bogon:
-            return self.not_found(ioc, raw=response.json())
+        try:
+            details = await self.sdk_await(self.sdk.getDetails, ioc.value)
+        except RequestQuotaExceededError as exc:
+            raise ProviderError("rate limited by the source") from exc
+        except TimeoutExceededError as exc:
+            raise TimeoutError("ipinfo timed out") from exc
+        except IpinfoAPIError as exc:
+            if exc.error_code == _IPINFO_NOT_FOUND:
+                return self.not_found(ioc)
+            if exc.error_code in _IPINFO_UNAUTHENTICATED:
+                raise ProviderError("authentication failed (check the API token)") from exc
+            raise ProviderError("unexpected response from the source") from exc
+        data: dict[str, Any] = dict(details.all)
+        if data.get("bogon"):
+            return self.not_found(ioc, raw=data)
         return self.finding(
             ioc,
             facts=[
-                fact("ASN", data.asn),
-                fact("Network owner", data.as_name),
-                fact("Owner domain", data.as_domain),
-                fact("Country", data.country or data.country_code),
+                fact("ASN", data.get("asn")),
+                fact("Network owner", data.get("as_name")),
+                fact("Owner domain", data.get("as_domain")),
+                fact("Country", data.get("country") or data.get("country_code")),
             ],
             links=[f"{UI_URL}{quote(ioc.value, safe='')}"],
-            raw=response.json(),
+            raw=data,
         )

@@ -70,7 +70,7 @@ packages = ["ravn"]
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["stix2.*", "taxii2client.*"]
+module = ["stix2.*", "taxii2client.*", "shodan.*", "vt.*", "ipinfo.*", "OTXv2.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

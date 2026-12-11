@@ -1,6 +1,6 @@
 # Quality gates, then a multi-arch image on GHCR (NFR-MAINT-03, NFR-OPS-05).
 # Uses only standard GitHub Actions syntax so it also runs on Forgejo Actions.
-# Renovate pins every action to a commit SHA (renovate.json).
+# Dependabot keeps the Actions current (.github/dependabot.yml).
 name: build
 
 on:

@@ -1,25 +1,10 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": [
-    "config:recommended",
-    "docker:pinDigests",
-    "helpers:pinGitHubActionDigests"
+  "description": [
+    "Docker Compose image tags only.",
+    "Dependabot (.github/dependabot.yml) owns the Python packages, the Dockerfile base images",
+    "and the GitHub Actions."
   ],
-  "lockFileMaintenance": {
-    "enabled": true,
-    "schedule": ["before 6am on monday"]
-  },
-  "packageRules": [
-    {
-      "description": "One PR for all GitHub Actions updates",
-      "matchManagers": ["github-actions"],
-      "groupName": "GitHub Actions"
-    },
-    {
-      "description": "Python base images stay on the 3.14 line until we decide to move",
-      "matchManagers": ["dockerfile"],
-      "matchPackageNames": ["python"],
-      "allowedVersions": "/^3\\.14/"
-    }
-  ]
+  "extends": ["config:recommended"],
+  "enabledManagers": ["docker-compose"]
 }

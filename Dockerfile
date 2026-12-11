@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Ravn container image (docs/configuration.md#the-image).
-# Base images use tags here; Renovate pins them by digest and keeps them current (renovate.json).
+# Base images use tags here; Dependabot keeps them current (.github/dependabot.yml).
 
 FROM ghcr.io/astral-sh/uv:0.13 AS uv
 

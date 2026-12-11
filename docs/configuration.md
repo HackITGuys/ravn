@@ -90,7 +90,40 @@ Unknown `RAVN_*` variables are ignored, so an older deployment that still sets a
 
 ### Providers
 
-A provider is **enabled automatically when its required credentials are set**, and is otherwise reported as "not configured". urlscan.io (search) and NVD also work without a key, with lower limits. Every provider also accepts these optional variables (environment only, not secrets files). `<PROVIDER>` is the provider's name from [providers.md](providers.md#names-in-task-files-implemented-in-v01) in upper case, e.g. `RAVN_ABUSECH_THREATFOX_TLP`:
+#### Credentials
+
+A provider is enabled **only when the settings it needs are present**. Credentials come from the
+environment or from `/run/secrets/` (see [Secrets](#secrets) above); Ravn never writes them
+back. Four cases:
+
+- **Needs a credential** — most sources. Without it the provider is disabled: the engine does not
+  call it, no quota is spent, and every row it would have answered carries
+  `not configured: set RAVN_<NAME>`. That is a skip with a reason, not an error, so the task still
+  answers 200 and the remaining sources are unaffected.
+- **Credential raises the quota** (`urlscan`, `nvd`, `free tier` in the report). The source answers
+  without a key at a lower limit, so the provider stays on and uses what it can get. NVD allows 5
+  requests per 30 s without a key and 50 with one.
+- **No credential** (`local_intel`, `attack`, `epss`, `cisa_kev`). Always on; switch off with
+  `RAVN_PROVIDERS_DISABLED`.
+- **Self-hosted** (`misp`) needs an address *and* a key. Either one alone leaves it off, and the
+  report names both.
+
+`ravn --check` prints the resulting matrix and exits:
+
+```
+providers: 6 of 25 enabled
+  on  attack                 ready
+  off misp                   set RAVN_MISP_API_KEY, RAVN_MISP_URL
+  on  nvd                    free tier (no RAVN_NVD_API_KEY)
+warning: task misp has no enabled provider; every row will be skipped
+```
+
+A credential for a source Ravn cannot query yet is read and then ignored: no provider uses it, no
+call is made. In v0.1 that covers CriminalIP, urlquery.net, Malpedia, GitHub Advisory,
+Dependency-Track, CIRCL Passive DNS, mnemonic, Have I Been Pwned and FreshRSS — see the *In code*
+column of [project-description.md §4](project-description.md#4-services).
+
+Every provider also accepts these per-provider overrides (environment only, not secrets files). `<PROVIDER>` is the provider's name from [providers.md](providers.md#names-in-task-files-implemented-in-v01) in upper case, e.g. `RAVN_ABUSECH_THREATFOX_TLP`:
 
 - `RAVN_<PROVIDER>_TLP`: overrides its default TLP.
 - `RAVN_<PROVIDER>_TIMEOUT_SECONDS`: overrides its timeout.
@@ -119,7 +152,7 @@ A provider is **enabled automatically when its required credentials are set**, a
 | `RAVN_HIBP_API_KEY` | Have I Been Pwned |
 | `RAVN_FRESHRSS_URL`, `RAVN_FRESHRSS_USER`, `RAVN_FRESHRSS_API_PASSWORD`, `RAVN_FRESHRSS_VERIFY_TLS` | FreshRSS |
 
-Sources that need no credentials are enabled by default and can be switched off with `RAVN_PROVIDERS_DISABLED`. They are: the local intel store, MITRE ATT&CK, urlscan.io (search), NVD, FIRST EPSS and CISA KEV.
+`RAVN_MISP_URL` and `RAVN_MISP_API_KEY` are both required for MISP. The entries above that have no provider in v0.1 (CriminalIP, urlquery.net, Malpedia, GitHub, Dependency-Track, CIRCL, mnemonic, HIBP, FreshRSS) are inert until that provider is built.
 
 ## `feeds.yaml`
 

@@ -48,7 +48,7 @@ The API is the only surface. There is one process, one endpoint set and one entr
 client
   → POST /v1/tasks/{task}   (bearer token)
   → engine                 picks the task file, validates the indicator, refangs it
-  → providers in parallel  each: cache → rate limiter → httpx → Finding
+  → providers in parallel  each: cache → rate limiter → SDK or httpx → Finding
   → verdict + TLP          worst-case roll-up over the findings that have data
   → TaskResult JSON        every finding, plus a reason for each source that failed
 ```
@@ -61,13 +61,14 @@ The pieces that make that predictable:
 | Failure isolation | A source that returns 401/403, 404, 429, 5xx, a timeout or malformed JSON becomes a `Finding` carrying its error. The request still answers 200 |
 | Caching | Each provider declares a TTL (15 min–24 h depending on how fast the source's data changes). Cache keys never contain a caller identity |
 | Rate limits | One limiter per provider, set to the vendor's documented quota. `Retry-After` is honoured on 429. Five consecutive failures open a circuit for 60 s |
-| Credentials | A provider without its credential is disabled, never called, and reported as "not configured" rather than as an error |
+| Credentials | A provider without its credential is disabled, never called, and reported as "not configured: set RAVN_<NAME>" rather than as an error. Sources that answer without a key (urlscan search, NVD, EPSS, CISA KEV, the local store) stay on at a lower quota |
+| Clients | The vendor's own SDK where one is official and cheap to import (VirusTotal, ipinfo, Shodan, OTX), a thin `httpx` client everywhere else. Both sit behind the same provider interface ([ADR-0003](adr/0003-sdk-policy.md)) |
 | Untrusted data | Everything a source returns is treated as untrusted: escaped, length-limited, and never used to build a URL Ravn fetches |
 | OPSEC | The query TLP (default GREEN, `RAVN_DEFAULT_QUERY_TLP`) suppresses submit tasks and skips sources that would publish what they are asked |
 
 ## 4. Services
 
-Thirteen vendors, twenty-five API surfaces. "In code" means the adapter exists in `src/ravn/providers/` today.
+Thirteen vendors, twenty-five API surfaces. "In code" means the adapter exists in `src/ravn/providers/` today; a credential for a row marked *No* is read and then ignored, because no provider consumes it yet. A provider whose credential is absent is disabled rather than failing, unless it declares a free tier ([configuration.md](configuration.md#credentials)).
 
 ### Reputation and network context
 
