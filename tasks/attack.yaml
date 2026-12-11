@@ -1,4 +1,4 @@
-# Built-in task: /ravn attack <ID or name>
+# Built-in task: POST /v1/tasks/attack  {"value": "<ATT&CK ID or name>"}
 # Needs a feed with `purpose: attack` in feeds.yaml (see config/feeds.example.yaml).
 
 name: attack

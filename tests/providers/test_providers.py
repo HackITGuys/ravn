@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -26,15 +25,20 @@ from ravn.providers.abusech import (
 )
 from ravn.providers.abuseipdb import AbuseIPDBProvider
 from ravn.providers.base import BaseProvider, UnsafeURLError
-from ravn.providers.circl_hashlookup import CIRCLHashlookupProvider
-from ravn.providers.crtsh import CrtShProvider
-from ravn.providers.datasets import CloudRangesProvider, TorExitsProvider
-from ravn.providers.greynoise import GreyNoiseProvider
+from ravn.providers.c99 import (
+    HostToIPProvider,
+    IPReputationProvider,
+    IPToDomainsProvider,
+    PhoneProvider,
+    SubdomainProvider,
+    TorCheckerProvider,
+    WAFProvider,
+    WhoisProvider,
+)
 from ravn.providers.ipinfo import IPinfoProvider
 from ravn.providers.local import AttackProvider, LocalIntelProvider
 from ravn.providers.misp import MISPProvider
 from ravn.providers.otx import OTXProvider
-from ravn.providers.rdap import RDAPProvider
 from ravn.providers.shodan import ShodanProvider
 from ravn.providers.urlscan import URLscanProvider
 from ravn.providers.virustotal import VirusTotalProvider, url_id
@@ -51,13 +55,21 @@ DOMAIN = IoC(type=IoCType.DOMAIN, value="example.com", original="example.com")
 URL = IoC(type=IoCType.URL, value="http://example.com/payload.exe", original="x")
 SHA = IoC(type=IoCType.SHA256, value="a" * 63 + "1", original="x")
 CVE = IoC(type=IoCType.CVE, value="CVE-2021-44228", original="CVE-2021-44228")
+PHONE = IoC(type=IoCType.PHONE, value="+31612345678", original="+31612345678")
 
 MakeProvider = Callable[..., BaseProvider]
 Fixture = Callable[[str, str], Any]
 
 HTTP_CASES: list[tuple[type[BaseProvider], IoC, dict[str, Any]]] = [
     (AbuseIPDBProvider, IP, {"abuseipdb_api_key": KEY}),
-    (GreyNoiseProvider, IP, {"greynoise_api_key": KEY}),
+    (SubdomainProvider, DOMAIN, {"c99_api_key": KEY}),
+    (IPReputationProvider, IP, {"c99_api_key": KEY}),
+    (PhoneProvider, PHONE, {"c99_api_key": KEY}),
+    (WAFProvider, URL, {"c99_api_key": KEY}),
+    (HostToIPProvider, DOMAIN, {"c99_api_key": KEY}),
+    (IPToDomainsProvider, IP, {"c99_api_key": KEY}),
+    (WhoisProvider, DOMAIN, {"c99_api_key": KEY}),
+    (TorCheckerProvider, IP, {"c99_api_key": KEY}),
     (IPinfoProvider, IP, {"ipinfo_token": KEY}),
     (ShodanProvider, IP, {"shodan_api_key": KEY}),
     (URLhausProvider, URL, {"abusech_auth_key": KEY}),
@@ -66,17 +78,12 @@ HTTP_CASES: list[tuple[type[BaseProvider], IoC, dict[str, Any]]] = [
     (YARAifyProvider, SHA, {"abusech_auth_key": KEY}),
     (OTXProvider, DOMAIN, {"otx_api_key": KEY}),
     (MISPProvider, IP, {"misp_url": "https://misp.example", "misp_api_key": KEY}),
-    (RDAPProvider, DOMAIN, {}),
-    (CrtShProvider, DOMAIN, {}),
     (URLscanProvider, DOMAIN, {"urlscan_api_key": KEY}),
     (VirusTotalProvider, SHA, {"virustotal_api_key": KEY}),
-    (CIRCLHashlookupProvider, SHA, {}),
     (NVDProvider, CVE, {"nvd_api_key": KEY}),
     (VulnCheckProvider, CVE, {"vulncheck_api_key": KEY}),
     (EPSSProvider, CVE, {}),
     (CISAKEVProvider, CVE, {}),
-    (TorExitsProvider, IP, {}),
-    (CloudRangesProvider, IP, {}),
 ]
 _IDS = [cls.name for cls, _, _ in HTTP_CASES]
 
@@ -118,11 +125,7 @@ async def test_timeouts(
     assert finding.status == "timeout"
 
 
-@pytest.mark.parametrize(
-    ("cls", "ioc", "settings"),
-    [c for c in HTTP_CASES if c[0] is not TorExitsProvider],
-    ids=[i for i in _IDS if i != "tor_exits"],
-)
+@pytest.mark.parametrize(("cls", "ioc", "settings"), HTTP_CASES, ids=_IDS)
 @respx.mock
 async def test_malformed_responses(
     make_provider: MakeProvider, cls: type[BaseProvider], ioc: IoC, settings: dict[str, Any]
@@ -137,7 +140,7 @@ async def test_malformed_responses(
     [
         (cls, ioc)
         for cls, ioc, settings in HTTP_CASES
-        if settings and cls not in (GreyNoiseProvider, URLscanProvider, NVDProvider)
+        if settings and cls not in (URLscanProvider, NVDProvider)
     ],
 )
 async def test_not_configured_without_credentials(
@@ -208,18 +211,6 @@ async def test_abuseipdb(make_provider: MakeProvider, fixture_json: Fixture) -> 
 
 
 @respx.mock
-async def test_greynoise(make_provider: MakeProvider, fixture_json: Fixture) -> None:
-    route = respx.get("https://api.greynoise.io/v3/community/203.0.113.10")
-    provider = make_provider(GreyNoiseProvider)
-    route.mock(return_value=httpx.Response(200, json=fixture_json("greynoise", "malicious")))
-    assert (await provider.run_lookup(IP, {})).verdict is Verdict.MALICIOUS
-    assert "key" not in route.calls.last.request.headers  # works without a key
-    route.mock(return_value=httpx.Response(200, json=fixture_json("greynoise", "riot")))
-    assert (await provider.run_lookup(IP, {})).verdict is Verdict.HARMLESS
-    route.mock(return_value=httpx.Response(404, json=fixture_json("greynoise", "not_observed")))
-    assert (await provider.run_lookup(IP, {})).status == "not_found"
-
-
 @respx.mock
 async def test_ipinfo(make_provider: MakeProvider, fixture_json: Fixture) -> None:
     route = respx.get("https://api.ipinfo.io/lite/203.0.113.10").mock(
@@ -336,15 +327,6 @@ async def test_virustotal(make_provider: MakeProvider, fixture_json: Fixture) ->
 
 
 @respx.mock
-async def test_circl_hashlookup(make_provider: MakeProvider, fixture_json: Fixture) -> None:
-    route = respx.get(f"https://hashlookup.circl.lu/lookup/sha256/{SHA.value}")
-    provider = make_provider(CIRCLHashlookupProvider)
-    route.mock(return_value=httpx.Response(200, json=fixture_json("circl_hashlookup", "known")))
-    assert (await provider.run_lookup(SHA, {})).verdict is Verdict.HARMLESS
-    route.mock(return_value=httpx.Response(404, json={"message": "Non existing"}))
-    assert (await provider.run_lookup(SHA, {"x": 1})).status == "not_found"
-
-
 @respx.mock
 async def test_urlscan_search(make_provider: MakeProvider, fixture_json: Fixture) -> None:
     route = respx.get(host="urlscan.io", path="/api/v1/search/").mock(
@@ -355,47 +337,8 @@ async def test_urlscan_search(make_provider: MakeProvider, fixture_json: Fixture
     assert finding.links == ["https://urlscan.io/result/0b5f6a6e-0000-4000-8000-000000000001/"]
 
 
-def _rdap_bootstrap(fixture_json: Fixture) -> None:
-    for kind in ("dns", "ipv4", "ipv6", "asn"):
-        respx.get(f"https://data.iana.org/rdap/{kind}.json").mock(
-            return_value=httpx.Response(200, json=fixture_json("rdap", kind))
-        )
-
-
 @respx.mock
-async def test_rdap(make_provider: MakeProvider, fixture_json: Fixture) -> None:
-    _rdap_bootstrap(fixture_json)
-    route = respx.get("https://rdap.registry.example/com/v1/domain/example.com")
-    route.mock(return_value=httpx.Response(200, json=fixture_json("rdap", "domain")))
-    provider = make_provider(RDAPProvider)
-    facts = {f.label: f.value for f in (await provider.run_lookup(DOMAIN, {})).facts}
-    assert facts["Registrar"] == "Example Registrar, Inc."
-    assert facts["Abuse contact"] == "abuse@registrar.example"
-    assert "http://insecure.registry.example/" not in provider.http.base_urls
-
-    recent = (datetime.now(UTC) - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    new = {
-        "ldhName": "example.com",
-        "events": [{"eventAction": "registration", "eventDate": recent}],
-    }
-    route.mock(return_value=httpx.Response(200, json=new))
-    assert (await provider.run_lookup(DOMAIN, {"x": 1})).verdict is Verdict.SUSPICIOUS
-
-    org = IoC(type=IoCType.DOMAIN, value="example.org", original="x")
-    assert (await provider.run_lookup(org, {})).status == "error"  # only an http:// server
-
-
 @respx.mock
-async def test_crtsh(make_provider: MakeProvider, fixture_json: Fixture) -> None:
-    route = respx.get(host="crt.sh").mock(
-        return_value=httpx.Response(200, json=fixture_json("crtsh", "certs"))
-    )
-    finding = await make_provider(CrtShProvider).run_lookup(DOMAIN, {})
-    facts = {f.label: f.value for f in finding.facts}
-    assert facts["Names"] == "3" and facts["Issuers"] == "Example CA, Other CA"
-    assert route.calls.last.request.url.params["q"] == "%.example.com"
-
-
 @respx.mock
 async def test_vulnerability_sources(make_provider: MakeProvider, fixture_json: Fixture) -> None:
     respx.get(host="services.nvd.nist.gov").mock(
@@ -432,39 +375,6 @@ async def test_vulnerability_sources(make_provider: MakeProvider, fixture_json: 
 
 
 @respx.mock
-async def test_datasets(make_provider: MakeProvider) -> None:
-    respx.get("https://check.torproject.org/torbulkexitlist").mock(
-        return_value=httpx.Response(200, text="203.0.113.10\n198.51.100.7\nnot-an-ip\n")
-    )
-    tor = make_provider(TorExitsProvider)
-    assert (await tor.run_lookup(IP, {})).facts[0].value == "yes"
-
-    respx.get("https://ip-ranges.amazonaws.com/ip-ranges.json").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "prefixes": [
-                    {"ip_prefix": "203.0.113.0/24", "region": "eu-north-1", "service": "AMAZON"},
-                    {"ip_prefix": "203.0.113.0/24", "region": "eu-north-1", "service": "EC2"},
-                ],
-                "ipv6_prefixes": [],
-            },
-        )
-    )
-    respx.get("https://www.gstatic.com/ipranges/cloud.json").mock(return_value=httpx.Response(503))
-    respx.get(host="www.cloudflare.com").mock(
-        return_value=httpx.Response(200, text="198.51.100.0/24\n")
-    )
-    cloud = make_provider(CloudRangesProvider)
-    facts = {f.label: f.value for f in (await cloud.run_lookup(IP, {})).facts}
-    assert facts == {
-        "Cloud provider": "AWS",
-        "Service": "EC2",
-        "Region": "eu-north-1",
-        "Network": "203.0.113.0/24",
-    }
-
-
 @respx.mock
 async def test_misp_splits_findings_by_tlp(
     make_provider: MakeProvider, fixture_json: Fixture

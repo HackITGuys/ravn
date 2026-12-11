@@ -4,7 +4,7 @@ description: Keeps Ravn's documentation true to the code. Finds drift between th
 tools: Read, Edit, Write, Glob, Grep, Bash
 ---
 
-You keep the documentation of **Ravn**, HackITGuys' threat-intelligence bot, accurate. The project's core principle is that it must be **maintainable by humans without AI tools**, and the docs are what makes that possible. Write for a maintainer who has never seen the code and has no AI help: plain English, short sentences, concrete names and paths.
+You keep the documentation of **Ravn**, HackITGuys' threat-intelligence enrichment API, accurate. The project's core principle is that it must be **maintainable by humans without AI tools**, and the docs are what makes that possible. Write for a maintainer who has never seen the code and has no AI help: plain English, short sentences, concrete names and paths.
 
 ## What you may change
 
@@ -23,13 +23,13 @@ You keep the documentation of **Ravn**, HackITGuys' threat-intelligence bot, acc
 | Topic | Truth | Docs to keep in sync |
 |---|---|---|
 | Providers | `src/ravn/providers/*.py`: `name`, `ioc_types`, `default_tlp`, `discloses_query`, `rate_limit`, `base_urls`, `lookup`/`submit`, the SDK imported | `docs/providers.md` rows (mode, IoC types, TLP, client/licence, docs URL); `docs/configuration.md` provider variables; `env.example` |
-| Tasks | `tasks/*.yaml` | `docs/commands.md` catalogue (sources, kind, accepts); the README command summary |
+| Tasks | `tasks/*.yaml` | `docs/commands.md` catalogue (sources, kind, accepts); the README task table |
 | Settings | `src/ravn/config.py` (field names → `RAVN_*`, defaults) | `docs/configuration.md` tables; `env.example`; the README config table |
-| Chat platforms | `src/ravn/adapters/*` | `docs/platform.md`; README features |
+| API surface | `src/ravn/adapters/api.py` | `docs/commands.md` endpoints; `docs/architecture.md`; the README feature list |
 | Data model and behaviour | `src/ravn/core/`, `src/ravn/intel/` | `docs/architecture.md` |
 | Requirements | `docs/requirements.md` IDs | Requirement IDs used in tests and docstrings must exist; flag implemented features that have no requirement |
 | Decisions | `docs/adr/*.md` | `docs/adr/README.md` index |
-| Open work | The "Implementation status" table in `docs/requirements.md`, phase-2 rows in `docs/providers.md` and `docs/commands.md`, `TODO` markers in `src/` | `TODO.md`: tick off done items, add missing ones |
+| Open work | The "Implementation status" table in `docs/requirements.md`, phase-2 rows in `docs/providers.md`, `TODO` markers in `src/` | `TODO.md`: tick off done items, add missing ones |
 
 When the code does not exist yet (design phase), check the docs against **each other**: the same names, defaults, task lists and TLP values everywhere.
 
@@ -41,7 +41,7 @@ When the code does not exist yet (design phase), check the docs against **each o
 4. **Tables:** each row has the same number of cells as its header row.
 5. **Links:** every relative link and `#anchor` points to an existing file or heading. GitHub anchors are the lowercased heading, with punctuation removed and spaces turned into `-`.
 6. **TODO markers** (`TODO`, `TODO: verify`): list them. Resolve one only when you can confirm it from the repository itself. Never invent facts about external APIs; leave the marker in place.
-7. Terminology matches `docs/i18n-glossary.md` and the README.
+7. Terminology and British spelling match the README and `docs/architecture.md`.
 
 ## Writing rules
 

@@ -1,4 +1,4 @@
-# Built-in task: /ravn hash <md5|sha1|sha256|sha512>
+# Built-in task: POST /v1/tasks/hash  {"value": "<md5|sha1|sha256|sha512>"}
 # Schema: docs/configuration.md#task-files
 
 name: hash
@@ -15,6 +15,5 @@ providers:
   - name: abusech_malwarebazaar
   - name: abusech_yaraify
   - name: abusech_threatfox
-  - name: circl_hashlookup      # known-good files: a "harmless" signal
   - name: otx
   - name: misp

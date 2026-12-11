@@ -13,7 +13,6 @@ from typing import Any, ClassVar
 
 from ravn.core.models import Finding, IoC, IoCType, Verdict
 from ravn.core.ratelimit import RateLimit
-from ravn.i18n import N_
 from ravn.intel.tlp import TLP
 from ravn.providers.base import BaseProvider, fact
 
@@ -42,6 +41,8 @@ class URLscanProvider(BaseProvider):
     rate_limit: ClassVar[RateLimit] = RateLimit(per_minute=60)
     cache_ttl: ClassVar[timedelta] = timedelta(hours=2)
     base_urls: ClassVar[tuple[str, ...]] = (SEARCH_URL,)
+    credential_attr: ClassVar[str] = "urlscan_api_key"
+    free_tier: ClassVar[bool] = True
 
     async def lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
         headers = {"Accept": "application/json"}
@@ -64,11 +65,11 @@ class URLscanProvider(BaseProvider):
             ioc,
             verdict=Verdict.SUSPICIOUS if flagged else Verdict.UNKNOWN,
             facts=[
-                fact(N_("Scans"), data.get("total", len(results))),
-                fact(N_("Latest scan"), task.get("time")),
-                fact(N_("Page IP"), page.get("ip")),
-                fact(N_("Country"), page.get("country")),
-                fact(N_("Server"), page.get("server")),
+                fact("Scans", data.get("total", len(results))),
+                fact("Latest scan", task.get("time")),
+                fact("Page IP", page.get("ip")),
+                fact("Country", page.get("country")),
+                fact("Server", page.get("server")),
             ],
             links=[f"{RESULT_UI}{uuid}/"] if uuid.replace("-", "").isalnum() else [],
             raw=data,

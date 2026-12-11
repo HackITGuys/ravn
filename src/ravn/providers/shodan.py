@@ -17,7 +17,6 @@ from pydantic import BaseModel, ConfigDict
 
 from ravn.core.models import Finding, IoC, IoCType, Verdict
 from ravn.core.ratelimit import RateLimit
-from ravn.i18n import N_
 from ravn.intel.tlp import TLP
 from ravn.providers.base import BaseProvider, fact
 
@@ -49,8 +48,7 @@ class ShodanProvider(BaseProvider):
     cache_ttl: ClassVar[timedelta] = timedelta(hours=12)
     base_urls: ClassVar[tuple[str, ...]] = (BASE_URL,)
 
-    def is_configured(self) -> bool:
-        return self.settings.shodan_api_key is not None
+    credential_attr: ClassVar[str] = "shodan_api_key"
 
     async def lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
         response = await self.http.get(
@@ -67,13 +65,13 @@ class ShodanProvider(BaseProvider):
             ioc,
             verdict=verdict,
             facts=[
-                fact(N_("Open ports"), ", ".join(str(p) for p in sorted(host.ports)[:20])),
-                fact(N_("Known vulnerabilities"), len(vulns) or None),
-                fact(N_("Hostnames"), ", ".join(host.hostnames[:5])),
-                fact(N_("Organisation"), host.org or host.isp),
-                fact(N_("Operating system"), host.os),
-                fact(N_("Country"), host.country_name),
-                fact(N_("Last update"), host.last_update),
+                fact("Open ports", ", ".join(str(p) for p in sorted(host.ports)[:20])),
+                fact("Known vulnerabilities", len(vulns) or None),
+                fact("Hostnames", ", ".join(host.hostnames[:5])),
+                fact("Organisation", host.org or host.isp),
+                fact("Operating system", host.os),
+                fact("Country", host.country_name),
+                fact("Last update", host.last_update),
             ],
             tags=host.tags,
             links=[f"{UI_URL}{quote(ioc.value, safe='')}"],

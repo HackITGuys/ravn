@@ -17,7 +17,7 @@ Fill in every field below before writing code. Take values from the vendor's doc
 
 | Field | Question |
 |---|---|
-| `name` | Short, lowercase, `a-z0-9_`, e.g. `greynoise`. It becomes the module name, the name used in task files and the `RAVN_<NAME>_*` settings |
+| `name` | Short, lowercase, `a-z0-9_`, e.g. `abuseipdb`. It becomes the module name, the name used in task files and the `RAVN_<NAME>_*` settings |
 | Capabilities | What does the source tell us? |
 | IoC types | Which of: ipv4, ipv6, domain, url, md5, sha1, sha256, sha512, email, cve, asn, btc, attack, text |
 | Mode | Lookup only, or also submit (scan, upload, report, add)? Submit → a separate `submit()` method and a `kind: submit` task |
@@ -47,7 +47,7 @@ If the source was listed under "Candidates", move it.
 4. **Map the response onto a `Finding`:**
    - Map to a `Verdict`, with clear thresholds written as module constants.
    - Optionally a `score` from 0 to 100, where higher means more malicious.
-   - **`facts`:** each label is an English string wrapped in `N_()`, and each value is source data, which is untrusted.
+   - **`facts`:** each label is a plain English string; each value is source data, which is untrusted.
    - **`links`:** only to the provider's own web UI.
 5. **Rules:**
    - Percent-encode IoC values in URL paths: `quote(ioc.value, safe="")`.
@@ -78,9 +78,9 @@ If the source was listed under "Candidates", move it.
 
 ## 6. Strings
 
-- Every new `N_()` / `_()` string is English.
-- Run `uv run ravn i18n extract` to refresh `messages.pot`.
-- Leave `nb` and `es` empty; they fall back to English. The `translator` agent fills them later.
+- Every label and message the provider writes is plain English. There is no translation layer
+  any more (ADR-0008): the API returns strings as they are.
+- Source data is never reworded or normalised into Ravn's own vocabulary.
 
 ## 7. Wire it into tasks
 

@@ -2,51 +2,51 @@
 
 This document describes how Ravn is built. Read it before changing any code. Requirements IDs (FR-…, NFR-…) refer to [requirements.md](requirements.md).
 
+Ravn is an **API-only** service. [ADR-0007](adr/0007-api-first-scope.md) made the FastAPI app the product, and [ADR-0008](adr/0008-remove-chat-interfaces.md) removed the chat interfaces, the CLI, MCP and i18n.
+
 ## 1. Overview
 
-Ravn uses a **ports-and-adapters** design ([ADR-0001](adr/0001-ports-and-adapters.md)):
+Ravn keeps the **ports-and-adapters** design of [ADR-0001](adr/0001-ports-and-adapters.md), with one adapter left:
 
-- **Chat platforms and other front ends are adapters.** They turn incoming events into a platform-neutral `Request` and render a `TaskResult` back.
-- **All logic lives in the core.** That covers TLP, tasks, providers, the intel store and caching. The core has no knowledge of Discord or any other platform.
+- **The core holds all logic.** That covers TLP, tasks, providers, the intel store and caching.
+- **`adapters/api.py` is the only adapter.** It turns an HTTP request into a `Request` and returns a `TaskResult` as JSON. It contains no task logic.
 
 ```
- Discord adapter      REST API (FastAPI)      MCP server      CLI (Click)
- (later: Slack, Mattermost, Teams, Matrix)
-        │                    │                     │               │
-        └──── normalise → Request{platform, context, user, locale, task, args, query_tlp}
-                              │
-                OPSEC check (query TLP) ── NOTICE log line
-                              │
-                Task engine (tasks/*.yaml: IoC types → providers, verdict strategy)
-                              │  asyncio.gather, one timeout per provider
-        Local intel store ─┬─ Provider registry ── TTL cache ── rate limiter ── circuit breaker
-        (STIX/TAXII/MISP)  │                       │
-                           └─ Providers (one module each: lookup() / submit() → Finding{tlp, …})
-                              │
-                Result TLP label → Renderer (Discord embeds/files · JSON · STIX/MISP export) → i18n
+HTTP client (bearer token, RAVN_API_TOKEN)
+        │
+        │  POST /v1/tasks/{task}  {"value": "…", "tlp": "green"}
+        ▼
+  Request{task, query_tlp}
+        │
+  OPSEC check (query TLP) ── NOTICE log line
+        │
+  Task engine (tasks/*.yaml: IoC types → providers, verdict strategy)
+        │  asyncio.gather, one timeout per provider
+  Local intel store ─┬─ Provider registry ── TTL cache ── rate limiter ── circuit breaker
+  (STIX/TAXII/MISP)  │                       │
+                     └─ Providers (one module each: lookup() / submit() → Finding{tlp, …})
+        │
+  Result TLP label → TaskResult (JSON) → GET /v1/results/{id}/{stix|misp}
 ```
 
 ## 2. Runtime model
 
-- **One process, one asyncio event loop.** `ravn run` starts:
-  - the enabled chat adapters
-  - the FastAPI app (REST, MCP, health, metrics)
-  - the feed poller
+- **One process, one asyncio event loop.** The console script `ravn` (→ `src/ravn/__main__.py:main`) starts three jobs:
+  - **uvicorn**, serving the FastAPI app on `RAVN_API_HOST` / `RAVN_API_PORT`
+  - the **feed poller** (`feeds.run_forever`)
+  - **housekeeping**, which every hour purges expired cache rows and expired results
+- **`python -m ravn` is equivalent.** There are no subcommands: `run`, `lookup`, `feeds sync`, `check-config` and `i18n` are gone ([ADR-0008](adr/0008-remove-chat-interfaces.md)).
+- **`ravn --check`** validates the environment, the task files and `feeds.yaml`, prints a one-line summary and exits; it exits non-zero on a configuration error. This is what CI runs.
+- **The API is the component whose death matters.** If uvicorn stops, Ravn logs CRITICAL and cancels the other jobs.
 - **Sync SDKs** (e.g. `shodan`, `pymisp`) are called through `asyncio.to_thread` so they never block the loop.
-- **One image.** It provides these subcommands:
-  - `ravn run`: everything enabled in config
-  - `ravn mcp --stdio`: MCP over stdio, for local AI assistants
-  - `ravn lookup <task> <value> [--json] [--tlp LABEL]`: one-off CLI lookup
-  - `ravn feeds sync [NAME]`: run a feed sync now
-  - `ravn i18n extract|update|compile`: manage translation catalogs
-  - `ravn check-config`: validate env, `feeds.yaml` and task files, then exit
+- **One image.** The Dockerfile has `ENTRYPOINT ["ravn"]` and no `CMD`.
 - **State lives in one SQLite database** under `RAVN_DATA_DIR` (default `/data`). See §8.
 
 ## 3. Source layout
 
 ```
 src/ravn/
-  cli.py                 Click entry point (`ravn`)
+  __main__.py            the `ravn` entrypoint: serve, or `--check` and exit
   config.py              pydantic-settings: RAVN_* env + /run/secrets
   logging.py             RFC 5424 levels, JSONL file handler, secret redaction
   metrics.py             Prometheus counters (exposed only when enabled)
@@ -59,7 +59,7 @@ src/ravn/
     tasks.py             loads and validates tasks/*.yaml
     cache.py             TTL cache (SQLite)
     ratelimit.py         per-provider limiter, daily quota, circuit breaker
-    stores.py            stored results and user preferences
+    stores.py            stored results
     db.py                the SQLite database
   intel/
     tlp.py               TLP model, ordering, mappings (STIX 1.0/2.0, MISP)
@@ -73,16 +73,9 @@ src/ravn/
     base.py              BaseProvider, DatasetProvider, ProviderHTTP, helpers
     <name>.py            one module per source or family (abusech.py, vulnerabilities.py, …)
   adapters/
-    render.py            shared, safe rendering (labels, defanging, control-character stripping)
-    discord/             bot, renderer, command translator
-    api.py               FastAPI (REST, health, metrics)
-    text.py              CLI output
-  i18n/
-    __init__.py          Translator, locale resolution, N_/NP_ markers
-    catalog.py           `ravn i18n …` (extract, check, update, init, compile)
-    locales/messages.pot, locales/{nb,es}/LC_MESSAGES/messages.po
+    api.py               FastAPI (REST, health, metrics) — the only adapter
 tasks/*.yaml             built-in task definitions
-config/*.example.yaml    example feeds.yaml
+config/feeds.example.yaml  example feeds.yaml
 tests/                   pytest; shared fixtures in conftest.py
   providers/fixtures/<name>/*.json   synthesised, sanitised API responses
 ```
@@ -106,13 +99,14 @@ class IoCType(StrEnum):
     ASN = "asn"
     BTC = "btc"
     ATTACK = "attack"
+    PHONE = "phone"  # E.164, e.g. "+31612345678"
     TEXT = "text"  # free text, e.g. ATT&CK names
 
 
 class IoC(BaseModel):  # frozen
     type: IoCType
     value: str  # normalised and refanged, e.g. "example.com"
-    original: str  # exactly what the user sent
+    original: str  # exactly what the caller sent
 
 
 class Verdict(StrEnum):  # severity: malicious > suspicious > harmless > unknown
@@ -123,9 +117,8 @@ class Verdict(StrEnum):  # severity: malicious > suspicious > harmless > unknown
 
 
 class Fact(BaseModel):
-    label: str  # English msgid, translated at render time
-    value: str  # data from the source: UNTRUSTED, never translated ...
-    translate_value: bool = False  # ... unless it is one of Ravn's own msgids ("yes")
+    label: str  # English label written by Ravn itself
+    value: str  # either Ravn's own text or data from the source: UNTRUSTED
 
 
 class Finding(BaseModel):
@@ -140,13 +133,18 @@ class Finding(BaseModel):
     links: list[str] = []  # https links to the provider's own web UI
     tlp: TLP
     raw: dict[str, Any] = {}  # response data, for JSON/STIX export
-    error: str | None = None  # English msgid for error/timeout/skipped
+    error: str | None = None  # why the source has no data
     cached: bool = False
     fetched_at: datetime
 
 
+class Request(BaseModel):
+    task: str
+    query_tlp: TLP = TLP.GREEN  # OPSEC label of the question, not of the answer
+
+
 class TaskResult(BaseModel):
-    id: str  # UUIDv7; used by export and "show in my language"
+    id: str  # UUIDv7; used by the export endpoint
     task: str
     ioc: IoC
     request: Request
@@ -155,17 +153,15 @@ class TaskResult(BaseModel):
     tlp: TLP  # most restrictive TLP among the findings with data
     started_at: datetime
     finished_at: datetime
-
-
-class Request(BaseModel):
-    platform: Literal["discord", "api", "mcp", "cli"]
-    context: PlatformContext  # guild_id, channel_id, is_dm
-    user_id: str
-    locale: str = "en"  # resolved by the i18n precedence rules (§11)
-    task: str
-    args: dict[str, str] = {}
-    query_tlp: TLP = TLP.GREEN
 ```
+
+**Notes:**
+
+- **`Request` has no caller context.** The task and the query TLP are all it holds: there is no platform, guild, channel, user ID or locale ([ADR-0008](adr/0008-remove-chat-interfaces.md)).
+- **`Fact` carries no translation hint.** `translate_value` is gone. `label` is text Ravn writes; `value` is Ravn's own text or data from the source.
+- **`flag(label, value)` returns a `Fact` whose value is `yes` or `no`.** Nothing rewrites or translates it.
+- **Errors carry `message`, not `msgid`.** `TaskRefusedError.message` and `IoCError.message` hold the text handed to the caller.
+- `TaskResult.request` is stored with the result, so an export shows the query TLP it was asked under.
 
 ## 5. Providers
 
@@ -186,6 +182,8 @@ class ExampleProvider(BaseProvider):
     async def submit(self, ioc: IoC, params: Mapping[str, Any]) -> Finding: ...  # optional
 ```
 
+The registry (`providers/__init__.py`) holds: `local_intel`, `attack`, `abuseipdb`, `ipinfo`, `shodan`, `abusech_urlhaus`, `abusech_threatfox`, `abusech_malwarebazaar`, `abusech_yaraify`, `otx`, `misp`, `urlscan`, `virustotal`, `nvd`, `vulncheck`, `epss` and `cisa_kev`. `RAVN_PROVIDERS_DISABLED` switches individual providers off.
+
 `BaseProvider` supplies:
 
 - **`self.http`.** A shared `httpx.AsyncClient` wrapper that:
@@ -196,10 +194,10 @@ class ExampleProvider(BaseProvider):
   - verifies TLS
   - sets the `User-Agent: Ravn/<version>` header
 - **Helpers.**
-  - `self.finding(...)`, `self.not_found()`, `self.error(msgid)` and `self.skipped(msgid)`. These fill in `provider`, `tlp` and `fetched_at`.
+  - `self.finding(...)`, `self.not_found()`, `self.error(message)` and `self.skipped(message)`. These fill in `provider`, `tlp` and `fetched_at`.
   - `self.secret(setting)` for API keys.
   - The module functions `fact(label, value)` and `flag(label, bool)` for facts.
-- **`DatasetProvider`.** For downloaded lists (Tor exits, cloud ranges, CISA KEV). It loads and refreshes the data, keeps the previous copy if a refresh fails, and is never cached.
+- **`DatasetProvider`.** For downloaded lists (the CISA KEV catalog). It loads and refreshes the data, keeps the previous copy if a refresh fails, and is never cached.
 - **Settings access** through `self.settings`. The provider's `RAVN_<NAME>_*` fields are defined in `config.py`.
 
 **Rules:**
@@ -224,35 +222,30 @@ A **task** is a YAML file in `tasks/`. Operators can add or override tasks throu
 - its timeout
 - whether it is a `lookup` or a `submit` task
 
-The schema is in [configuration.md](configuration.md#task-files). Example: [tasks/enrich-ip.yaml](../tasks/enrich-ip.yaml).
+The schema is in [configuration.md](configuration.md#task-files). Example: [tasks/enrich-ip.yaml](../tasks/enrich-ip.yaml). The tasks themselves are catalogued in [commands.md](commands.md).
 
 **Engine flow (`core/engine.py`):**
 
-1. **Parse the input.** Detect, refang and validate the IoC (`core/ioc.py`). Reject private and reserved IPs, malformed values and IoC types the task does not accept.
-2. **Check the task.** Refuse unknown tasks. There is no access check (§7).
+1. **Parse the input.** Detect, refang and validate the IoC (`core/ioc.py`). Reject private and reserved IPs, malformed values and IoC types the task does not accept. Input errors become a 422 response.
+2. **Check the task.** Refuse unknown tasks with a 403 response. There is no access check (§7).
 3. **Apply query OPSEC.** If `query_tlp` is AMBER or higher, a `submit` task is refused, and providers with `discloses_query: true` are skipped (§9.2, item 3).
 4. **Fan out.** Run every configured provider through `asyncio.gather`. Each call goes through the cache, then the circuit breaker, then the rate limiter, then the provider, and has its own timeout. The task also has an overall timeout.
 5. **Aggregate** the verdict with the task's strategy:
    - `worst` (default): the most severe verdict any provider gave.
    - `weighted`: providers weighted by the factors in the task file.
 6. **Label the result** with the most restrictive TLP among the findings with data (§9.2), and build the `TaskResult`.
-7. **Store the result** for export and re-rendering (§8).
-8. **Render** in the requester's locale.
+7. **Store the result** for export (§8).
+8. **Return** the `TaskResult` as JSON.
+
+`POST /v1/extract` runs the same engine: it extracts every IoC from the text (up to `RAVN_EXTRACT_MAX_IOCS`), runs the matching task for each, and returns the results with a count of the skipped IoCs and a list of the unsupported ones.
 
 ## 7. Access
 
-[ADR-0006](adr/0006-open-access.md) records this decision: **Ravn has no access control of its own.** Everyone who can use the bot may run every task and sees every finding, whatever its TLP. It replaces the team-level model of [ADR-0002](adr/0002-team-level-access-and-tlp.md).
+[ADR-0006](adr/0006-open-access.md) records this decision: **Ravn has no access control of its own.** Everyone who holds the token may run every task and sees every finding, whatever its TLP.
 
-Who can use Ravn is decided outside Ravn:
-
-- **Discord:**
-  - Keep the application private ("Public Bot" off in the Developer Portal), so that only its owners can add it to a server.
-  - Install it only in servers where everyone may see everything, including TLP:RED.
-  - To limit it to certain roles or channels, use the server's own settings: Server Settings → Integrations → Ravn ([platform.md](platform.md#discord-v1)).
-  - Commands work in every channel, thread and DM.
-- **REST and MCP:** one bearer token, `RAVN_API_TOKEN`, compared in constant time. When it is not set, every `/v1` call is refused.
-- **CLI:** whoever can run commands inside the container.
-- **Every invocation is logged at NOTICE:** platform, guild, channel, user ID, task and IoC type. The IoC value itself is logged only at INFO.
+- **One bearer token.** `RAVN_API_TOKEN`, compared in constant time. When it is not set, every `/v1` call is refused with 401.
+- **The token is the whole boundary.** Who holds it is decided outside Ravn.
+- **Every task run is logged at NOTICE:** task, IoC type, verdict and result ID. The IoC value itself is logged only at INFO.
 
 An audit log is on the TODO list.
 
@@ -260,16 +253,17 @@ An audit log is on the TODO list.
 
 Ravn keeps everything in one SQLite database (`/data/ravn.sqlite3`, WAL mode):
 
-| Table | Purpose | Retention |
-|---|---|---|
-| `cache` | Provider responses, keyed by provider + IoC + params | Per provider `cache_ttl` |
-| `results` | Recent `TaskResult`s for `export` and "show in my language" | `RAVN_RESULT_RETENTION` (default 24 h) |
-| `user_prefs` | Per-user locale choice (`platform`, `user_id`, `locale`) | Until reset |
-| `intel_indicators` | Indicators from TAXII, MISP feeds and imports, each with its TLP, source and validity | `valid_until`, or the feed's `max_age` (default 90 days) |
-| `intel_objects` | Other STIX objects, e.g. the ATT&CK knowledge base | Replaced on every sync |
-| `feed_state` | Last sync time, `added_after` cursor, counts, last error per feed | Kept |
+| Table | Columns | Purpose | Retention |
+|---|---|---|---|
+| `cache` | `key`, `value`, `expires_at` | Provider responses, keyed by provider + IoC + params | Per provider `cache_ttl` |
+| `results` | `id`, `created_at`, `payload` | Stored `TaskResult`s for export | `RAVN_RESULT_RETENTION` (default 24 h) |
+| `intel_indicators` | feed, IoC type, value, TLP, verdict, label, source ref, validity | Indicators from TAXII, MISP feeds and imports, each with its TLP, source and validity | `valid_until`, or the feed's `max_age` (default 90 days) |
+| `intel_objects` | feed, id, type, external ID, name, TLP, payload | Other STIX objects, e.g. the ATT&CK knowledge base | Replaced on every sync |
+| `feed_state` | name, last sync, cursor, object count, last error | Last sync time, `added_after` cursor, counts, last error per feed | Kept |
 
-Cache keys never include the user, so everyone shares the cache. Cached findings keep their TLP label.
+- **There are no user preferences.** `user_prefs` was dropped with the chat interfaces ([ADR-0008](adr/0008-remove-chat-interfaces.md)).
+- **The results schema is replaced, not migrated.** A database from an older version has `results` and `user_prefs` dropped and recreated at startup.
+- Cache keys never include the caller, so everyone shares the cache. Cached findings keep their TLP label.
 
 ## 9. Traffic Light Protocol (TLP)
 
@@ -297,9 +291,9 @@ The labels are ordered: CLEAR < GREEN < AMBER < AMBER+STRICT < RED. TLP 1.0 used
    - Internal systems and personal data default to **AMBER** or **AMBER+STRICT**.
    - Data imported from MISP, STIX or TAXII **keeps its own markings**. If an object has several markings, the most restrictive one applies.
    - Defaults are listed per source in [providers.md](providers.md) and can be overridden with `RAVN_<PROVIDER>_TLP`.
-2. **Result label.** Every finding is shown, with its own TLP. The result as a whole is labelled with the most restrictive TLP among its findings with data (for example TLP:RED if one MISP event is RED), shown in the embed footer. Rows without data (no data, not configured, error, timeout) carry no source information and do not count.
-3. **Query OPSEC.** The person asking can label the *question* itself with the `tlp` option on any task, e.g. `/ravn domain example.com tlp:amber`. The default comes from `RAVN_DEFAULT_QUERY_TLP` (`green`). For a query labelled AMBER or higher:
-   - `submit` tasks are refused (URL scans, uploads, MISP/ThreatFox submissions).
+2. **Result label.** Every finding is returned, with its own TLP. The result as a whole is labelled in `TaskResult.tlp` with the most restrictive TLP among its findings with data (for example TLP:RED if one MISP event is RED). Rows without data (no data, not configured, error, timeout) carry no source information and do not count.
+3. **Query OPSEC.** The caller can label the *question* itself with the `tlp` field of `POST /v1/tasks/{task}`, e.g. `{"value": "example.com", "tlp": "amber"}`. The default comes from `RAVN_DEFAULT_QUERY_TLP` (`green`). For a query labelled AMBER or higher:
+   - `submit` tasks are refused.
    - Lookup providers with `discloses_query: true` are skipped.
 
    This stops an indicator from an ongoing investigation being leaked to a service where the adversary might see it.
@@ -314,13 +308,13 @@ The labels are ordered: CLEAR < GREEN < AMBER < AMBER+STRICT < RED. TLP 1.0 used
 | STIX 2.1 TLP 2.0 marking-definitions | 1:1 |
 | STIX 2.1 TLP 1.0 marking-definitions | WHITE→CLEAR, GREEN, AMBER, RED |
 | MISP tags | `tlp:clear`/`tlp:white`→CLEAR, `tlp:green`, `tlp:amber`, `tlp:amber+strict`, `tlp:red` |
-| Unmarked imported data | The feed's `default_tlp`. `/ravn import` makes the `tlp` option mandatory for unmarked files |
+| Unmarked imported data | The feed's `default_tlp` |
 
 The marking-definition object IDs are constants in `intel/tlp.py`. They come from the published OASIS and FIRST definitions and are never typed in by hand elsewhere.
 
 ## 10. Threat-intel formats and the local intel store
 
-[ADR-0004](adr/0004-stix-taxii-misp-intel-store.md) records this decision.
+[ADR-0004](adr/0004-stix-taxii-misp-intel-store.md) records this decision. [ADR-0008](adr/0008-remove-chat-interfaces.md) leaves this section untouched.
 
 - **STIX 2.1** (`intel/stix.py`, built on OASIS `stix2`):
   - **Import.** Bundles become `intel_indicators` and `intel_objects`. Simple equality patterns are matched against IoCs (e.g. `[ipv4-addr:value = '…']`, `[file:hashes.'SHA-256' = '…']`). More complex patterns are stored and displayed but not matched.
@@ -338,42 +332,24 @@ The marking-definition object IDs are constants in `intel/tlp.py`. They come fro
 - **MISP** (`intel/misp.py`, the MISP REST API over httpx; see [ADR-0005](adr/0005-misp-over-rest.md)):
   - **API:** attribute search (used by lookups and the `misp` task); adding events and sightings (submit).
   - **Feeds:** MISP feed format, i.e. `manifest.json` plus event files.
-  - **Export:** `export` writes a native MISP event or a STIX bundle. Conversion between the two formats with misp-stix is not implemented yet.
-- **Imports through Discord** (`/ravn import` with an attached file) have hard limits:
-  - file size: `RAVN_IMPORT_MAX_BYTES`, default 5 MiB
-  - object count: `RAVN_IMPORT_MAX_OBJECTS`, default 10 000
-  - JSON nesting depth: 64
+  - **Export:** `GET /v1/results/{id}/misp` writes a native MISP event, `…/stix` a STIX bundle. Conversion between the two formats with misp-stix is not implemented yet.
+- **Import limits.** A bundle or MISP event taken into the store is bounded by `RAVN_IMPORT_MAX_BYTES` (default 5 MiB), `RAVN_IMPORT_MAX_OBJECTS` (default 10 000) and a JSON nesting depth of 64.
 - **Lookups check the store first,** through the `local_intel` provider. A match is shown as "seen in feed *X*", with that feed's TLP.
 
-## 11. Rendering and i18n
+## 11. Rendering and i18n (removed)
 
-- **Text and translation:**
-  - Every text Ravn writes itself goes through gettext: labels, verdicts, errors, help, and command names and descriptions.
-  - `Fact.label` and error messages are English msgids, translated at render time.
-  - Data returned by sources (`Fact.value`, tags) is shown as-is, **never translated**.
-- **Locale precedence:**
-  1. the user's own choice (`/ravn language`, stored in `user_prefs`)
-  2. the user's Discord client locale, if Ravn has that language
-  3. `RAVN_DEFAULT_LOCALE`
-  4. `en`
-- **Shared channels:** a result is rendered in the requester's locale. The "🌐 Show in my language" button re-renders the stored result ephemerally for whoever clicks it, so a language choice only affects that user.
-- **Shipped catalogs:** only `en` has content. `nb` (Norwegian Bokmål) and `es` (Spanish) exist as empty catalogs, so any missing translation falls back to English.
-- **Discord locale mapping:** `no` → `nb`; `es-ES` and `es-419` → `es`.
-- **Command strings:** Discord command names, command descriptions and option descriptions sit in the same catalog, with the contexts `discord:command-name`, `discord:command-description` and `discord:option-description`. Labels in Python code are marked with `N_()` (a no-op marker) and translated at render time with `_()`.
-- **Terminology:** IoC values, TLP labels, ATT&CK IDs, product names and other fixed terms are never translated. See [i18n-glossary.md](i18n-glossary.md).
+Removed by [ADR-0008](adr/0008-remove-chat-interfaces.md): there is no text renderer and no translation layer. Ravn returns `TaskResult` JSON, and the data from each source is returned as received.
 
 ## 12. Security model
 
 | Threat | Control |
 |---|---|
-| **Leaked API keys** | Keys come from env or `/run/secrets` only. A log filter redacts every configured secret value. Error messages shown in chat never contain request details |
+| **Leaked API keys** | Keys come from env or `/run/secrets` only. A log filter redacts every configured secret value. Error responses carry no request details |
 | **SSRF:** Ravn made to fetch internal or attacker URLs | Ravn never fetches a user-supplied URL or host. `BaseProvider.http` only talks to the provider's `base_urls` |
-| **Malicious links in chat** | IoCs and URLs inside source data are defanged (`hxxp[://]`, `example[.]com`, `1.2.3[.]4`). Ravn never puts URLs in message content, and plain-text replies suppress embeds, so Discord's crawler never visits attacker infrastructure |
-| **Mention and markdown injection** through source data (e.g. a WHOIS org name "@everyone") | `AllowedMentions.none()` on every message. All untrusted values are markdown-escaped and length-limited |
-| **Prompt injection** through MCP: source data instructing the AI assistant | MCP tool results put untrusted data in a clearly labelled `untrusted_data` field, with a notice. Ravn itself never runs an LLM |
-| **TLP leaks** | Ravn shows every finding to everyone who can use it (ADR-0006), so the boundary is who can reach the bot: a private Discord application, the servers it is installed in, Discord's integration permissions, and `RAVN_API_TOKEN`. Every result carries its TLP label |
+| **Untrusted data** in responses | Everything a source or an import returns is untrusted: values are length-limited, never interpreted as markup or instructions, and returned as JSON. The API sends `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` |
+| **TLP leaks** | Ravn shows every finding to everyone who holds the token (ADR-0006), so the boundary is `RAVN_API_TOKEN`. Every result carries its TLP label |
 | **OPSEC leaks** to public scan services | Lookup and submit are separate. Query TLP blocks submits. urlscan submissions default to `private` |
-| **Unwanted users** (a public bot added to other servers, a leaked API token) | Keep the Discord application private. The API refuses every call without `RAVN_API_TOKEN` and compares the token in constant time. Rotate the token by changing the secret and restarting |
+| **Unwanted callers** (a leaked API token) | The API refuses every call without `RAVN_API_TOKEN` and compares the token in constant time. Rotate the token by changing the secret and restarting |
 | **Malicious import files** (huge, deeply nested) | Size, object-count and depth limits; strict schema validation |
 | **Quota exhaustion and DoS** | Per-provider rate limiter and circuit breaker; caching; `extract` capped at `RAVN_EXTRACT_MAX_IOCS` |
 | **Supply chain** | `uv.lock` with hashes; wheels-only installs; images pinned by digest; Renovate for updates |
@@ -386,14 +362,14 @@ Ravn uses the eight RFC 5424 severity levels. Python's built-in levels are exten
 | Level | Name | Python value | Used for |
 |---|---|---|---|
 | 0 | EMERGENCY | 70 | Ravn cannot run at all |
-| 1 | ALERT | 60 | Immediate action needed (e.g. every adapter disconnected) |
+| 1 | ALERT | 60 | Immediate action needed |
 | 2 | CRITICAL | 50 | A component has failed (e.g. the store is unreadable) |
 | 3 | ERROR | 40 | A request or feed sync failed |
 | 4 | WARNING | 30 | Degraded: provider circuit open, quota nearly used up |
-| 5 | **NOTICE** (default) | 25 | Normal but significant: start/stop, command invocations, feed syncs |
+| 5 | **NOTICE** (default) | 25 | Normal but significant: start/stop, task runs, feed syncs |
 | 6 | INFO | 20 | Details: provider calls, cache hits, IoC values |
 | 7 | DEBUG | 10 | Everything else |
 
 - `RAVN_LOG_LEVEL` takes a number (`0`–`7`) or a name. Messages at the chosen level and every more severe level are logged. The default is **NOTICE**.
-- **Log file** (`RAVN_LOG_FILE`): JSONL, one JSON object per line, rotated by size. Fields: `ts` (RFC 3339 UTC), `level`, `severity` (0–7), `logger`, `msg`, plus structured extras (`task`, `provider`, `platform`, `duration_ms`, …).
+- **Log file** (`RAVN_LOG_FILE`): JSONL, one JSON object per line, rotated by size. Fields: `ts` (RFC 3339 UTC), `level`, `severity` (0–7), `logger`, `msg`, plus structured extras (`task`, `provider`, `result_id`, `duration_ms`, …).
 - **stdout:** human-readable text by default; `RAVN_LOG_STDOUT_FORMAT=json` switches it to the same JSONL format.

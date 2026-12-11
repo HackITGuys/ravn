@@ -11,13 +11,7 @@ from ravn.core.cache import Cache
 from ravn.core.db import Database
 from ravn.core.models import Finding, IoC, IoCType
 from ravn.core.ratelimit import CircuitBreaker, Limiter, QuotaExhaustedError, RateLimit
-from ravn.core.tasks import (
-    MAX_SUBCOMMANDS,
-    SYSTEM_COMMANDS,
-    TaskFileError,
-    load_tasks,
-    validate_tasks,
-)
+from ravn.core.tasks import TaskFileError, load_tasks, validate_tasks
 from ravn.providers import provider_info
 
 REPO = Path(__file__).resolve().parents[2]
@@ -27,7 +21,6 @@ def test_builtin_tasks_are_valid() -> None:
     tasks = load_tasks([REPO / "tasks"])
     assert {"ip", "domain", "url", "hash", "cve", "attack", "misp"} <= set(tasks)
     assert validate_tasks(tasks, provider_info()) == []
-    assert len(tasks) + len(SYSTEM_COMMANDS) <= MAX_SUBCOMMANDS
 
 
 def test_operator_tasks_override_builtins(tmp_path: Path) -> None:
@@ -44,7 +37,7 @@ def test_operator_tasks_override_builtins(tmp_path: Path) -> None:
     "content",
     [
         "name: Bad Name\nkind: lookup\ndescription: x\naccepts: [ipv4]\nproviders: [{name: a}]\n",
-        "name: help\nkind: lookup\ndescription: x\naccepts: [ipv4]\nproviders: [{name: a}]\n",
+        "name: extract\nkind: lookup\ndescription: x\naccepts: [ipv4]\nproviders: [{name: a}]\n",
         "name: x\nkind: maybe\ndescription: x\naccepts: [ipv4]\nproviders: [{name: a}]\n",
         "name: x\nkind: lookup\ndescription: x\naccepts: []\nproviders: [{name: a}]\n",
         "name: x\nkind: lookup\ndescription: x\naccepts: [ipv4]\nproviders: []\nextra: 1\n",

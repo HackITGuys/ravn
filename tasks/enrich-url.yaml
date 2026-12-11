@@ -1,4 +1,4 @@
-# Built-in task: /ravn url <url>
+# Built-in task: POST /v1/tasks/url  {"value": "<url>"}
 # Schema: docs/configuration.md#task-files
 
 name: url

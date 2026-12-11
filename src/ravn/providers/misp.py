@@ -20,7 +20,6 @@ import httpx
 from ravn import USER_AGENT
 from ravn.core.models import Finding, IoC, IoCType, Verdict
 from ravn.core.ratelimit import RateLimit
-from ravn.i18n import N_
 from ravn.intel.tlp import TLP, tlp_from_misp_tags
 from ravn.providers.base import BaseProvider, ProviderHTTP, fact
 
@@ -53,8 +52,8 @@ class MISPProvider(BaseProvider):
     def allowed_base_urls(self) -> Sequence[str]:
         return (self.settings.misp_url,) if self.settings.misp_url else ()
 
-    def is_configured(self) -> bool:
-        return bool(self.settings.misp_url and self.settings.misp_api_key)
+    credential_attr: ClassVar[str] = "misp_api_key"
+    required_settings: ClassVar[tuple[str, ...]] = ("misp_url",)
 
     async def aclose(self) -> None:
         if self._own_client is not None:
@@ -123,9 +122,9 @@ class MISPProvider(BaseProvider):
             verdict=Verdict.MALICIOUS if actionable else Verdict.SUSPICIOUS,
             tlp=tlp,
             facts=[
-                fact(N_("Events"), len(events)),
-                fact(N_("Latest events"), " · ".join(info for info in list(events.values())[:3])),
-                fact(N_("Types"), ", ".join(sorted({str(a.get("type")) for a in attributes}))),
+                fact("Events", len(events)),
+                fact("Latest events", " · ".join(info for info in list(events.values())[:3])),
+                fact("Types", ", ".join(sorted({str(a.get("type")) for a in attributes}))),
             ],
             tags=tags,
             links=[f"{base}events/view/{eid}" for eid in list(events)[:3] if eid.isdigit()],

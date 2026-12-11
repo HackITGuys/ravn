@@ -1,4 +1,4 @@
-"""REST API (FR-IF-03, NFR-OPS-03/04) and CLI (FR-IF-05, NFR-OPS-06)."""
+"""REST API (FR-IF-03, NFR-OPS-03/04) and the configuration check used by CI."""
 
 from __future__ import annotations
 
@@ -9,10 +9,9 @@ from typing import Any, ClassVar
 
 import httpx
 import pytest
-from click.testing import CliRunner
 
+from ravn.__main__ import _check
 from ravn.adapters.api import create_app
-from ravn.cli import main
 from ravn.config import Settings
 from ravn.core.models import Finding, IoC, IoCType, Verdict
 from ravn.providers.base import BaseProvider, fact
@@ -62,7 +61,8 @@ async def test_run_task_and_export(services: Services) -> None:
         response = await client.post("/v1/tasks/ip", json={"value": "8.8.8.8"}, headers=auth)
         assert response.status_code == 200
         body = response.json()
-        assert body["verdict"] == "malicious" and "team" not in body["request"]
+        assert body["verdict"] == "malicious"
+        assert set(body["request"]) == {"task", "query_tlp"}  # no caller context
         stix = await client.get(f"/v1/results/{body['id']}/stix", headers=auth)
         assert stix.status_code == 200 and stix.json()["type"] == "bundle"
         unknown = await client.post("/v1/tasks/nosuch", json={"value": "x"}, headers=auth)
@@ -93,18 +93,30 @@ async def test_metrics_can_be_enabled(services: Services) -> None:
     assert response.status_code == 200 and "ravn_task_runs_total" in response.text
 
 
-def test_check_config_with_examples(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_check_validates_the_example_configuration(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`ravn --check` is what CI runs against config/feeds.example.yaml."""
     shutil.copy(REPO / "config" / "feeds.example.yaml", tmp_path / "feeds.yaml")
-    monkeypatch.setenv("RAVN_CONFIG_DIR", str(tmp_path))
-    result = CliRunner().invoke(main, ["check-config"])
-    assert result.exit_code == 0, result.output
-    assert "7 tasks, 4 feeds" in result.output
-    assert "RAVN_API_TOKEN is not set" in result.output
-    monkeypatch.setenv("RAVN_API_TOKEN", TOKEN)
-    result = CliRunner().invoke(main, ["check-config"])
-    assert result.exit_code == 0 and "RAVN_API_TOKEN" not in result.output
+    settings = Settings(config_dir=tmp_path, builtin_tasks_dir=REPO / "tasks")
+    _check(settings)
+    output = capsys.readouterr().out
+    assert "8 tasks, 4 feeds" in output
+    assert "RAVN_API_TOKEN is not set" in output
+
+    _check(settings.model_copy(update={"api_token": TOKEN}))
+    assert "RAVN_API_TOKEN" not in capsys.readouterr().out
 
 
-def test_i18n_check_passes() -> None:
-    result = CliRunner().invoke(main, ["i18n", "check"])
-    assert result.exit_code == 0, result.output
+def test_check_rejects_a_broken_task_file(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    (tasks / "bad.yaml").write_text(
+        "name: bad\nkind: lookup\ndescription: broken\naccepts: [ipv4]\n"
+        "providers:\n  - name: no_such_provider\n",
+        encoding="utf-8",
+    )
+    settings = Settings(config_dir=tmp_path, builtin_tasks_dir=tasks, tasks_dir=None)
+    with pytest.raises(SystemExit) as exit_info:
+        _check(settings)
+    assert "no_such_provider" in str(exit_info.value)

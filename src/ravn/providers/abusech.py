@@ -19,7 +19,6 @@ from typing import Any, ClassVar
 
 from ravn.core.models import HASH_TYPES, Finding, IoC, IoCType, Verdict
 from ravn.core.ratelimit import RateLimit
-from ravn.i18n import N_
 from ravn.intel.tlp import TLP
 from ravn.providers.base import BaseProvider, fact
 
@@ -35,9 +34,7 @@ class _AbuseCH(BaseProvider):
     default_tlp: ClassVar[TLP] = TLP.CLEAR
     rate_limit: ClassVar[RateLimit] = RateLimit(per_minute=60)
     cache_ttl: ClassVar[timedelta] = timedelta(hours=6)
-
-    def is_configured(self) -> bool:
-        return self.settings.abusech_auth_key is not None
+    credential_attr: ClassVar[str] = "abusech_auth_key"
 
     def headers(self) -> dict[str, str]:
         return {
@@ -72,9 +69,9 @@ class URLhausProvider(_AbuseCH):
                 ioc,
                 verdict=Verdict.MALICIOUS,
                 facts=[
-                    fact(N_("Status"), data.get("url_status")),
-                    fact(N_("Threat"), data.get("threat")),
-                    fact(N_("Date added"), data.get("date_added")),
+                    fact("Status", data.get("url_status")),
+                    fact("Threat", data.get("threat")),
+                    fact("Date added", data.get("date_added")),
                 ],
                 tags=data.get("tags") or [],
                 links=links,
@@ -88,9 +85,9 @@ class URLhausProvider(_AbuseCH):
             ioc,
             verdict=Verdict.SUSPICIOUS,
             facts=[
-                fact(N_("Malware URLs"), data.get("url_count", len(urls))),
-                fact(N_("Online now"), online),
-                fact(N_("First seen"), data.get("firstseen")),
+                fact("Malware URLs", data.get("url_count", len(urls))),
+                fact("Online now", online),
+                fact("First seen", data.get("firstseen")),
             ],
             tags=tags,
             links=links,
@@ -129,12 +126,12 @@ class ThreatFoxProvider(_AbuseCH):
             verdict=Verdict.MALICIOUS if confidence >= 50 else Verdict.SUSPICIOUS,
             score=confidence,
             facts=[
-                fact(N_("Threat type"), latest.get("threat_type")),
-                fact(N_("Malware"), latest.get("malware_printable")),
-                fact(N_("Confidence"), f"{confidence} %"),
-                fact(N_("First seen"), latest.get("first_seen")),
-                fact(N_("Last seen"), latest.get("last_seen")),
-                fact(N_("Entries"), len(entries)),
+                fact("Threat type", latest.get("threat_type")),
+                fact("Malware", latest.get("malware_printable")),
+                fact("Confidence", f"{confidence} %"),
+                fact("First seen", latest.get("first_seen")),
+                fact("Last seen", latest.get("last_seen")),
+                fact("Entries", len(entries)),
             ],
             tags=sorted({t for e in entries for t in (e.get("tags") or [])}),
             links=[
@@ -178,11 +175,11 @@ class MalwareBazaarProvider(_AbuseCH):
             ioc,
             verdict=Verdict.MALICIOUS,  # MalwareBazaar only holds malware samples
             facts=[
-                fact(N_("Signature"), sample.get("signature")),
-                fact(N_("File type"), sample.get("file_type")),
-                fact(N_("File name"), sample.get("file_name")),
-                fact(N_("First seen"), sample.get("first_seen")),
-                fact(N_("Delivery method"), sample.get("delivery_method")),
+                fact("Signature", sample.get("signature")),
+                fact("File type", sample.get("file_type")),
+                fact("File name", sample.get("file_name")),
+                fact("First seen", sample.get("first_seen")),
+                fact("Delivery method", sample.get("delivery_method")),
             ],
             tags=sample.get("tags") or [],
             links=[f"https://bazaar.abuse.ch/sample/{sha256}/"] if sha256.isalnum() else [],
@@ -221,9 +218,9 @@ class YARAifyProvider(_AbuseCH):
             ioc,
             verdict=Verdict.SUSPICIOUS if rules else Verdict.UNKNOWN,
             facts=[
-                fact(N_("Matching YARA rules"), len(rules)),
-                fact(N_("Rules"), ", ".join(rules[:8])),
-                fact(N_("First seen"), metadata.get("first_seen")),
+                fact("Matching YARA rules", len(rules)),
+                fact("Rules", ", ".join(rules[:8])),
+                fact("First seen", metadata.get("first_seen")),
             ],
             links=[f"https://yaraify.abuse.ch/sample/{sha256}/"] if sha256.isalnum() else [],
             raw=data,

@@ -14,7 +14,6 @@ from datetime import timedelta
 from typing import Any, ClassVar
 
 from ravn.core.models import Finding, IoC, IoCType
-from ravn.i18n import N_
 from ravn.intel.store import IntelStore, StoredIndicator, StoredObject
 from ravn.intel.tlp import TLP
 from ravn.providers.base import BaseProvider, fact
@@ -24,14 +23,14 @@ _LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 DESCRIPTION_LENGTH = 400
 
 _TYPE_LABELS = {
-    "attack-pattern": N_("Technique"),
-    "x-mitre-tactic": N_("Tactic"),
-    "intrusion-set": N_("Group"),
-    "malware": N_("Software (malware)"),
-    "tool": N_("Software (tool)"),
-    "course-of-action": N_("Mitigation"),
-    "campaign": N_("Campaign"),
-    "x-mitre-data-source": N_("Data source"),
+    "attack-pattern": "Technique",
+    "x-mitre-tactic": "Tactic",
+    "intrusion-set": "Group",
+    "malware": "Software (malware)",
+    "tool": "Software (tool)",
+    "course-of-action": "Mitigation",
+    "campaign": "Campaign",
+    "x-mitre-data-source": "Data source",
 }
 
 
@@ -61,7 +60,7 @@ class LocalIntelProvider(_StoreProvider):
 
     async def run(self, ioc: IoC, params: Mapping[str, Any]) -> list[Finding]:
         if not self.is_configured():
-            return [self.skipped(ioc, N_("not configured"))]
+            return [self.skipped(ioc, "not configured")]
         matches = await self._store().lookup(ioc)
         if not matches:
             return [self.not_found(ioc)]
@@ -78,10 +77,10 @@ class LocalIntelProvider(_StoreProvider):
             verdict=verdict,
             tlp=TLP.most_restrictive((m.tlp for m in matches), self.tlp),
             facts=[
-                fact(N_("Seen in feed"), ", ".join(feeds)),
-                fact(N_("Description"), " · ".join(m.label for m in matches[:3] if m.label)),
+                fact("Seen in feed", ", ".join(feeds)),
+                fact("Description", " · ".join(m.label for m in matches[:3] if m.label)),
                 fact(
-                    N_("Valid until"),
+                    "Valid until",
                     min((m.valid_until for m in matches if m.valid_until), default=None),
                 ),
             ],
@@ -109,7 +108,7 @@ class AttackProvider(_StoreProvider):
     async def lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
         store = self._store()
         if not await store.has_objects():
-            return self.error(ioc, N_("the ATT&CK knowledge base is not loaded yet (see feeds)"))
+            return self.error(ioc, "the ATT&CK knowledge base is not loaded yet (see feeds)")
         objects = await store.find_objects(ioc.value, limit=5)
         if not objects:
             return self.not_found(ioc)
@@ -121,24 +120,23 @@ class AttackProvider(_StoreProvider):
             tlp=best.tlp,
             facts=[
                 fact(
-                    N_("Type"),
+                    "Type",
                     _TYPE_LABELS.get(best.type, best.type),
-                    translate=best.type in _TYPE_LABELS,
                 ),
-                fact(N_("ID"), best.external_id),
-                fact(N_("Name"), best.name),
+                fact("ID", best.external_id),
+                fact("Name", best.name),
                 fact(
-                    N_("Tactics"),
+                    "Tactics",
                     ", ".join(
                         p.get("phase_name", "")
                         for p in payload.get("kill_chain_phases") or []
                         if isinstance(p, dict)
                     ),
                 ),
-                fact(N_("Platforms"), ", ".join(payload.get("x_mitre_platforms") or [])),
-                fact(N_("Aliases"), ", ".join((payload.get("aliases") or [])[:8])),
-                fact(N_("Description"), _description(payload.get("description"))),
-                fact(N_("Other matches"), others),
+                fact("Platforms", ", ".join(payload.get("x_mitre_platforms") or [])),
+                fact("Aliases", ", ".join((payload.get("aliases") or [])[:8])),
+                fact("Description", _description(payload.get("description"))),
+                fact("Other matches", others),
             ],
             links=_links(best),
             raw=payload,

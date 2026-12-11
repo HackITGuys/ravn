@@ -77,7 +77,7 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
             query_tlp = engine.query_tlp(tlp)
         except ValueError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
-        return RavnRequest(platform="api", user_id="api", task=task, query_tlp=query_tlp)
+        return RavnRequest(task=task, query_tlp=query_tlp)
 
     @app.get("/healthz", include_in_schema=False)
     async def healthz() -> dict[str, str]:
@@ -118,10 +118,12 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
         try:
             return await engine.run(request, body.value)
         except TaskRefusedError as exc:
-            raise HTTPException(status.HTTP_403_FORBIDDEN, exc.msgid.format(**exc.params)) from exc
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN, exc.message.format(**exc.params)
+            ) from exc
         except IoCError as exc:
             raise HTTPException(
-                status.HTTP_422_UNPROCESSABLE_CONTENT, exc.msgid.format(**exc.params)
+                status.HTTP_422_UNPROCESSABLE_CONTENT, exc.message.format(**exc.params)
             ) from exc
 
     @app.post("/v1/extract", dependencies=[Auth])

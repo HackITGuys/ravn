@@ -52,7 +52,6 @@ def settings_factory(tmp_path: Path) -> Callable[..., Settings]:
             "data_dir": tmp_path / "data",
             "config_dir": tmp_path / "config",
             "builtin_tasks_dir": REPO / "tasks",
-            "discord_enabled": False,
         }
         values.update(overrides)
         return Settings(**values)

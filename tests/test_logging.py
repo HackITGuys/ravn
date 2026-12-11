@@ -1,4 +1,4 @@
-"""Logging (NFR-OPS-01/02, NFR-SEC-01) and i18n (FR-I18N-01..03, FR-I18N-05)."""
+"""Logging (NFR-OPS-01/02, NFR-SEC-01)."""
 
 from __future__ import annotations
 
@@ -9,9 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from ravn.core.tasks import load_tasks
-from ravn.i18n import Translator, available_locales, normalise_locale, resolve_locale
-from ravn.i18n import catalog as i18n_catalog
 from ravn.logging import (
     REDACTOR,
     JsonlFormatter,
@@ -21,8 +18,6 @@ from ravn.logging import (
     setup_logging,
     severity,
 )
-
-REPO = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.parametrize(
@@ -85,43 +80,3 @@ def test_default_level_is_notice(tmp_path: Path) -> None:
     for handler in list(logging.getLogger().handlers):
         handler.close()
         logging.getLogger().removeHandler(handler)
-
-
-def test_locales_are_prepared() -> None:
-    assert {"en", "nb", "es"} <= set(available_locales())
-
-
-@pytest.mark.parametrize(
-    ("code", "expected"),
-    [
-        ("no", "nb"),
-        ("nb", "nb"),
-        ("es-ES", "es"),
-        ("es-419", "es"),
-        ("en-GB", "en"),
-        ("de", None),
-        (None, None),
-    ],
-)
-def test_discord_locale_mapping(code: str | None, expected: str | None) -> None:
-    assert normalise_locale(code) == expected
-
-
-def test_locale_precedence() -> None:
-    """FR-I18N-03: user choice > client locale > default > en."""
-    assert resolve_locale("es", "no", "en") == "es"
-    assert resolve_locale(None, "no", "es") == "nb"
-    assert resolve_locale(None, "de", "es") == "es"
-    assert resolve_locale(None, None, "xx") == "en"
-
-
-def test_untranslated_catalogs_fall_back_to_english() -> None:
-    tr = Translator("nb")
-    assert tr.gettext("Malicious") == "Malicious"
-    assert tr.ngettext("{n} source", "{n} sources", 2) == "2 sources"
-    assert tr.gettext("Accepts: {kinds}", kinds="ipv4") == "Accepts: ipv4"
-
-
-def test_message_template_is_up_to_date() -> None:
-    """FR-I18N-01: every string in the code is in messages.pot."""
-    assert i18n_catalog.check(load_tasks([REPO / "tasks"]).values()) == set()

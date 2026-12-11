@@ -16,7 +16,6 @@ from pydantic import BaseModel, ConfigDict
 
 from ravn.core.models import Finding, IoC, IoCType
 from ravn.core.ratelimit import RateLimit
-from ravn.i18n import N_
 from ravn.intel.tlp import TLP
 from ravn.providers.base import BaseProvider, fact
 
@@ -45,12 +44,11 @@ class IPinfoProvider(BaseProvider):
     cache_ttl: ClassVar[timedelta] = timedelta(hours=24)
     base_urls: ClassVar[tuple[str, ...]] = (LITE_URL,)
 
-    def is_configured(self) -> bool:
-        return self.settings.ipinfo_token is not None
+    credential_attr: ClassVar[str] = "ipinfo_token"
 
     async def lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
         if self.settings.ipinfo_tier != "lite":
-            return self.error(ioc, N_("this tier is not supported yet"))
+            return self.error(ioc, "this tier is not supported yet")
         response = await self.http.get(
             f"{LITE_URL}{quote(ioc.value, safe='')}",
             headers={
@@ -67,10 +65,10 @@ class IPinfoProvider(BaseProvider):
         return self.finding(
             ioc,
             facts=[
-                fact(N_("ASN"), data.asn),
-                fact(N_("Network owner"), data.as_name),
-                fact(N_("Owner domain"), data.as_domain),
-                fact(N_("Country"), data.country or data.country_code),
+                fact("ASN", data.asn),
+                fact("Network owner", data.as_name),
+                fact("Owner domain", data.as_domain),
+                fact("Country", data.country or data.country_code),
             ],
             links=[f"{UI_URL}{quote(ioc.value, safe='')}"],
             raw=response.json(),

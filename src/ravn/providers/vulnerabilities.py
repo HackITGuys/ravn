@@ -17,7 +17,6 @@ from urllib.parse import quote
 
 from ravn.core.models import Finding, IoC, IoCType, Verdict
 from ravn.core.ratelimit import RateLimit
-from ravn.i18n import N_
 from ravn.intel.tlp import TLP
 from ravn.providers.base import BaseProvider, DatasetProvider, fact, flag
 
@@ -36,6 +35,8 @@ class NVDProvider(BaseProvider):
     default_tlp: ClassVar[TLP] = TLP.CLEAR
     cache_ttl: ClassVar[timedelta] = timedelta(hours=12)
     base_urls: ClassVar[tuple[str, ...]] = (NVD_URL.rsplit("/", 1)[0] + "/",)
+    credential_attr: ClassVar[str] = "nvd_api_key"
+    free_tier: ClassVar[bool] = True
 
     def effective_rate_limit(self) -> RateLimit:
         # 5 requests per 30 s without a key, 50 per 30 s with one.
@@ -72,13 +73,13 @@ class NVDProvider(BaseProvider):
             ioc,
             verdict=Verdict.MALICIOUS if in_kev else Verdict.UNKNOWN,
             facts=[
-                fact(N_("CVSS"), f"{score} {severity} (v{version})" if score is not None else None),
-                fact(N_("Vector"), vector),
-                fact(N_("Weakness"), ", ".join(c for c in cwes if c)),
-                fact(N_("Published"), str(cve.get("published", ""))[:10] or None),
-                fact(N_("Status"), cve.get("vulnStatus")),
-                fact(N_("In CISA KEV since"), cve.get("cisaExploitAdd")),
-                fact(N_("Description"), _shorten(description)),
+                fact("CVSS", f"{score} {severity} (v{version})" if score is not None else None),
+                fact("Vector", vector),
+                fact("Weakness", ", ".join(c for c in cwes if c)),
+                fact("Published", str(cve.get("published", ""))[:10] or None),
+                fact("Status", cve.get("vulnStatus")),
+                fact("In CISA KEV since", cve.get("cisaExploitAdd")),
+                fact("Description", _shorten(description)),
             ],
             links=[f"https://nvd.nist.gov/vuln/detail/{quote(ioc.value, safe='')}"],
             raw=data,
@@ -117,8 +118,7 @@ class VulnCheckProvider(BaseProvider):
     cache_ttl: ClassVar[timedelta] = timedelta(hours=12)
     base_urls: ClassVar[tuple[str, ...]] = ("https://api.vulncheck.com/v3/index/",)
 
-    def is_configured(self) -> bool:
-        return self.settings.vulncheck_api_key is not None
+    credential_attr: ClassVar[str] = "vulncheck_api_key"
 
     async def lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
         response = await self.http.get(
@@ -133,7 +133,7 @@ class VulnCheckProvider(BaseProvider):
         data: dict[str, Any] = response.json()
         entries: list[dict[str, Any]] = data.get("data") or []
         if not entries:
-            return self.finding(ioc, facts=[flag(N_("Known exploited"), False)], raw=data)
+            return self.finding(ioc, facts=[flag("Known exploited", False)], raw=data)
         entry = entries[0]
         exploits = entry.get("vulncheck_xdb") or []
         reports = entry.get("vulncheck_reported_exploitation") or []
@@ -141,11 +141,11 @@ class VulnCheckProvider(BaseProvider):
             ioc,
             verdict=Verdict.MALICIOUS,
             facts=[
-                flag(N_("Known exploited"), True),
-                fact(N_("Ransomware use"), entry.get("knownRansomwareCampaignUse")),
-                fact(N_("Public exploits"), len(exploits) or None),
-                fact(N_("Exploitation reports"), len(reports) or None),
-                fact(N_("Date added"), str(entry.get("date_added", ""))[:10] or None),
+                flag("Known exploited", True),
+                fact("Ransomware use", entry.get("knownRansomwareCampaignUse")),
+                fact("Public exploits", len(exploits) or None),
+                fact("Exploitation reports", len(reports) or None),
+                fact("Date added", str(entry.get("date_added", ""))[:10] or None),
             ],
             raw=data,
         )
@@ -174,9 +174,9 @@ class EPSSProvider(BaseProvider):
             verdict=Verdict.SUSPICIOUS if epss >= EPSS_LIKELY else Verdict.UNKNOWN,
             score=round(epss * 100),
             facts=[
-                fact(N_("Exploitation probability (30 days)"), f"{epss * 100:.1f} %"),
-                fact(N_("Percentile"), f"{percentile * 100:.1f}"),
-                fact(N_("Date"), entries[0].get("date")),
+                fact("Exploitation probability (30 days)", f"{epss * 100:.1f} %"),
+                fact("Percentile", f"{percentile * 100:.1f}"),
+                fact("Date", entries[0].get("date")),
             ],
             raw=data,
         )
@@ -204,20 +204,20 @@ class CISAKEVProvider(DatasetProvider):
     async def lookup_loaded(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
         entry = self._catalog.get(ioc.value)
         if entry is None:
-            return self.finding(ioc, facts=[flag(N_("Known exploited"), False)])
+            return self.finding(ioc, facts=[flag("Known exploited", False)])
         return self.finding(
             ioc,
             verdict=Verdict.MALICIOUS,
             facts=[
-                flag(N_("Known exploited"), True),
-                fact(N_("Date added"), entry.get("dateAdded")),
+                flag("Known exploited", True),
+                fact("Date added", entry.get("dateAdded")),
                 fact(
-                    N_("Product"),
+                    "Product",
                     f"{entry.get('vendorProject', '')} {entry.get('product', '')}".strip(),
                 ),
-                fact(N_("Name"), entry.get("vulnerabilityName")),
-                fact(N_("Ransomware use"), entry.get("knownRansomwareCampaignUse")),
-                fact(N_("Due date"), entry.get("dueDate")),
+                fact("Name", entry.get("vulnerabilityName")),
+                fact("Ransomware use", entry.get("knownRansomwareCampaignUse")),
+                fact("Due date", entry.get("dueDate")),
             ],
             links=["https://www.cisa.gov/known-exploited-vulnerabilities-catalog"],
             raw=entry,

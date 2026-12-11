@@ -16,7 +16,6 @@ from urllib.parse import quote
 
 from ravn.core.models import Finding, IoC, IoCType, Verdict
 from ravn.core.ratelimit import RateLimit
-from ravn.i18n import N_
 from ravn.intel.tlp import TLP
 from ravn.providers.base import BaseProvider, fact
 
@@ -49,8 +48,7 @@ class VirusTotalProvider(BaseProvider):
     cache_ttl: ClassVar[timedelta] = timedelta(hours=6)
     base_urls: ClassVar[tuple[str, ...]] = (BASE_URL,)
 
-    def is_configured(self) -> bool:
-        return self.settings.virustotal_api_key is not None
+    credential_attr: ClassVar[str] = "virustotal_api_key"
 
     async def lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
         collection, ui = _COLLECTIONS[ioc.type]
@@ -86,14 +84,14 @@ class VirusTotalProvider(BaseProvider):
             verdict=verdict,
             score=round(100 * malicious / engines) if engines else None,
             facts=[
-                fact(N_("Detections"), f"{malicious}/{engines}" if engines else None),
-                fact(N_("Suspicious"), suspicious or None),
-                fact(N_("Threat label"), threat),
-                fact(N_("Type"), attributes.get("type_description")),
-                fact(N_("Name"), attributes.get("meaningful_name")),
-                fact(N_("Reputation"), attributes.get("reputation")),
-                fact(N_("Network owner"), attributes.get("as_owner")),
-                fact(N_("Last analysis"), _date(analysed)),
+                fact("Detections", f"{malicious}/{engines}" if engines else None),
+                fact("Suspicious", suspicious or None),
+                fact("Threat label", threat),
+                fact("Type", attributes.get("type_description")),
+                fact("Name", attributes.get("meaningful_name")),
+                fact("Reputation", attributes.get("reputation")),
+                fact("Network owner", attributes.get("as_owner")),
+                fact("Last analysis", _date(analysed)),
             ],
             tags=attributes.get("tags") or [],
             links=[f"{UI_URL}{ui}/{quote(object_id, safe='')}"],

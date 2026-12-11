@@ -12,7 +12,7 @@ import pytest
 from ravn.config import Settings
 from ravn.core.db import Database
 from ravn.core.engine import Engine, TaskRefusedError, aggregate_verdict, result_tlp
-from ravn.core.models import Finding, IoC, IoCType, PlatformContext, Request, Verdict
+from ravn.core.models import Finding, IoC, IoCType, Request, Verdict
 from ravn.core.stores import ResultStore
 from ravn.core.tasks import TaskDef, VerdictConfig
 from ravn.intel.tlp import TLP
@@ -82,14 +82,8 @@ def make_engine(settings_factory: Callable[..., Settings], db: Database) -> Call
     return make
 
 
-def request(task_name: str, tlp: TLP = TLP.GREEN, user: str = "u1") -> Request:
-    return Request(
-        platform="cli",
-        context=PlatformContext(channel_id="c1"),
-        user_id=user,
-        task=task_name,
-        query_tlp=tlp,
-    )
+def request(task_name: str, tlp: TLP = TLP.GREEN) -> Request:
+    return Request(task=task_name, query_tlp=tlp)
 
 
 async def test_partial_results_keep_task_order(make_engine: Callable[..., Engine]) -> None:
@@ -260,7 +254,7 @@ async def test_unknown_tasks_are_refused(make_engine: Callable[..., Engine]) -> 
     with pytest.raises(TaskRefusedError) as info:
         engine.prepare(request("nope"), "8.8.8.8")
     assert info.value.reason == "unknown"
-    assert engine.known("ip") and engine.known("help") and not engine.known("nope")
+    assert engine.known("ip") and engine.known("extract") and not engine.known("nope")
 
 
 async def test_extract_runs_matching_tasks(make_engine: Callable[..., Engine]) -> None:
@@ -277,11 +271,12 @@ async def test_extract_runs_matching_tasks(make_engine: Callable[..., Engine]) -
     assert extract.skipped == 2
 
 
-async def test_any_user_can_fetch_a_result(make_engine: Callable[..., Engine]) -> None:
-    """FR-ACC-08: results are not scoped; `latest` is the user's own latest in the channel."""
+async def test_any_holder_of_the_token_can_fetch_a_result(
+    make_engine: Callable[..., Engine],
+) -> None:
+    """FR-ACC-08: results are not scoped; anyone with the token may export one by ID."""
     engine = make_engine([task("ip", ["p"])], [fake_provider("p")])
-    result = await engine.run(request("ip", user="u1"), "8.8.8.8")
-    assert await engine.results.get(result.id) is not None
-    latest = await engine.results.latest(platform="cli", channel_id="c1", user_id="u1")
-    assert latest is not None and latest.id == result.id
-    assert await engine.results.latest(platform="cli", channel_id="c1", user_id="u2") is None
+    result = await engine.run(request("ip"), "8.8.8.8")
+    stored = await engine.results.get(result.id)
+    assert stored is not None and stored.id == result.id
+    assert await engine.results.get("0190-does-not-exist") is None

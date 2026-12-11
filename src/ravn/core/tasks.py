@@ -12,11 +12,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from ravn.core.models import IoCType
 
 TASK_NAME_PATTERN = r"^[a-z0-9_-]{1,32}$"
-MAX_SUBCOMMANDS = 25
-"""Discord's limit for subcommands in one group."""
 
-SYSTEM_COMMANDS = ("extract", "export", "import", "feeds", "language", "status", "help")
-"""Commands implemented in code rather than as task files."""
+SYSTEM_COMMANDS = ("extract",)
+"""The endpoint implemented in code rather than as a task file."""
 
 
 class VerdictConfig(BaseModel):
@@ -99,9 +97,4 @@ def validate_tasks(
         unknown_weights = set(task.verdict.weights) - {ref.name for ref in task.providers}
         if unknown_weights:
             problems.append(f"{where}: weights for providers not in the task: {unknown_weights}")
-    total = len(tasks) + len(SYSTEM_COMMANDS)
-    if total > MAX_SUBCOMMANDS:
-        problems.append(
-            f"{total} commands under /ravn; Discord allows {MAX_SUBCOMMANDS} (needs an ADR)"
-        )
     return problems

@@ -200,7 +200,6 @@ _QUIET = {
     "httpcore": WARNING,
     "urllib3": WARNING,
     "requests": WARNING,
-    "discord": INFO,
     "uvicorn.access": WARNING,
     "asyncio": WARNING,
     "stix2": WARNING,

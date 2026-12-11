@@ -26,12 +26,10 @@ class Settings(BaseSettings):
     config_dir: Path = Path("/config")
     tasks_dir: Path | None = None
     builtin_tasks_dir: Path | None = None
-    default_locale: str = "en"
     default_query_tlp: TLPValue = TLP.GREEN
     extract_max_iocs: int = Field(default=20, ge=1, le=100)
     task_timeout_seconds: float = Field(default=15.0, gt=0)
     provider_timeout_seconds: float = Field(default=10.0, gt=0)
-    job_max_wait_seconds: float = Field(default=120.0, gt=0)
     result_retention: Duration = timedelta(hours=24)
     import_max_bytes: int = 5 * 1024 * 1024
     import_max_objects: int = 10_000
@@ -39,15 +37,11 @@ class Settings(BaseSettings):
     circuit_failures: int = Field(default=5, ge=1)
     circuit_cooldown_seconds: float = Field(default=60.0, ge=0)
 
-    # --- interfaces
-    discord_enabled: bool = True
-    discord_token: SecretStr | None = None
-    discord_sync_guild_ids: str = ""
+    # --- interface (the HTTP API is the only one, ADR-0008)
     api_host: str = "0.0.0.0"
     api_port: int = 8080
     api_token: SecretStr | None = None
     """Bearer token for the REST API. Without it, every /v1 call is refused."""
-    mcp_enabled: bool = False
     metrics_enabled: bool = False
 
     # --- logging
@@ -59,7 +53,6 @@ class Settings(BaseSettings):
 
     # --- providers (docs/providers.md)
     abuseipdb_api_key: SecretStr | None = None
-    greynoise_api_key: SecretStr | None = None
     ipinfo_token: SecretStr | None = None
     ipinfo_tier: Literal["lite", "max"] = "lite"
     shodan_api_key: SecretStr | None = None
@@ -97,11 +90,6 @@ class Settings(BaseSettings):
     def _strip_slash(cls, value: str | None) -> str | None:
         return value.rstrip("/") + "/" if value else None
 
-    @field_validator("default_locale")
-    @classmethod
-    def _lower(cls, value: str) -> str:
-        return value.strip().lower() or "en"
-
     # --- derived values
 
     @property
@@ -111,10 +99,6 @@ class Settings(BaseSettings):
     @property
     def disabled_providers(self) -> frozenset[str]:
         return frozenset(p.strip() for p in self.providers_disabled.split(",") if p.strip())
-
-    @property
-    def sync_guild_ids(self) -> list[int]:
-        return [int(g) for g in self.discord_sync_guild_ids.split(",") if g.strip().isdigit()]
 
     def task_dirs(self) -> list[Path]:
         """Built-in task directory first, then the operator's RAVN_TASKS_DIR (overrides)."""

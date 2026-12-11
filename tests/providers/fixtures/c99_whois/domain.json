@@ -1,0 +1,12 @@
+{
+  "_comment": "Synthesised c99 whois response. Shape unverified against a live key; API docs: https://api.c99.nl/",
+  "success": true,
+  "domain": "example.com",
+  "registrar": "Example Registrar, Inc.",
+  "creation_date": "1995-08-14",
+  "expiration_date": "2027-08-13",
+  "status": "clientTransferProhibited",
+  "name_servers": ["a.iana-servers.net", "b.iana-servers.net"],
+  "org": "Example Org",
+  "country": "US"
+}

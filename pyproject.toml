@@ -1,7 +1,7 @@
 [project]
 name = "ravn"
 version = "0.1.0"
-description = "HackITGuys' threat-intelligence enrichment bot"
+description = "HackITGuys' threat-intelligence enrichment API"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -9,9 +9,6 @@ authors = [{ name = "HackITGuys" }]
 requires-python = ">=3.14"
 dependencies = [
     "aiolimiter>=1.1",
-    "babel>=2.14",
-    "click>=8.1",
-    "discord.py>=2.4",
     "fastapi>=0.115",
     "httpx>=0.27",
     "prometheus-client>=0.20",
@@ -24,7 +21,7 @@ dependencies = [
 ]
 
 [project.scripts]
-ravn = "ravn.cli:main"
+ravn = "ravn.__main__:main"
 
 [project.urls]
 Repository = "https://github.com/HackITGuys/ravn"
@@ -73,7 +70,7 @@ packages = ["ravn"]
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["stix2.*", "taxii2client.*", "babel.*"]
+module = ["stix2.*", "taxii2client.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
@@ -81,7 +78,3 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 addopts = "-ra"
-filterwarnings = [
-    # upstream discord.py on Python 3.13+, not ours
-    "ignore:'count' is passed as positional argument:DeprecationWarning:discord.utils",
-]

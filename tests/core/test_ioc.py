@@ -39,6 +39,11 @@ BECH32_BTC = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"
         ("AS15169", IoCType.ASN),
         ("T1059.001", IoCType.ATTACK),
         ("G0016", IoCType.ATTACK),
+        ("+31612345678", IoCType.PHONE),
+        ("0031612345678", IoCType.PHONE),
+        ("+31 6 1234 5678", IoCType.PHONE),
+        ("+31", None),
+        ("+3161234567890123456", None),
         (GENESIS_BTC, IoCType.BTC),
         (BECH32_BTC, IoCType.BTC),
         ("hello", None),
@@ -47,6 +52,32 @@ BECH32_BTC = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"
 )
 def test_detect(value: str, expected: IoCType | None) -> None:
     assert detect(value) is expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("+31612345678", "+31612345678"),
+        ("+31 6 1234 5678", "+31612345678"),
+        ("+31 (6) 1234-5678", "+31612345678"),
+        ("0031612345678", "+31612345678"),
+        ("+31", None),
+        ("31612345678", None),  # no international prefix: ambiguous
+    ],
+)
+def test_phone_normalisation(raw: str, expected: str | None) -> None:
+    assert normalise(IoCType.PHONE, raw) == expected
+
+
+def test_phone_parses_only_in_e164_form() -> None:
+    assert parse_ioc("+31 6 1234 5678", {IoCType.PHONE}).value == "+31612345678"
+    with pytest.raises(IoCError):
+        parse_ioc("31612345678", {IoCType.PHONE})
+
+
+def test_phone_extraction_needs_one_contiguous_token() -> None:
+    iocs, _ = extract_iocs("call +31612345678 today", 10)
+    assert [i.value for i in iocs] == ["+31612345678"]
 
 
 def test_btc_checksum_is_verified() -> None:

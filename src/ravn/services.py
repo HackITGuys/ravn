@@ -1,4 +1,4 @@
-"""Builds and wires every component from Settings. Used by `ravn run`, the CLI and tests."""
+"""Builds and wires every component from Settings. Used by the server entrypoint and tests."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from ravn.config import Settings
 from ravn.core.cache import Cache
 from ravn.core.db import Database
 from ravn.core.engine import Engine
-from ravn.core.stores import PreferenceStore, ResultStore
+from ravn.core.stores import ResultStore
 from ravn.core.tasks import TaskDef, load_tasks, validate_tasks
 from ravn.intel.feeds import FeedManager, load_feeds
 from ravn.intel.store import IntelStore
@@ -35,7 +35,6 @@ class Services:
     providers: dict[str, BaseProvider]
     tasks: dict[str, TaskDef]
     results: ResultStore
-    prefs: PreferenceStore
     engine: Engine
     feeds: FeedManager
 
@@ -78,7 +77,6 @@ def build_services(settings: Settings, *, database: Path | str | None = None) ->
         providers=providers,
         tasks=tasks,
         results=results,
-        prefs=PreferenceStore(db),
         engine=engine,
         feeds=feeds,
     )

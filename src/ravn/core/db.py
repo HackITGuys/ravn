@@ -17,19 +17,10 @@ CREATE TABLE IF NOT EXISTS cache (
 );
 CREATE TABLE IF NOT EXISTS results (
     id TEXT PRIMARY KEY,
-    platform TEXT NOT NULL,
-    channel_id TEXT,
-    user_id TEXT NOT NULL,
     created_at REAL NOT NULL,
     payload TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS results_latest ON results (platform, channel_id, user_id, created_at);
-CREATE TABLE IF NOT EXISTS user_prefs (
-    platform TEXT NOT NULL,
-    user_id TEXT NOT NULL,
-    locale TEXT NOT NULL,
-    PRIMARY KEY (platform, user_id)
-);
+CREATE INDEX IF NOT EXISTS results_created ON results (created_at);
 CREATE TABLE IF NOT EXISTS intel_indicators (
     feed TEXT NOT NULL,
     ioc_type TEXT NOT NULL,
@@ -65,6 +56,18 @@ CREATE TABLE IF NOT EXISTS feed_state (
 """
 
 
+def _drop_legacy(conn: sqlite3.Connection) -> None:
+    """Drop tables whose shape predates the API-only scope (ADR-0008).
+
+    Results live for `RAVN_RESULT_RETENTION` (24 h by default) and per-user preferences are
+    gone with the chat interfaces, so recreating them is cheaper than migrating them.
+    """
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(results)")}
+    if columns and "platform" in columns:
+        conn.execute("DROP TABLE results")
+    conn.execute("DROP TABLE IF EXISTS user_prefs")
+
+
 class Database:
     """A thread-safe SQLite connection. Use `run()` for multi-statement work."""
 
@@ -77,6 +80,7 @@ class Database:
         with self._lock:
             if str(path) != ":memory:":
                 self._conn.execute("PRAGMA journal_mode=WAL")
+            _drop_legacy(self._conn)
             self._conn.executescript(SCHEMA)
 
     def run_sync[T](self, fn: Callable[[sqlite3.Connection], T]) -> T:

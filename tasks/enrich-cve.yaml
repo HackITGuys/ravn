@@ -1,4 +1,4 @@
-# Built-in task: /ravn cve <CVE-ID>
+# Built-in task: POST /v1/tasks/cve  {"value": "<CVE-ID>"}
 # Schema: docs/configuration.md#task-files
 # For CVEs the verdict means exploitation: "Exploited in the wild", "Exploitation likely".
 

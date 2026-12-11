@@ -16,7 +16,6 @@ from pydantic import BaseModel, ConfigDict
 
 from ravn.core.models import Finding, IoC, IoCType, Verdict
 from ravn.core.ratelimit import RateLimit
-from ravn.i18n import N_
 from ravn.intel.tlp import TLP
 from ravn.providers.base import BaseProvider, fact
 
@@ -55,8 +54,7 @@ class AbuseIPDBProvider(BaseProvider):
     cache_ttl: ClassVar[timedelta] = timedelta(hours=6)
     base_urls: ClassVar[tuple[str, ...]] = (BASE_URL,)
 
-    def is_configured(self) -> bool:
-        return self.settings.abuseipdb_api_key is not None
+    credential_attr: ClassVar[str] = "abuseipdb_api_key"
 
     async def lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
         max_age = min(365, max(1, int(params.get("max_age_days", 90))))
@@ -75,13 +73,13 @@ class AbuseIPDBProvider(BaseProvider):
             verdict=_verdict(data),
             score=data.abuseConfidenceScore,
             facts=[
-                fact(N_("Confidence score"), f"{data.abuseConfidenceScore} %"),
-                fact(N_("Reports"), data.totalReports),
-                fact(N_("Distinct reporters"), data.numDistinctUsers),
-                fact(N_("Last reported"), data.lastReportedAt),
-                fact(N_("ISP"), data.isp),
-                fact(N_("Usage type"), data.usageType),
-                fact(N_("Country"), data.countryCode),
+                fact("Confidence score", f"{data.abuseConfidenceScore} %"),
+                fact("Reports", data.totalReports),
+                fact("Distinct reporters", data.numDistinctUsers),
+                fact("Last reported", data.lastReportedAt),
+                fact("ISP", data.isp),
+                fact("Usage type", data.usageType),
+                fact("Country", data.countryCode),
             ],
             links=[f"{UI_URL}{quote(ioc.value, safe='')}"],
             raw=response.json(),

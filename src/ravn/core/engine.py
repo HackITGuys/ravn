@@ -18,7 +18,6 @@ from ravn.core.ioc import extract_iocs, parse_ioc
 from ravn.core.models import Finding, IoC, IoCType, Request, TaskResult, Verdict
 from ravn.core.stores import ResultStore
 from ravn.core.tasks import SYSTEM_COMMANDS, TaskDef, VerdictConfig
-from ravn.i18n import N_
 from ravn.intel.tlp import TLP
 from ravn.logging import get_logger
 from ravn.metrics import REFUSALS, TASK_DURATION, TASK_RUNS
@@ -48,11 +47,11 @@ EXTRACT_CONCURRENCY = 3
 
 
 class TaskRefusedError(Exception):
-    """The request cannot run (unknown task, OPSEC). `msgid` is an English message for the user."""
+    """The request cannot run (unknown task, OPSEC). `message` is for the caller."""
 
-    def __init__(self, msgid: str, reason: str, **params: str) -> None:
-        super().__init__(msgid)
-        self.msgid = msgid
+    def __init__(self, message: str, reason: str, **params: str) -> None:
+        super().__init__(message)
+        self.message = message
         self.reason = reason
         self.params = params
 
@@ -132,10 +131,10 @@ class Engine:
         """Check OPSEC and input before any work starts (raises on refusal)."""
         task = self.tasks.get(request.task)
         if task is None:
-            raise self._refuse(N_("Unknown command."), "unknown")
+            raise self._refuse("Unknown command.", "unknown")
         if task.kind == "submit" and request.query_tlp >= SUBMIT_BLOCKED_FROM:
             raise self._refuse(
-                N_("Queries labelled {tlp} or higher are never submitted to other services."),
+                "Queries labelled {tlp} or higher are never submitted to other services.",
                 "opsec",
                 tlp=SUBMIT_BLOCKED_FROM.label,
             )
@@ -163,14 +162,9 @@ class Engine:
         await self.results.save(result)
         TASK_RUNS.labels(task=task.name, verdict=result.verdict.value).inc()
         TASK_DURATION.labels(task=task.name).observe(time.monotonic() - clock)
-        context = request.context
         log.notice(
             "task executed",
             extra={
-                "platform": request.platform,
-                "guild": context.guild_id,
-                "channel": context.channel_id,
-                "user": request.user_id,
                 "task": task.name,
                 "ioc_type": ioc.type.value,
                 "verdict": result.verdict.value,
@@ -194,10 +188,10 @@ class Engine:
                 continue
             if not provider.is_configured():
                 if not ref.optional:
-                    slots.append([provider.skipped(ioc, N_("not configured"))])
+                    slots.append([provider.skipped(ioc, provider.unconfigured_reason())])
                 continue
             if provider.discloses_query and request.query_tlp >= SUBMIT_BLOCKED_FROM:
-                slots.append([provider.skipped(ioc, N_("skipped because of the query's TLP"))])
+                slots.append([provider.skipped(ioc, "skipped because of the query's TLP")])
                 continue
             slots.append((provider, asyncio.create_task(provider.run(ioc, ref.params))))
 
@@ -218,7 +212,7 @@ class Engine:
                 log.error(
                     "provider raised", extra={"provider": provider.name}, exc_info=job.exception()
                 )
-                findings.append(provider.error(ioc, N_("internal error")))
+                findings.append(provider.error(ioc, "internal error"))
             else:
                 findings.extend(job.result())
         return findings
@@ -251,9 +245,9 @@ class Engine:
         return ExtractResult(results=results, skipped=skipped, unsupported=unsupported)
 
     @staticmethod
-    def _refuse(msgid: str, reason: str, **params: str) -> TaskRefusedError:
+    def _refuse(message: str, reason: str, **params: str) -> TaskRefusedError:
         REFUSALS.labels(reason=reason).inc()
-        return TaskRefusedError(msgid, reason, **params)
+        return TaskRefusedError(message, reason, **params)
 
 
 def _disabled(name: str, ioc: IoC) -> Finding:
@@ -262,7 +256,7 @@ def _disabled(name: str, ioc: IoC) -> Finding:
         provider_name=name,
         ioc=ioc,
         status="skipped",
-        error=N_("disabled by configuration"),
+        error="disabled by configuration",
         tlp=TLP.CLEAR,
         fetched_at=utcnow(),
     )

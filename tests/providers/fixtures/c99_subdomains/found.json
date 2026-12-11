@@ -1,0 +1,10 @@
+{
+  "_comment": "Synthesised c99 subdomainfinder response. Shape unverified against a live key; API docs: https://api.c99.nl/",
+  "success": true,
+  "domain": "example.com",
+  "subdomains": [
+    "www.example.com",
+    "mail.example.com",
+    "dev.example.com"
+  ]
+}

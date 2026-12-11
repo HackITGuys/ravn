@@ -1,4 +1,4 @@
-# Built-in task: /ravn ip <address>
+# Built-in task: POST /v1/tasks/ip  {"value": "<address>"}
 # Schema: docs/configuration.md#task-files
 
 name: ip
@@ -13,15 +13,10 @@ providers:
   - name: local_intel            # TAXII / MISP / imported intel, checked first
   - name: abuseipdb
     params: {max_age_days: 90}
-  - name: greynoise
   - name: ipinfo
   - name: shodan
   - name: abusech_threatfox
   - name: abusech_urlhaus
   - name: otx
   - name: misp
-  - name: rdap
-    optional: true
-  - name: tor_exits
-  - name: cloud_ranges
-  # Phase 2 (CriminalIP, c99 reverse IP, passive DNS) is added once those providers exist.
+  # CriminalIP is added once its provider exists (docs/project-description.md).

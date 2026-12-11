@@ -16,15 +16,20 @@ from ravn.providers.abusech import (
 )
 from ravn.providers.abuseipdb import AbuseIPDBProvider
 from ravn.providers.base import BaseProvider
-from ravn.providers.circl_hashlookup import CIRCLHashlookupProvider
-from ravn.providers.crtsh import CrtShProvider
-from ravn.providers.datasets import CloudRangesProvider, TorExitsProvider
-from ravn.providers.greynoise import GreyNoiseProvider
+from ravn.providers.c99 import (
+    HostToIPProvider,
+    IPReputationProvider,
+    IPToDomainsProvider,
+    PhoneProvider,
+    SubdomainProvider,
+    TorCheckerProvider,
+    WAFProvider,
+    WhoisProvider,
+)
 from ravn.providers.ipinfo import IPinfoProvider
 from ravn.providers.local import AttackProvider, LocalIntelProvider
 from ravn.providers.misp import MISPProvider
 from ravn.providers.otx import OTXProvider
-from ravn.providers.rdap import RDAPProvider
 from ravn.providers.shodan import ShodanProvider
 from ravn.providers.urlscan import URLscanProvider
 from ravn.providers.virustotal import VirusTotalProvider
@@ -41,7 +46,14 @@ PROVIDERS: dict[str, type[BaseProvider]] = {
         LocalIntelProvider,
         AttackProvider,
         AbuseIPDBProvider,
-        GreyNoiseProvider,
+        SubdomainProvider,
+        IPReputationProvider,
+        PhoneProvider,
+        WAFProvider,
+        HostToIPProvider,
+        IPToDomainsProvider,
+        WhoisProvider,
+        TorCheckerProvider,
         IPinfoProvider,
         ShodanProvider,
         URLhausProvider,
@@ -50,13 +62,8 @@ PROVIDERS: dict[str, type[BaseProvider]] = {
         YARAifyProvider,
         OTXProvider,
         MISPProvider,
-        TorExitsProvider,
-        CloudRangesProvider,
-        RDAPProvider,
-        CrtShProvider,
         URLscanProvider,
         VirusTotalProvider,
-        CIRCLHashlookupProvider,
         NVDProvider,
         VulnCheckProvider,
         EPSSProvider,

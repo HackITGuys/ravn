@@ -34,13 +34,11 @@ jobs:
         run: uv run mypy
       - name: Tests (no network)
         run: uv run pytest
-      - name: Translation template up to date
-        run: uv run ravn i18n check
       - name: Example configuration is valid
         run: |
           mkdir -p "$RUNNER_TEMP/ravn-config"
           cp config/feeds.example.yaml "$RUNNER_TEMP/ravn-config/feeds.yaml"
-          RAVN_CONFIG_DIR="$RUNNER_TEMP/ravn-config" uv run ravn check-config
+          RAVN_CONFIG_DIR="$RUNNER_TEMP/ravn-config" uv run ravn --check
 
   image:
     needs: test

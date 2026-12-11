@@ -14,7 +14,6 @@ from urllib.parse import quote
 
 from ravn.core.models import HASH_TYPES, Finding, IoC, IoCType, Verdict
 from ravn.core.ratelimit import RateLimit
-from ravn.i18n import N_
 from ravn.intel.tlp import TLP
 from ravn.providers.base import BaseProvider, fact
 
@@ -48,8 +47,7 @@ class OTXProvider(BaseProvider):
     cache_ttl: ClassVar[timedelta] = timedelta(hours=6)
     base_urls: ClassVar[tuple[str, ...]] = (BASE_URL,)
 
-    def is_configured(self) -> bool:
-        return self.settings.otx_api_key is not None
+    credential_attr: ClassVar[str] = "otx_api_key"
 
     async def lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
         section = _SECTIONS[ioc.type]
@@ -79,8 +77,8 @@ class OTXProvider(BaseProvider):
             ioc,
             verdict=verdict,
             facts=[
-                fact(N_("Pulses"), count),
-                fact(N_("Latest pulses"), " · ".join(str(p.get("name")) for p in pulses[:3])),
+                fact("Pulses", count),
+                fact("Latest pulses", " · ".join(str(p.get("name")) for p in pulses[:3])),
             ],
             tags=tags,
             links=[f"{UI_URL}{_UI_SECTIONS[section]}/{value}"],

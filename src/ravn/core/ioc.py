@@ -9,17 +9,16 @@ from collections.abc import Collection
 from urllib.parse import urlsplit, urlunsplit
 
 from ravn.core.models import HASH_TYPES, IoC, IoCType
-from ravn.i18n import N_
 
 MAX_VALUE_LENGTH = 2048
 
 
 class IoCError(ValueError):
-    """Invalid or unacceptable input. `msgid` is an English message for the user."""
+    """Invalid or unacceptable input. `message` is for the caller."""
 
-    def __init__(self, msgid: str, **params: str) -> None:
-        super().__init__(msgid)
-        self.msgid = msgid
+    def __init__(self, message: str, **params: str) -> None:
+        super().__init__(message)
+        self.message = message
         self.params = params
 
 
@@ -48,6 +47,8 @@ def refang(text: str) -> str:
 _CVE = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
 _ATTACK = re.compile(r"^(?:T\d{4}(?:\.\d{3})?|TA\d{4}|G\d{4}|S\d{4}|M\d{4}|C\d{4}|DS\d{4})$", re.I)
 _ASN = re.compile(r"^AS(\d{1,10})$", re.IGNORECASE)
+_PHONE_INPUT = re.compile(r"^(?:\+|00)[0-9][0-9\s().-]{6,19}$")
+_PHONE_SEPARATORS = re.compile(r"[\s().-]")
 _HEX = re.compile(r"^[0-9a-fA-F]+$")
 _HASH_LENGTHS = {32: IoCType.MD5, 40: IoCType.SHA1, 64: IoCType.SHA256, 128: IoCType.SHA512}
 _URL = re.compile(r"^(?:https?|ftp)://", re.IGNORECASE)
@@ -84,6 +85,8 @@ def detect(value: str) -> IoCType | None:
         return IoCType.ATTACK
     if _ASN.match(value):
         return IoCType.ASN
+    if _PHONE_INPUT.match(value) and _normalise_phone(value) is not None:
+        return IoCType.PHONE
     if _HEX.match(value) and len(value) in _HASH_LENGTHS:
         return _HASH_LENGTHS[len(value)]
     ip = _parse_ip(value)
@@ -127,10 +130,25 @@ def normalise(ioc_type: IoCType, value: str) -> str | None:
             email = _EMAIL.match(value)
             domain = normalise_domain(email.group(2)) if email else None
             return f"{email.group(1).lower()}@{domain}" if email and domain else None
+        case IoCType.PHONE:
+            return _normalise_phone(value)
         case IoCType.BTC:
             return value if _is_btc(value) else None
         case IoCType.TEXT:
             return value or None
+
+
+def _normalise_phone(value: str) -> str | None:
+    """E.164 form: a leading + and 8 to 15 digits, separators removed."""
+    digits = _PHONE_SEPARATORS.sub("", value.strip())
+    if digits.startswith("00"):
+        digits = "+" + digits[2:]
+    if not digits.startswith("+"):
+        return None
+    number = digits[1:]
+    if not number.isdigit() or not 8 <= len(number) <= 15:
+        return None
+    return f"+{number}"
 
 
 def normalise_domain(value: str) -> str | None:
@@ -216,26 +234,26 @@ def _bech32_ok(value: str) -> bool:
 def parse_ioc(raw: str, accepts: Collection[IoCType] | None = None) -> IoC:
     """Detect, refang, normalise and validate user input (FR-IOC-01..03).
 
-    Raises IoCError with a user-facing msgid when the input is unusable.
+    Raises IoCError with a caller-facing message when the input is unusable.
     """
     original = raw
     value = refang(raw.strip()).strip().strip("<>\"'`")
     if not value:
-        raise IoCError(N_("Please give an indicator to look up."))
+        raise IoCError("Please give an indicator to look up.")
     if len(value) > MAX_VALUE_LENGTH:
-        raise IoCError(N_("That value is too long."))
+        raise IoCError("That value is too long.")
 
     ioc_type = detect(value)
     if accepts is not None and IoCType.TEXT in accepts and ioc_type not in accepts:
         return IoC(type=IoCType.TEXT, value=value, original=original)
     if ioc_type is None:
-        raise IoCError(N_("This does not look like an indicator Ravn understands."))
+        raise IoCError("This does not look like an indicator Ravn understands.")
     if accepts is not None and ioc_type not in accepts:
-        raise IoCError(N_("This command does not accept {kind} values."), kind=ioc_type.value)
+        raise IoCError("This command does not accept {kind} values.", kind=ioc_type.value)
 
     normalised = normalise(ioc_type, value)
     if normalised is None:
-        raise IoCError(N_("This {kind} value is malformed."), kind=ioc_type.value)
+        raise IoCError("This {kind} value is malformed.", kind=ioc_type.value)
     _check_public(ioc_type, normalised)
     return IoC(type=ioc_type, value=normalised, original=original)
 
@@ -244,7 +262,7 @@ def _check_public(ioc_type: IoCType, value: str) -> None:
     if ioc_type in (IoCType.IPV4, IoCType.IPV6):
         ip = _parse_ip(value)
         if ip is None or not _is_public_ip(ip):
-            raise IoCError(N_("Private, reserved and special-purpose addresses are not looked up."))
+            raise IoCError("Private, reserved and special-purpose addresses are not looked up.")
     elif ioc_type is IoCType.DOMAIN:
         _check_public_domain(value)
     elif ioc_type is IoCType.URL:
@@ -252,9 +270,7 @@ def _check_public(ioc_type: IoCType, value: str) -> None:
         ip = _parse_ip(host)
         if ip is not None:
             if not _is_public_ip(ip):
-                raise IoCError(
-                    N_("Private, reserved and special-purpose addresses are not looked up.")
-                )
+                raise IoCError("Private, reserved and special-purpose addresses are not looked up.")
         else:
             _check_public_domain(host)
     elif ioc_type is IoCType.EMAIL:
@@ -274,7 +290,7 @@ def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
 
 def _check_public_domain(domain: str) -> None:
     if domain.rsplit(".", 1)[-1] in _SPECIAL_TLDS or domain.endswith(".home.arpa"):
-        raise IoCError(N_("Internal and special-use names are not looked up."))
+        raise IoCError("Internal and special-use names are not looked up.")
 
 
 # --- defanging --------------------------------------------------------------------------

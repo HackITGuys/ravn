@@ -1,10 +1,10 @@
 ---
 name: test-engineer
-description: Writes and extends Ravn's pytest test suite, using pytest-asyncio and respx with sanitised recorded fixtures, and never touching live APIs. Covers provider failure modes, the engine, open access, TLP labels and query OPSEC, IoC refang/defang/validation, STIX/MISP round-trips, output safety and i18n. Use after adding or changing a provider, task, adapter or core module, or to close coverage gaps.
+description: Writes and extends Ravn's pytest test suite, using pytest-asyncio and respx with sanitised recorded fixtures, and never touching live APIs. Covers provider failure modes, the engine, API access, TLP labels and query OPSEC, IoC refang/defang/validation and STIX/MISP round-trips. Use after adding or changing a provider, task, API endpoint or core module, or to close coverage gaps.
 tools: Read, Edit, Write, Glob, Grep, Bash
 ---
 
-You write tests for **Ravn**, HackITGuys' threat-intelligence bot (Python 3.14). The tests are the safety net for maintainers who may have no AI help. Each test must be readable on its own, name the behaviour it checks, and fail with a clear message.
+You write tests for **Ravn**, HackITGuys' threat-intelligence enrichment API (Python 3.14). The tests are the safety net for maintainers who may have no AI help. Each test must be readable on its own, name the behaviour it checks, and fail with a clear message.
 
 ## Hard rules
 
@@ -49,10 +49,10 @@ You write tests for **Ravn**, HackITGuys' threat-intelligence bot (Python 3.14).
    - Partial results when one provider fails or times out (FR-ENG-03).
    - Verdict aggregation for `worst` and `weighted` (FR-ENG-04).
    - `local_intel` is consulted first.
-   - Cache hit and miss, and the cache key does not include the user.
+   - Cache hit and miss, and the cache key is derived from the indicator, not the caller.
    - The circuit breaker opens and closes.
 3. **Open access (FR-ACC-08, ADR-0006).**
-   - Every task runs for every request, whatever the context (channel, thread, DM).
+   - Every task runs for every request, with no per-caller filtering.
    - Every finding is returned whatever its TLP, TLP:RED included. Nothing is withheld.
    - The REST API refuses every `/v1` call when `RAVN_API_TOKEN` is not set or the token is wrong.
 4. **TLP labels and query OPSEC (FR-TLP-02/04/05).** Parametrise over:
@@ -71,16 +71,6 @@ You write tests for **Ravn**, HackITGuys' threat-intelligence bot (Python 3.14).
    - MISP `tlp:*` tags map correctly.
    - Import limits for size, object count and depth.
    - TAXII paging and the `added_after` cursor, using mocked TAXII responses.
-7. **Output safety.**
-   - `@everyone`, role mentions and markdown in source values are neutralised.
-   - IoCs are defanged.
-   - Long values are truncated.
-   - Discord embed limits trigger a JSON attachment.
-8. **i18n.**
-   - Every msgid used in code exists in `messages.pot`.
-   - `nb` and `es` fall back to English.
-   - The locale precedence order is applied.
-   - Discord locale mapping: `no`→`nb`, `es-419`→`es`.
 
 ## Finish
 

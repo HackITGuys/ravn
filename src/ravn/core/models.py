@@ -25,6 +25,8 @@ class IoCType(StrEnum):
     ASN = "asn"
     BTC = "btc"
     ATTACK = "attack"
+    PHONE = "phone"
+    """An international phone number in E.164 form, e.g. +31612345678."""
     TEXT = "text"
 
 
@@ -59,11 +61,9 @@ _SEVERITY = {Verdict.UNKNOWN: 0, Verdict.HARMLESS: 1, Verdict.SUSPICIOUS: 2, Ver
 
 class Fact(BaseModel):
     label: str
-    """English msgid, translated at render time."""
+    """English label written by Ravn itself."""
     value: str
-    """Data from the source: UNTRUSTED and never translated, unless `translate_value` is set."""
-    translate_value: bool = False
-    """True only when `value` is one of Ravn's own msgids (e.g. "yes"), never for source data."""
+    """Either Ravn's own text or data from the source: UNTRUSTED, never interpreted."""
 
 
 FindingStatus = Literal["ok", "not_found", "error", "timeout", "skipped"]
@@ -83,30 +83,22 @@ class Finding(BaseModel):
     tlp: TLP
     raw: dict[str, Any] = {}
     error: str | None = None
-    """English msgid for status error/timeout/skipped."""
+    """Why the source has no data, for status error/timeout/skipped."""
     cached: bool = False
     fetched_at: datetime
 
 
-class PlatformContext(BaseModel):
-    guild_id: str | None = None
-    channel_id: str | None = None
-    is_dm: bool = False
-
-
 class Request(BaseModel):
-    platform: Literal["discord", "api", "mcp", "cli"]
-    context: PlatformContext = PlatformContext()
-    user_id: str
-    locale: str = "en"
+    """One enrichment question. There is one caller shape now: the HTTP API."""
+
     task: str
-    args: dict[str, str] = {}
     query_tlp: TLP = TLP.GREEN
+    """OPSEC label of the question, not a label on the answer."""
 
 
 class TaskResult(BaseModel):
     id: str
-    """UUIDv7; used by export and "show in my language"."""
+    """UUIDv7; used by the export endpoint."""
     task: str
     ioc: IoC
     request: Request

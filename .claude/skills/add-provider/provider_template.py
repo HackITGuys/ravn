@@ -19,7 +19,6 @@ from pydantic import BaseModel, ConfigDict
 
 from ravn.core.models import Finding, IoC, IoCType, Verdict
 from ravn.core.ratelimit import RateLimit
-from ravn.i18n import N_
 from ravn.intel.tlp import TLP
 from ravn.providers.base import BaseProvider, fact
 
@@ -72,9 +71,9 @@ class ExampleProvider(BaseProvider):
             verdict=_verdict(data.score),
             score=data.score,
             facts=[
-                fact(N_("Score"), data.score),
-                fact(N_("Reports"), data.reports),
-                fact(N_("Country"), data.country),  # empty values are dropped
+                fact("Score", data.score),
+                fact("Reports", data.reports),
+                fact("Country", data.country),  # empty values are dropped
             ],
             tags=data.tags,
             links=[f"{UI_URL}{quote(ioc.value, safe='')}"],

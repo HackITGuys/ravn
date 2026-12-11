@@ -1,4 +1,4 @@
-# Built-in task: /ravn misp <value>
+# Built-in task: POST /v1/tasks/misp  {"value": "<value>"}
 # Searches our MISP instance only.
 
 name: misp
