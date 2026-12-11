@@ -15,12 +15,18 @@ import uvicorn
 from ravn import __version__
 from ravn.adapters.api import create_app
 from ravn.config import Settings, load_settings
-from ravn.core.tasks import TaskDef
+from ravn.core.lookups import LookupSet
 from ravn.intel.feeds import load_feeds
 from ravn.logging import get_logger, parse_level, setup_logging
 from ravn.providers import PROVIDERS
 from ravn.providers.base import BaseProvider
-from ravn.services import ConfigError, Services, build_services, load_and_validate_tasks
+from ravn.services import (
+    ConfigError,
+    Services,
+    build_services,
+    load_and_validate_lookups,
+    load_and_validate_subscribers,
+)
 
 log = get_logger(__name__)
 
@@ -48,19 +54,21 @@ def _provider_ready(cls: type[BaseProvider], settings: Settings) -> tuple[bool, 
     return True, "ready"
 
 
-def _provider_report(settings: Settings, tasks: dict[str, TaskDef]) -> list[str]:
-    """Which sources the configuration actually enables, and which tasks end up empty."""
+def _provider_report(settings: Settings, functions: LookupSet) -> list[str]:
+    """Which sources the configuration actually enables, and which lookups end up empty."""
     states = {name: _provider_ready(cls, settings) for name, cls in PROVIDERS.items()}
     enabled = sum(1 for ready, _ in states.values() if ready)
     lines = [f"providers: {enabled} of {len(states)} enabled"]
     for name in sorted(states):
         ready, why = states[name]
         lines.append(f"  {'on ' if ready else 'off'} {name:<22} {why}")
-    for task in sorted(tasks.values(), key=lambda item: item.name):
-        used = [ref.name for ref in task.providers if ref.name in states]
+    for definition in sorted(functions, key=lambda item: (item.kind, item.name)):
+        refs = [*definition.providers, *definition.submit]
+        used = [ref.name for ref in refs if ref.name in states]
         if used and not any(states[name][0] for name in used):
             lines.append(
-                f"warning: task {task.name} has no enabled provider; every row will be skipped"
+                f"warning: {definition.kind} {definition.name} has no enabled provider;"
+                " every row will be skipped"
             )
     return lines
 
@@ -69,14 +77,18 @@ def _check(settings: Settings) -> None:
     """Validate the configuration without starting anything (CI and operators)."""
     try:
         parse_level(settings.log_level)
-        tasks = load_and_validate_tasks(settings)
+        functions = load_and_validate_lookups(settings)
+        subscribers = load_and_validate_subscribers(settings)
         feeds = load_feeds(settings.config_dir / "feeds.yaml")
     except (ConfigError, ValueError) as exc:
         raise SystemExit(f"configuration error: {exc}") from exc
     if settings.api_token is None:
         print("warning: RAVN_API_TOKEN is not set; the REST API refuses every /v1 call")
-    print(f"ok: {len(tasks)} tasks, {len(feeds.feeds)} feeds")
-    for line in _provider_report(settings, tasks):
+    print(
+        f"ok: {len(functions)} lookup functions, {len(subscribers)} subscribers,"
+        f" {len(feeds.feeds)} feeds"
+    )
+    for line in _provider_report(settings, functions):
         print(line)
 
 
@@ -86,6 +98,7 @@ async def _housekeeping(services: Services) -> None:
         with contextlib.suppress(Exception):
             await services.cache.purge_expired()
             await services.results.purge()
+            await services.tasks.purge()
 
 
 async def _serve(settings: Settings) -> None:
@@ -108,12 +121,17 @@ async def _serve(settings: Settings) -> None:
         asyncio.create_task(services.feeds.run_forever(), name="feeds"),
         asyncio.create_task(_housekeeping(services), name="housekeeping"),
     ]
+    if services.health.enabled:
+        jobs.append(asyncio.create_task(services.health.run_forever(), name="health"))
+    else:
+        log.notice("reachability check is off (RAVN_HEALTH_CHECK_INTERVAL=0)")
     log.notice(
         "ravn started",
         extra={
             "version": __version__,
-            "tasks": len(services.tasks),
+            "lookups": len(services.lookups),
             "providers": len(services.providers),
+            "probe_endpoints": len(services.health.endpoints),
         },
     )
     try:

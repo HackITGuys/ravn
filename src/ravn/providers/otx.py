@@ -54,6 +54,8 @@ class OTXProvider(BaseProvider):
     cache_ttl: ClassVar[timedelta] = timedelta(hours=6)
 
     credential_attr: ClassVar[str] = "otx_api_key"
+    base_urls: ClassVar[tuple[str, ...]] = ("https://otx.alienvault.com/api/v1/",)
+    """Only for the reachability check: the SDK owns the request path (ravn/health.py)."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)

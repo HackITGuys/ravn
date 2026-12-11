@@ -1,8 +1,8 @@
 # Task catalogue
 
-Every task is a **task file**: a YAML file in `tasks/` ([configuration.md](configuration.md#task-files)). Tasks are not commands. Ravn has one interface: the REST API. A task is the `{task}` in `POST /v1/tasks/{task}`.
+Every task is a **task file**: a YAML file in `tasks/` ([configuration.md](configuration.md#task-files)). Tasks are not commands. Ravn has one interface: the REST API. A task is the `{task}` in `POST /v1/tasks/{task}` and in `GET /v1/tasks/{task}`.
 
-Eight tasks ship with Ravn, all `kind: lookup`: `ip`, `domain`, `url`, `hash`, `cve`, `attack`, `misp` and `c99`. Operators can add or override tasks through `RAVN_TASKS_DIR`. `GET /v1/tasks` lists the tasks that are loaded, with their kind, description and accepted IoC types.
+Eight tasks ship with Ravn, all `kind: lookup`: `ip`, `domain`, `url`, `hash`, `cve`, `attack`, `misp` and `c99`. Operators can add or override tasks through `RAVN_TASKS_DIR`. `GET /v1/tasks` lists the tasks that are loaded, with their kind, description and accepted IoC types. `GET /v1/tasks/{task}` returns one of them in full.
 
 ```text
 POST /v1/tasks/ip          {"value": "203.0.113.42", "tlp": "green"}
@@ -22,7 +22,38 @@ The response is a `TaskResult` ([architecture.md §4](architecture.md#4-data-mod
 |---|---|
 | 401 | The bearer token is missing or wrong, or `RAVN_API_TOKEN` is not set |
 | 403 | The task name is not a loaded task, or the query TLP refuses a submit task |
+| 404 | `GET /v1/tasks/{task}` or `GET /v1/results/{id}/{fmt}` names something that does not exist |
 | 422 | The value is not a valid IoC for that task, is a private or reserved IP, or `tlp` is not a TLP label |
+
+## Reading one task
+
+```text
+GET /v1/tasks/ip
+Authorization: Bearer $RAVN_API_TOKEN
+```
+
+Returns the task exactly as its YAML file declares it, for a caller that wants to know what a task accepts and which sources it asks before running it:
+
+| Field | Meaning |
+|---|---|
+| `name`, `kind`, `description`, `accepts` | The same values as in `GET /v1/tasks` |
+| `timeout_seconds` | The task's own timeout. `null` means `RAVN_TASK_TIMEOUT_SECONDS` applies |
+| `verdict.strategy`, `verdict.weights` | How the source verdicts are combined (`worst` or `weighted`) |
+| `providers[]` | The sources, in the order they are asked: `name`, `params` and `optional` |
+
+```json
+{
+  "name": "ip", "kind": "lookup", "description": "Enrich an IP address",
+  "accepts": ["ipv4", "ipv6"], "timeout_seconds": 15.0,
+  "verdict": {"strategy": "worst", "weights": {}},
+  "providers": [
+    {"name": "local_intel", "params": {}, "optional": false},
+    {"name": "abuseipdb", "params": {"max_age_days": 90}, "optional": false}
+  ]
+}
+```
+
+Every declared source is listed, whether or not its credentials are configured: a source without credentials is disabled at runtime, and the result says so. `GET` runs nothing and asks no source. The task file name (`tasks/enrich-ip.yaml`) is not part of the answer. A name that is not a loaded task is a 404.
 
 ## The eight tasks
 

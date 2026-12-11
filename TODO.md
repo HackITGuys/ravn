@@ -11,15 +11,12 @@ Tick an item off in the same change that does it.
 
 The FastAPI service is the product ([ADR-0007](docs/adr/0007-api-first-scope.md), [ADR-0008](docs/adr/0008-remove-chat-interfaces.md)). Scope and API references are in [docs/project-description.md](docs/project-description.md).
 
-- [ ] Microsoft MSRC provider: CVE detail, affected products and KBs, and lookup by KB number
-- [ ] `kb` indicator type and a `kb` task
-- [ ] Have I Been Pwned provider (paid key, TLP AMBER for personal data)
-- [ ] CriminalIP provider
+- [ X ] Microsoft MSRC provider: CVE detail, affected products and KBs, and lookup by KB number
+- [ X ] `kb` indicator type and a `kb` task
+- [ X ] Have I Been Pwned provider (paid key, TLP AMBER for personal data)
+- [ X ] CriminalIP provider
 - [ ] Decide where the OpenAPI schema is published as a versioned contract
 
-## Removed (ADR-0008)
-
-- The Discord bot, the CLI, the MCP server and i18n are gone, with the GreyNoise, RDAP, crt.sh, CIRCL hashlookup, Tor-exit and cloud-range providers ([ADR-0008](docs/adr/0008-remove-chat-interfaces.md)).
 
 ## Missing from v0.1
 

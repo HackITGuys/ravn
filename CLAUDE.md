@@ -29,6 +29,7 @@ uv run ravn --check          # validate env, task files and feeds.yaml, then exi
 - `src/ravn/providers/`: one module per source (or per family, e.g. `abusech.py`), registered in `__init__.py`
 - `src/ravn/adapters/`: `api.py` (the REST API, health and metrics)
 - `src/ravn/services.py`: wires everything; `__main__.py`: the `ravn` command
+- `src/ravn/health.py`: the provider inventory for `GET /providers`, the TCP reachability check and the `GET /health` report (architecture §14)
 - `tasks/*.yaml`: task definitions
 - `tests/`, with shared fixtures in `tests/conftest.py` and data in `tests/providers/fixtures/<name>/`
 

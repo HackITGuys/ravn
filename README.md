@@ -41,6 +41,7 @@ Ravn has one interface, the HTTP API. It has no chat bot, no CLI and no MCP serv
 
 - **One API:**
   - `GET /v1/tasks` lists the tasks, their kind and what each one accepts.
+  - `GET /v1/tasks/{task}` returns one task's definition, as declared in its YAML file.
   - `POST /v1/tasks/{task}` runs one task against one indicator.
   - `POST /v1/extract` pulls every IoC out of a text (up to `RAVN_EXTRACT_MAX_IOCS`) and enriches each one.
   - `GET /v1/results/{id}/{fmt}` returns a stored result as STIX or MISP.
@@ -62,6 +63,8 @@ Ravn has one interface, the HTTP API. It has no chat bot, no CLI and no MCP serv
 - **Operations:**
   - RFC 5424 log levels 0–7, default NOTICE, with JSONL log files.
   - `/healthz` and `/readyz` endpoints.
+  - `/providers` (token) lists every source with its state, limits, circuit breaker and last call.
+  - `/health` (open) returns status, version, uptime, database state and a TCP reachability check of every source endpoint (`RAVN_HEALTH_CHECK_INTERVAL`, default `5m`). It carries no provider configuration.
   - Optional Prometheus metrics on `/metrics`.
 
 ## Tasks and endpoints
@@ -79,7 +82,7 @@ Every task is a YAML file in `tasks/`. There are eight, and each is a lookup.
 | `misp` | `POST /v1/tasks/misp` | Search our MISP instance |
 | `url` | `POST /v1/tasks/url` | Reputation and existing scan reports for a URL |
 
-The full catalogue, including the sources behind each task and how TLP applies, is in [docs/commands.md](docs/commands.md).
+The full catalogue, including the sources behind each task and how TLP applies, is in [docs/commands.md](docs/commands.md). The endpoints above run a task; `GET /v1/tasks/{task}` returns the same task's definition instead.
 
 ## Running Ravn
 

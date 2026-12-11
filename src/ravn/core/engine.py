@@ -1,8 +1,8 @@
-"""The task engine (docs/architecture.md §6). Every interface runs tasks through here.
+"""The lookup engine (docs/architecture.md §6). Every interface runs lookups through here.
 
-There is no access control (ADR-0006): everyone who can reach Ravn may run every task and
+There is no access control (ADR-0006): everyone who can reach Ravn may run every lookup and
 sees every finding, whatever its TLP. The query TLP still keeps sensitive questions away
-from services that publish what they are asked.
+from services that publish what they are asked, and away from scan sources.
 """
 
 from __future__ import annotations
@@ -10,44 +10,28 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from ravn.config import Settings
-from ravn.core.ioc import extract_iocs, parse_ioc
-from ravn.core.models import Finding, IoC, IoCType, Request, TaskResult, Verdict
+from ravn.core.ioc import parse_ioc
+from ravn.core.lookups import LookupDef, LookupSet, ProviderRef, VerdictConfig
+from ravn.core.models import Finding, IoC, LookupResult, Request, Verdict
 from ravn.core.stores import ResultStore
-from ravn.core.tasks import SYSTEM_COMMANDS, TaskDef, VerdictConfig
 from ravn.intel.tlp import TLP
 from ravn.logging import get_logger
-from ravn.metrics import REFUSALS, TASK_DURATION, TASK_RUNS
+from ravn.metrics import LOOKUP_DURATION, LOOKUP_RUNS, REFUSALS
 from ravn.providers.base import BaseProvider
 from ravn.util import utcnow
 
 log = get_logger(__name__)
 
 SUBMIT_BLOCKED_FROM = TLP.AMBER
-"""Queries at this TLP or higher never reach submit tasks or `discloses_query` sources."""
-
-EXTRACT_TASKS = {
-    IoCType.IPV4: "ip",
-    IoCType.IPV6: "ip",
-    IoCType.DOMAIN: "domain",
-    IoCType.URL: "url",
-    IoCType.MD5: "hash",
-    IoCType.SHA1: "hash",
-    IoCType.SHA256: "hash",
-    IoCType.SHA512: "hash",
-    IoCType.CVE: "cve",
-    IoCType.ATTACK: "attack",
-    IoCType.EMAIL: "email",
-    IoCType.BTC: "btc",
-}
-EXTRACT_CONCURRENCY = 3
+"""Queries at this TLP or higher never reach submit sources or `discloses_query` sources."""
 
 
-class TaskRefusedError(Exception):
-    """The request cannot run (unknown task, OPSEC). `message` is for the caller."""
+class LookupRefusedError(Exception):
+    """The request cannot run (unknown function, OPSEC). `message` is for the caller."""
 
     def __init__(self, message: str, reason: str, **params: str) -> None:
         super().__init__(message)
@@ -58,7 +42,7 @@ class TaskRefusedError(Exception):
 
 @dataclass(frozen=True)
 class Prepared:
-    task: TaskDef
+    definition: LookupDef
     ioc: IoC
     request: Request
 
@@ -72,16 +56,14 @@ def result_tlp(findings: Iterable[Finding]) -> TLP:
 
 
 def aggregate_verdict(findings: Iterable[Finding], config: VerdictConfig) -> Verdict:
-    """One verdict for the task (FR-ENG-04). Only successful findings count."""
+    """One verdict for the lookup (FR-ENG-04). Only successful findings count."""
     ok = [f for f in findings if f.status == "ok"]
     if not ok:
         return Verdict.UNKNOWN
     if config.strategy == "worst":
         return max((f.verdict for f in ok), key=lambda v: v.severity)
     weighted = [
-        (config.weights.get(f.provider, 1.0), f.verdict)
-        for f in ok
-        if f.verdict is not Verdict.UNKNOWN
+        (config.weights.get(f.provider, 1.0), f.verdict) for f in ok if f.verdict is not Verdict.UNKNOWN
     ]
     total = sum(weight for weight, _ in weighted)
     if total <= 0:
@@ -94,30 +76,18 @@ def aggregate_verdict(findings: Iterable[Finding], config: VerdictConfig) -> Ver
     return Verdict.HARMLESS
 
 
-@dataclass
-class ExtractResult:
-    results: list[TaskResult]
-    skipped: int
-    """IoCs beyond RAVN_EXTRACT_MAX_IOCS."""
-    unsupported: list[IoC]
-    """IoCs for which there is no lookup task (e.g. phase-2 types)."""
-
-
 class Engine:
     def __init__(
         self,
         settings: Settings,
-        tasks: Mapping[str, TaskDef],
+        functions: LookupSet,
         providers: Mapping[str, BaseProvider],
         results: ResultStore,
     ) -> None:
         self.settings = settings
-        self.tasks = dict(tasks)
+        self.functions = functions
         self.providers = dict(providers)
         self.results = results
-
-    def known(self, name: str) -> bool:
-        return name in self.tasks or name in SYSTEM_COMMANDS
 
     def query_tlp(self, requested: str | None) -> TLP:
         """The TLP of a question: the requested label, else RAVN_DEFAULT_QUERY_TLP."""
@@ -125,60 +95,88 @@ class Engine:
             return TLP.parse(requested)
         return self.settings.default_query_tlp
 
-    # --- running tasks
+    # --- running lookups
 
-    def prepare(self, request: Request, raw_value: str) -> Prepared:
-        """Check OPSEC and input before any work starts (raises on refusal)."""
-        task = self.tasks.get(request.task)
-        if task is None:
-            raise self._refuse("Unknown command.", "unknown")
-        if task.kind == "submit" and request.query_tlp >= SUBMIT_BLOCKED_FROM:
+    def definition(self, request: Request) -> LookupDef:
+        """The function the request names, or a refusal (raises)."""
+        definition = self.functions.get(request.kind, request.lookup)
+        if definition is None:
+            raise self._refuse("Unknown lookup function.", "unknown")
+        if definition.kind == "scan" and request.query_tlp >= SUBMIT_BLOCKED_FROM:
             raise self._refuse(
-                "Queries labelled {tlp} or higher are never submitted to other services.",
+                "Scans are never submitted for queries labelled {tlp} or higher.",
                 "opsec",
                 tlp=SUBMIT_BLOCKED_FROM.label,
             )
-        ioc = parse_ioc(raw_value, task.accepts)
-        return Prepared(task=task, ioc=ioc, request=request)
+        return definition
 
-    async def run(self, request: Request, raw_value: str) -> TaskResult:
+    def prepare(self, request: Request, raw_value: str) -> Prepared:
+        """Check OPSEC and input before any work starts (raises on refusal)."""
+        definition = self.definition(request)
+        return Prepared(
+            definition=definition,
+            ioc=parse_ioc(raw_value, definition.accepts),
+            request=request,
+        )
+
+    async def run(self, request: Request, raw_value: str) -> LookupResult:
         return await self.execute(self.prepare(request, raw_value))
 
-    async def execute(self, prepared: Prepared) -> TaskResult:
-        task, ioc, request = prepared.task, prepared.ioc, prepared.request
+    async def run_targets(self, request: Request, targets: Sequence[IoC]) -> list[LookupResult]:
+        """One result per pre-parsed target, e.g. every address in a CIDR block (FR-IOC-06)."""
+        definition = self.definition(request)
+        prepared = [Prepared(definition=definition, ioc=ioc, request=request) for ioc in targets]
+        return [await self.execute(item) for item in prepared]
+
+    async def execute(self, prepared: Prepared) -> LookupResult:
+        definition, ioc, request = prepared.definition, prepared.ioc, prepared.request
         started, clock = utcnow(), time.monotonic()
-        findings = await self._fan_out(prepared)
-        result = TaskResult(
+        findings = await self._fan_out(definition, definition.providers, ioc, request, submit=False)
+        # A scan only submits when no source already had an answer (ADR-0010).
+        if definition.kind == "scan" and not any(f.status == "ok" for f in findings):
+            findings = [
+                *findings,
+                *await self._fan_out(definition, definition.submit, ioc, request, submit=True),
+            ]
+        result = LookupResult(
             id=str(uuid.uuid7()),
-            task=task.name,
+            lookup=definition.name,
             ioc=ioc,
             request=request,
             findings=findings,
-            verdict=aggregate_verdict(findings, task.verdict),
+            verdict=aggregate_verdict(findings, definition.verdict),
             tlp=result_tlp(findings),
             started_at=started,
             finished_at=utcnow(),
         )
         await self.results.save(result)
-        TASK_RUNS.labels(task=task.name, verdict=result.verdict.value).inc()
-        TASK_DURATION.labels(task=task.name).observe(time.monotonic() - clock)
+        LOOKUP_RUNS.labels(lookup=definition.name, verdict=result.verdict.value).inc()
+        LOOKUP_DURATION.labels(lookup=definition.name).observe(time.monotonic() - clock)
         log.notice(
-            "task executed",
+            "lookup executed",
             extra={
-                "task": task.name,
+                "lookup": definition.name,
+                "kind": definition.kind,
                 "ioc_type": ioc.type.value,
                 "verdict": result.verdict.value,
                 "result_id": result.id,
             },
         )
-        log.info("task indicator", extra={"result_id": result.id, "ioc": ioc.value})
+        log.info("lookup indicator", extra={"result_id": result.id, "ioc": ioc.value})
         return result
 
-    async def _fan_out(self, prepared: Prepared) -> list[Finding]:
-        """Ask every provider of the task in parallel, keeping the task's order (FR-ENG-02/03)."""
-        task, ioc, request = prepared.task, prepared.ioc, prepared.request
+    async def _fan_out(
+        self,
+        definition: LookupDef,
+        refs: Sequence[ProviderRef],
+        ioc: IoC,
+        request: Request,
+        *,
+        submit: bool,
+    ) -> list[Finding]:
+        """Ask every provider of the pass in parallel, keeping the file's order (FR-ENG-02/03)."""
         slots: list[list[Finding] | tuple[BaseProvider, asyncio.Task[list[Finding]]]] = []
-        for ref in task.providers:
+        for ref in refs:
             provider = self.providers.get(ref.name)
             if provider is None:
                 if not ref.optional:
@@ -193,11 +191,12 @@ class Engine:
             if provider.discloses_query and request.query_tlp >= SUBMIT_BLOCKED_FROM:
                 slots.append([provider.skipped(ioc, "skipped because of the query's TLP")])
                 continue
-            slots.append((provider, asyncio.create_task(provider.run(ioc, ref.params))))
+            run = provider.run_submit if submit else provider.run
+            slots.append((provider, asyncio.create_task(run(ioc, ref.params))))
 
         running = [slot[1] for slot in slots if isinstance(slot, tuple)]
         if running:
-            timeout = task.timeout_seconds or self.settings.task_timeout_seconds
+            timeout = definition.timeout_seconds or self.settings.task_timeout_seconds
             await asyncio.wait(running, timeout=timeout)
         findings: list[Finding] = []
         for slot in slots:
@@ -210,44 +209,19 @@ class Engine:
                 findings.append(provider.timeout_finding(ioc))
             elif job.exception() is not None:
                 log.error(
-                    "provider raised", extra={"provider": provider.name}, exc_info=job.exception()
+                    "provider raised",
+                    extra={"provider": provider.name},
+                    exc_info=job.exception(),
                 )
                 findings.append(provider.error(ioc, "internal error"))
             else:
                 findings.extend(job.result())
         return findings
 
-    async def extract(self, request: Request, text: str) -> ExtractResult:
-        """Find every IoC in a text and run the matching lookup task for each (FR-IOC-05)."""
-        iocs, skipped = extract_iocs(text, self.settings.extract_max_iocs)
-        prepared: list[Prepared] = []
-        unsupported: list[IoC] = []
-        for ioc in iocs:
-            name = EXTRACT_TASKS.get(ioc.type)
-            task = self.tasks.get(name) if name else None
-            if task is None or task.kind != "lookup":
-                unsupported.append(ioc)
-                continue
-            prepared.append(
-                Prepared(
-                    task=task,
-                    ioc=ioc,
-                    request=request.model_copy(update={"task": task.name}),
-                )
-            )
-        semaphore = asyncio.Semaphore(EXTRACT_CONCURRENCY)
-
-        async def run_one(item: Prepared) -> TaskResult:
-            async with semaphore:
-                return await self.execute(item)
-
-        results = list(await asyncio.gather(*(run_one(p) for p in prepared)))
-        return ExtractResult(results=results, skipped=skipped, unsupported=unsupported)
-
     @staticmethod
-    def _refuse(message: str, reason: str, **params: str) -> TaskRefusedError:
+    def _refuse(message: str, reason: str, **params: str) -> LookupRefusedError:
         REFUSALS.labels(reason=reason).inc()
-        return TaskRefusedError(message, reason, **params)
+        return LookupRefusedError(message, reason, **params)
 
 
 def _disabled(name: str, ioc: IoC) -> Finding:

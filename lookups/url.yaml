@@ -1,0 +1,21 @@
+# Endpoint: POST /v1/lookup/url  {"value": "https://example.com/login"}
+# Reports only: no source is asked for a new scan. Use POST /v1/scan/url for that.
+# Schema: docs/configuration.md#lookup-files
+
+name: url
+kind: lookup
+description: "Enrich a URL from existing reports (no new scan)"
+accepts: [url]
+timeout_seconds: 15
+verdict:
+  strategy: worst
+
+providers:
+  - name: local_intel
+  - name: abusech_urlhaus
+  - name: abusech_threatfox
+  - name: virustotal
+  - name: urlscan
+  - name: urlquery
+  - name: otx
+  - name: misp

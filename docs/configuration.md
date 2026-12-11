@@ -1,10 +1,15 @@
 # Configuration
 
-Ravn is configured in three places:
+Ravn is configured in these places:
 
 - **Environment variables** (`RAVN_*`): settings and credentials.
 - **A YAML file** in `RAVN_CONFIG_DIR` (default `/config`): `feeds.yaml`.
 - **Task files** in `tasks/`, plus any extra directory you set in `RAVN_TASKS_DIR`.
+- **A dotenv file** `.env` in the working directory: for running from a checkout only.
+
+`ravn` reads `.env` when you start it from a checkout, which is what makes `uv run ravn --check` see your keys. A real environment variable always outranks it, and the container never reads the file: there the values come from the environment or from `/run/secrets`. Copy `env.example` to `.env` to start; never commit it, and it is excluded from the image.
+
+A blank value counts as unset, so `RAVN_API_TOKEN=` leaves the API refusing every `/v1` call and a blank provider credential leaves that source disabled, exactly as if the variable were absent.
 
 ## Entrypoint
 
@@ -32,13 +37,13 @@ GitHub Actions builds Ravn and pushes it to **`ghcr.io/hackitguys/ravn`** for `l
 | `/data` | **Writable volume.** Holds the SQLite database (provider cache, intel store, results) and log files |
 | `/config` | `feeds.yaml` (mount read-only) |
 | `/run/secrets` | Docker secrets (optional, see below) |
-| `8080/tcp` | REST API, `/healthz`, `/readyz`, `/metrics` (when enabled) |
+| `8080/tcp` | REST API, `/providers`, `/health`, `/healthz`, `/readyz`, `/metrics` (when enabled) |
 
 The container runs as a non-root user and works with a read-only root filesystem (`--read-only`, with `/tmp` as tmpfs). The image entrypoint is `ENTRYPOINT ["ravn"]` with no `CMD`.
 
 ```sh
 docker run -d --name ravn --read-only --tmpfs /tmp \
-  --env-file ravn.env \
+  --env-file .env \
   -v ravn-data:/data -v ./config:/config:ro \
   -p 8080:8080 \
   ghcr.io/hackitguys/ravn:latest
@@ -69,6 +74,8 @@ Unknown `RAVN_*` variables are ignored, so an older deployment that still sets a
 | `RAVN_IMPORT_MAX_OBJECTS` | `10000` | Maximum objects per imported file |
 | `RAVN_PROVIDERS_DISABLED` | — | Comma-separated provider names to switch off even if configured |
 | `RAVN_CIRCUIT_FAILURES` / `RAVN_CIRCUIT_COOLDOWN_SECONDS` | `5` / `60` | Circuit breaker threshold and cooldown |
+| `RAVN_HEALTH_CHECK_INTERVAL` | `5m` | How often the background reachability check probes every provider endpoint. `0` switches the check off ([architecture.md §14](architecture.md#14-health-provider-status-and-reachability)) |
+| `RAVN_HEALTH_PROBE_TIMEOUT_SECONDS` | `3` | How long one probe may take before the endpoint counts as unreachable |
 
 ### API
 

@@ -37,6 +37,8 @@ class IPinfoProvider(BaseProvider):
     cache_ttl: ClassVar[timedelta] = timedelta(hours=24)
 
     credential_attr: ClassVar[str] = "ipinfo_token"
+    base_urls: ClassVar[tuple[str, ...]] = ("https://ipinfo.io/",)
+    """Only for the reachability check: the SDK owns the request path (ravn/health.py)."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)

@@ -21,6 +21,22 @@ CREATE TABLE IF NOT EXISTS results (
     payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS results_created ON results (created_at);
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    state TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tasks_state ON tasks (state, created_at);
+CREATE TABLE IF NOT EXISTS task_events (
+    task_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    at REAL NOT NULL,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (task_id, seq)
+);
 CREATE TABLE IF NOT EXISTS intel_indicators (
     feed TEXT NOT NULL,
     ioc_type TEXT NOT NULL,
@@ -56,6 +72,18 @@ CREATE TABLE IF NOT EXISTS feed_state (
 """
 
 
+_SCHEMA_VERSION = 2
+"""2 renamed `TaskResult.task` to `LookupResult.lookup`, so stored payloads no longer parse."""
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Recreate tables whose payload shape changed. Results only live 24 h, so they are cheap."""
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if version < _SCHEMA_VERSION:
+        conn.execute("DROP TABLE IF EXISTS results")
+        conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+
+
 def _drop_legacy(conn: sqlite3.Connection) -> None:
     """Drop tables whose shape predates the API-only scope (ADR-0008).
 
@@ -80,6 +108,7 @@ class Database:
         with self._lock:
             if str(path) != ":memory:":
                 self._conn.execute("PRAGMA journal_mode=WAL")
+            _migrate(self._conn)
             _drop_legacy(self._conn)
             self._conn.executescript(SCHEMA)
 

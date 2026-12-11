@@ -24,10 +24,11 @@ Everything marked **Must** is implemented, except where this table says otherwis
 |---|---|---|---|
 | FR-IF-01 | Discord slash commands | Withdrawn by [ADR-0008](adr/0008-remove-chat-interfaces.md) | — |
 | FR-IF-02 | Discord message context-menu command | Withdrawn by [ADR-0008](adr/0008-remove-chat-interfaces.md) | — |
-| FR-IF-03 | REST API | `POST /v1/tasks/{task}` runs any task for a caller with the `RAVN_API_TOKEN` bearer token. `GET /v1/tasks` lists them. `POST /v1/extract` extracts and enriches every IoC in a text. `GET /v1/results/{id}/{fmt}` exports a stored result. OpenAPI is served at `/openapi.json` | Must |
+| FR-IF-03 | REST API | `POST /v1/tasks/{task}` runs any task for a caller with the `RAVN_API_TOKEN` bearer token. `GET /v1/tasks` lists them, and `GET /v1/tasks/{task}` returns one task's definition. `POST /v1/extract` extracts and enriches every IoC in a text. `GET /v1/results/{id}/{fmt}` exports a stored result. OpenAPI is served at `/openapi.json` | Must |
 | FR-IF-04 | MCP server | Withdrawn by [ADR-0008](adr/0008-remove-chat-interfaces.md) | — |
 | FR-IF-05 | CLI | Withdrawn by [ADR-0008](adr/0008-remove-chat-interfaces.md) | — |
 | FR-IF-06 | One engine for every task | The API holds no task logic. Every task runs through the same engine, so the same input gives the same `TaskResult` | Must |
+| FR-IF-07 | Provider inventory | `GET /providers` returns every provider in the registry with its state (`ready`, or `disabled` when it was switched off or is missing its credential), why it is disabled, accepted IoC types, TLP, disclosure flag, rate limits, remaining daily quota, circuit state and the outcome of its last call. It needs the bearer token | Must |
 
 ### FR-IOC: Indicator handling
 
@@ -153,7 +154,7 @@ Withdrawn as a group: there is no text renderer and no translation layer ([ADR-0
 |---|---|---|
 | NFR-OPS-01 | Log levels | RFC 5424 levels 0–7. `RAVN_LOG_LEVEL` accepts a number or a name. Default NOTICE |
 | NFR-OPS-02 | Log formats | The log file is JSONL (one object per line) and rotates by size. stdout is text, or JSONL when configured |
-| NFR-OPS-03 | Health | `/healthz` reports that the process is alive. `/readyz` checks the database and answers 503 when it cannot reach it |
+| NFR-OPS-03 | Health | `/healthz` reports that the process is alive. `/readyz` checks the database and answers 503 when it cannot reach it. `/health` needs no token and returns the program status, version, start time, uptime, database state and a lean reachability summary of every provider endpoint (last check time, status and round trip per endpoint). It carries no provider configuration, which lives on `GET /providers` instead (FR-IF-07). The background check runs every `RAVN_HEALTH_CHECK_INTERVAL` (default `5m`; `0` switches it off). It answers 503 only when the database is unreachable |
 | NFR-OPS-04 | Metrics | Prometheus `/metrics` exists but is disabled unless `RAVN_METRICS_ENABLED=true` |
 | NFR-OPS-05 | Delivery | GitHub Actions builds a multi-arch (amd64, arm64) image and pushes it to `ghcr.io/hackitguys/ravn` |
 | NFR-OPS-06 | Config check | `ravn --check` validates the environment, the task files and `feeds.yaml` and exits non-zero on error |

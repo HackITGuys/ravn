@@ -22,6 +22,8 @@ class IoCType(StrEnum):
     SHA512 = "sha512"
     EMAIL = "email"
     CVE = "cve"
+    KB = "kb"
+    """A Microsoft Knowledge Base article number, e.g. KB5034441."""
     ASN = "asn"
     BTC = "btc"
     ATTACK = "attack"
@@ -91,15 +93,18 @@ class Finding(BaseModel):
 class Request(BaseModel):
     """One enrichment question. There is one caller shape now: the HTTP API."""
 
-    task: str
+    lookup: str
+    """The lookup function that answers it, e.g. ``ip``."""
+    kind: Literal["lookup", "scan"] = "lookup"
+    """Whether the answer came from a lookup or from a scan that may have submitted."""
     query_tlp: TLP = TLP.GREEN
     """OPSEC label of the question, not a label on the answer."""
 
 
-class TaskResult(BaseModel):
+class LookupResult(BaseModel):
     id: str
     """UUIDv7; used by the export endpoint."""
-    task: str
+    lookup: str
     ioc: IoC
     request: Request
     findings: list[Finding]

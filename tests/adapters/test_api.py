@@ -14,6 +14,7 @@ from ravn.__main__ import _check
 from ravn.adapters.api import create_app
 from ravn.config import Settings
 from ravn.core.models import Finding, IoC, IoCType, Verdict
+from ravn.health import HealthChecker, ProbeOutcome
 from ravn.providers.base import BaseProvider, fact
 from ravn.services import Services, build_services
 
@@ -69,6 +70,109 @@ async def test_run_task_and_export(services: Services) -> None:
         assert unknown.status_code == 403
         invalid = await client.post("/v1/tasks/ip", json={"value": "10.0.0.1"}, headers=auth)
         assert invalid.status_code == 422
+
+
+async def test_get_one_task_returns_its_documented_fields(services: Services) -> None:
+    """GET /v1/tasks/{task} returns the task file's fields, one entry per source."""
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+    async with _client(create_app(services)) as client:
+        assert (await client.get("/v1/tasks/ip")).status_code == 401
+        response = await client.get("/v1/tasks/ip", headers=auth)
+        assert response.status_code == 200
+        body = response.json()
+        assert body["name"] == "ip"
+        assert body["kind"] == "lookup"
+        assert body["accepts"] == ["ipv4", "ipv6"]
+        assert body["timeout_seconds"] == 15
+        assert body["verdict"] == {"strategy": "worst", "weights": {}}
+        assert body["providers"][0] == {"name": "local_intel", "params": {}, "optional": False}
+        assert {
+            "name": "abuseipdb",
+            "params": {"max_age_days": 90},
+            "optional": False,
+        } in body["providers"]
+        assert "source" not in body  # the file name is internal
+        assert (await client.get("/v1/tasks/nosuch", headers=auth)).status_code == 404
+        assert (await client.get("/v1/tasks/extract", headers=auth)).status_code == 404
+
+
+async def test_providers_needs_the_token_and_lists_every_source(services: Services) -> None:
+    """GET /providers is the inventory: every registry entry and how it stands."""
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+    async with _client(create_app(services)) as client:
+        assert (await client.get("/providers")).status_code == 401
+        response = await client.get("/providers", headers=auth)
+        assert response.status_code == 200
+        providers = {item["name"]: item for item in response.json()}
+        assert len(providers) == 25
+        assert providers["abuseipdb"]["state"] == "disabled"
+        assert "RAVN_ABUSEIPDB_API_KEY" in providers["abuseipdb"]["reason"]
+        assert {item["state"] for item in providers.values()} <= {"ready", "disabled"}
+        assert providers["local_intel"]["state"] == "ready"
+        assert providers["local_intel"]["tlp"] == "TLP:AMBER"
+        assert providers["shodan"]["circuit"] == "closed"
+        assert providers["shodan"]["last_call"] is None
+
+
+async def test_health_is_open_and_reports_only_probes(services: Services) -> None:
+    """NFR-OPS-03: the open health check carries program state and timings, not configuration."""
+
+    async def probe(host: str, port: int, seconds: float) -> ProbeOutcome:
+        return ProbeOutcome(reachable=True, latency_ms=4.0)
+
+    services.health = HealthChecker(services.settings, services.providers, probe=probe)
+    async with _client(create_app(services)) as client:
+        before = await client.get("/health")  # no bearer token on purpose
+        assert before.status_code == 200
+        assert before.json()["status"] == "unknown"  # no probe has run yet
+
+        await services.health.run_once()
+        response = await client.get("/health")
+        body = response.json()
+
+    assert response.status_code == 200
+    assert set(body) == {"status", "version", "started_at", "uptime_seconds", "database", "probes"}
+    assert body["status"] == "ok"
+    assert body["database"] == "ok"
+    assert body["uptime_seconds"] >= 0
+    assert body["probes"]["last_check"] is not None
+    assert body["probes"]["endpoints"]
+    for item in body["probes"]["endpoints"]:
+        assert set(item) == {"endpoint", "status", "latency_ms", "checked_at"}
+        assert item["status"] == "ok"
+        assert item["latency_ms"] == 4.0
+    # Nothing about the provider configuration may appear in an unauthenticated answer: no
+    # inventory, no state, no reason, no RAVN_* variable names. Only the hostnames that were
+    # probed, which is the whole point of the timings.
+    assert "RAVN_" not in response.text
+    assert "reason" not in body
+    assert "providers" not in body
+    assert "state" not in response.text
+    assert "quota" not in response.text
+
+
+async def test_providers_is_where_the_configuration_state_lives(services: Services) -> None:
+    """The inventory that /health does not carry is still available behind the token."""
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+    async with _client(create_app(services)) as client:
+        health = (await client.get("/health")).json()
+        providers = (await client.get("/providers", headers=auth)).json()
+    assert "providers" not in health
+    assert {item["name"] for item in providers} >= {"abuseipdb", "local_intel", "misp"}
+
+
+async def test_health_answers_503_when_the_database_is_unreachable(
+    services: Services, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def broken(sql: str, *params: Any) -> Any:
+        raise RuntimeError("database is gone")
+
+    monkeypatch.setattr(services.db, "fetchone", broken)
+    async with _client(create_app(services)) as client:
+        response = await client.get("/health")
+    assert response.status_code == 503
+    assert response.json()["status"] == "failing"
+    assert response.json()["database"] == "unavailable"
 
 
 async def test_api_without_a_token_refuses_every_call(

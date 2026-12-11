@@ -6,18 +6,24 @@ from prometheus_client import CollectorRegistry, Counter, Histogram
 
 REGISTRY = CollectorRegistry()
 
-TASK_RUNS = Counter(
-    "ravn_task_runs_total",
-    "Tasks run, by task and verdict",
-    ["task", "verdict"],
+LOOKUP_RUNS = Counter(
+    "ravn_lookup_runs_total",
+    "Lookup functions run, by function and verdict",
+    ["lookup", "verdict"],
     registry=REGISTRY,
 )
-TASK_DURATION = Histogram(
-    "ravn_task_duration_seconds",
-    "Task duration",
-    ["task"],
+LOOKUP_DURATION = Histogram(
+    "ravn_lookup_duration_seconds",
+    "Lookup duration",
+    ["lookup"],
     registry=REGISTRY,
     buckets=(0.25, 0.5, 1, 2, 5, 10, 15, 30, 60),
+)
+JOB_RUNS = Counter(
+    "ravn_job_runs_total",
+    "Asynchronous tasks, by state",
+    ["state"],
+    registry=REGISTRY,
 )
 PROVIDER_CALLS = Counter(
     "ravn_provider_calls_total",

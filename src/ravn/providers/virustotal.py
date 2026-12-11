@@ -65,6 +65,8 @@ class VirusTotalProvider(BaseProvider):
     rate_limit: ClassVar[RateLimit] = RateLimit(per_minute=4, per_day=500)  # public API
     cache_ttl: ClassVar[timedelta] = timedelta(hours=6)
     credential_attr: ClassVar[str] = "virustotal_api_key"
+    base_urls: ClassVar[tuple[str, ...]] = ("https://www.virustotal.com/api/v3/",)
+    """Only for the reachability check: the SDK owns the request path (ravn/health.py)."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)

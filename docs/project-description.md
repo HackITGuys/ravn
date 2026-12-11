@@ -196,6 +196,9 @@ The list gives IDs such as `2024-Feb` and each one's `CvrfUrl`. Use this when yo
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/v1/tasks` | The task catalogue: name, kind, description, accepted indicator types |
+| GET | `/v1/tasks/{task}` | One task's definition: kind, accepted indicator types, timeout, verdict strategy and its sources with their parameters |
+| GET | `/providers` | The provider inventory: state, reason, indicator types, TLP, rate limits, daily quota left, circuit breaker and last call (bearer token) |
+| GET | `/health` | Program status and a lean reachability summary per provider endpoint (last check, status, round trip). No provider configuration |
 | POST | `/v1/tasks/{task}` | Run one task on one indicator |
 | POST | `/v1/extract` | Pull every indicator out of a text block and enrich each |
 | GET | `/v1/results/{id}/{fmt}` | Export a stored result as `stix` or `misp` |

@@ -11,13 +11,18 @@ dependencies = [
     "aiolimiter>=1.1",
     "fastapi>=0.165.2",
     "httpx>=0.29.0",
+    "ipinfo>=5.6",
+    "OTXv2>=1.5.12",
     "prometheus-client>=0.20",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.4",
     "pyyaml>=6.0.4",
+    "requests>=2.32",
+    "shodan>=1.31",
     "stix2>=3.0.1",
     "taxii2-client>=2.3.0",
     "uvicorn>=0.56.0",
+    "vt-py>=0.22",
 ]
 
 [project.scripts]

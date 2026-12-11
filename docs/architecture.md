@@ -31,10 +31,11 @@ HTTP client (bearer token, RAVN_API_TOKEN)
 
 ## 2. Runtime model
 
-- **One process, one asyncio event loop.** The console script `ravn` (→ `src/ravn/__main__.py:main`) starts three jobs:
+- **One process, one asyncio event loop.** The console script `ravn` (→ `src/ravn/__main__.py:main`) starts four jobs:
   - **uvicorn**, serving the FastAPI app on `RAVN_API_HOST` / `RAVN_API_PORT`
   - the **feed poller** (`feeds.run_forever`)
   - **housekeeping**, which every hour purges expired cache rows and expired results
+  - the **reachability check** (`health.run_forever`), which every `RAVN_HEALTH_CHECK_INTERVAL` probes every provider endpoint and feeds `GET /health` (§14)
 - **`python -m ravn` is equivalent.** There are no subcommands: `run`, `lookup`, `feeds sync`, `check-config` and `i18n` are gone ([ADR-0008](adr/0008-remove-chat-interfaces.md)).
 - **`ravn --check`** validates the environment, the task files and `feeds.yaml`, prints a one-line summary and exits; it exits non-zero on a configuration error. This is what CI runs.
 - **The API is the component whose death matters.** If uvicorn stops, Ravn logs CRITICAL and cancels the other jobs.
@@ -50,6 +51,7 @@ src/ravn/
   config.py              pydantic-settings: RAVN_* env + /run/secrets
   logging.py             RFC 5424 levels, JSONL file handler, secret redaction
   metrics.py             Prometheus counters (exposed only when enabled)
+  health.py              provider inventory, TCP reachability probes, program status
   services.py            builds and wires every component from Settings
   util.py                durations, secrets, size/depth-limited JSON
   core/
@@ -225,6 +227,8 @@ A **task** is a YAML file in `tasks/`. Operators can add or override tasks throu
 
 The schema is in [configuration.md](configuration.md#task-files). Example: [tasks/enrich-ip.yaml](../tasks/enrich-ip.yaml). The tasks themselves are catalogued in [commands.md](commands.md).
 
+`GET /v1/tasks/{task}` returns those same fields for one loaded task. The adapter reads the task the loader produced and runs nothing, so it stays free of task logic (ADR-0001). A name that is not loaded is a 404; running a name that is not loaded is the 403 in step 2 below.
+
 **Engine flow (`core/engine.py`):**
 
 1. **Parse the input.** Detect, refang and validate the IoC (`core/ioc.py`). Reject private and reserved IPs, malformed values and IoC types the task does not accept. Input errors become a 422 response.
@@ -349,6 +353,7 @@ Removed by [ADR-0008](adr/0008-remove-chat-interfaces.md): there is no text rend
 | **SSRF:** Ravn made to fetch internal or attacker URLs | Ravn never fetches a user-supplied URL or host. `BaseProvider.http` only talks to the provider's `base_urls` |
 | **Untrusted data** in responses | Everything a source or an import returns is untrusted: values are length-limited, never interpreted as markup or instructions, and returned as JSON. The API sends `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` |
 | **TLP leaks** | Ravn shows every finding to everyone who holds the token (ADR-0006), so the boundary is `RAVN_API_TOKEN`. Every result carries its TLP label |
+| **Configuration disclosure** | The unauthenticated endpoints return timings and status only. Which sources exist, whether they are configured, their quota and their errors stay on `GET /providers`, which needs the token (§14) |
 | **OPSEC leaks** to public scan services | Lookup and submit are separate. Query TLP blocks submits. urlscan submissions default to `private` |
 | **Unwanted callers** (a leaked API token) | The API refuses every call without `RAVN_API_TOKEN` and compares the token in constant time. Rotate the token by changing the secret and restarting |
 | **Malicious import files** (huge, deeply nested) | Size, object-count and depth limits; strict schema validation |
@@ -374,3 +379,63 @@ Ravn uses the eight RFC 5424 severity levels. Python's built-in levels are exten
 - `RAVN_LOG_LEVEL` takes a number (`0`–`7`) or a name. Messages at the chosen level and every more severe level are logged. The default is **NOTICE**.
 - **Log file** (`RAVN_LOG_FILE`): JSONL, one JSON object per line, rotated by size. Fields: `ts` (RFC 3339 UTC), `level`, `severity` (0–7), `logger`, `msg`, plus structured extras (`task`, `provider`, `result_id`, `duration_ms`, …).
 - **stdout:** human-readable text by default; `RAVN_LOG_STDOUT_FORMAT=json` switches it to the same JSONL format.
+
+## 14. Health, provider status and reachability
+
+Four read-only endpoints report on the program. None of them returns a secret value, and the ones that need no token return no configuration either.
+
+| Endpoint | Token | Answers |
+|---|---|---|
+| `GET /healthz` | no | The process is alive |
+| `GET /readyz` | no | The database answers; 503 when it does not |
+| `GET /health` | no | Program status and a lean reachability summary: last check, per-endpoint status and round trip. 503 only when the database is unreachable |
+| `GET /providers` | yes | The provider inventory: state, reason, limits, circuit breaker and last call |
+
+**The inventory** (`GET /providers`) covers every provider in the registry (`providers/PROVIDERS`), whether or not it is built, so a switched-off source does not simply disappear. Per provider it reports:
+
+- `state`: `ready`, or `disabled` when the source cannot run at all: switched off in `RAVN_PROVIDERS_DISABLED`, or built without the credential or URL it needs
+- `reason`: why it is disabled, naming the `RAVN_*` variable to set; null when it is ready
+- `ioc_types`, `lookup`, `submit`, `free_tier`, `discloses_query`
+- `tlp`: the label its findings carry, after any `RAVN_<NAME>_TLP` override
+- `rate_limit` and `remaining_today`: the documented limits and what is left of the daily quota
+- `circuit`: `closed`, `open` or `half-open`
+- `last_call`: status, duration and time of the last call that actually reached the source (`BaseProvider.last_call`). Cache hits and skips do not touch it
+
+That is configuration state, so it sits behind the token. `GET /health` is open and carries none of it: no provider names, no `state`, no `reason`, no quota. A caller without the token learns the timings and the status of the program, nothing about which sources are set up.
+
+**The reachability check** (`health.HealthChecker`) opens a TCP connection to every endpoint a provider declares in `base_urls` and times it, DNS and handshake included. Endpoints are deduplicated, so the four abuse.ch providers are one probe and the eight c99.nl ones another. That is deliberate:
+
+- **No credential is used and no indicator is sent.** A probe costs nothing against a quota, so a credit-metered source such as c99.nl is not charged for being watched.
+- **Only declared hosts are probed.** The targets come from the provider classes, never from a request, so NFR-SEC-02 holds: Ravn does not fetch a user-supplied URL. Providers that only use a vendor SDK declare `base_urls` for this purpose.
+- **It measures reachability, not correctness.** A source that answers 401 still looks reachable; `last_call` on `/providers` and the finding's status are what tell you the credential is wrong.
+
+The endpoint names in the answer are the hosts that were probed, which is what makes a failed probe actionable. They are the hosts the sources document, not configuration.
+
+```json
+{
+  "status": "ok", "version": "0.1.0",
+  "started_at": "2026-01-01T09:00:00Z", "uptime_seconds": 3600.0,
+  "database": "ok",
+  "probes": {
+    "enabled": true, "interval_seconds": 300.0, "timeout_seconds": 3.0,
+    "last_check": "2026-01-01T10:00:00Z",
+    "endpoints": [
+      {"endpoint": "api.abuseipdb.com:443", "status": "ok", "latency_ms": 41.2,
+       "checked_at": "2026-01-01T10:00:00Z"},
+      {"endpoint": "mb-api.abuse.ch:443", "status": "failed", "latency_ms": 3000.1,
+       "checked_at": "2026-01-01T10:00:00Z"}
+    ]
+  }
+}
+```
+
+`GET /health` reports `status`:
+
+| Status | Meaning | HTTP |
+|---|---|---|
+| `ok` | The database answers and every endpoint a ready provider needs is reachable | 200 |
+| `degraded` | The database answers, but an endpoint a ready provider needs did not answer | 200 |
+| `unknown` | No check has run yet (just started), so reachability is unknown | 200 |
+| `failing` | The database is unreachable | 503 |
+
+An unreachable endpoint of a disabled provider is reported but does not degrade the status. Only `failing` answers 503: a third-party source being briefly unreachable must not restart the container. `degraded` is worked out from the endpoints the enabled providers need, but `/health` does not name the provider concerned; `/providers` does.
