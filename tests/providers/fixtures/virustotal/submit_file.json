@@ -1,0 +1,18 @@
+{
+  "_comment": "Synthesised from https://docs.virustotal.com/reference/files-scan and https://docs.virustotal.com/reference/analyses-object (a file upload returns an analysis object), not recorded. Documentation values only: no key, no account, no sample.",
+  "data": {
+    "type": "analysis",
+    "id": "ZmlsZS1hbmFseXNpcy1leGFtcGxlLTAwMDAwMDAwMDAwMDAw",
+    "attributes": {
+      "status": "queued",
+      "date": 1793440300,
+      "stats": {
+        "harmless": 0,
+        "malicious": 0,
+        "suspicious": 0,
+        "timeout": 0,
+        "undetected": 0
+      }
+    }
+  }
+}

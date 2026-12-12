@@ -2,42 +2,49 @@
 
 This document describes how Ravn is built. Read it before changing any code. Requirements IDs (FR-…, NFR-…) refer to [requirements.md](requirements.md).
 
-Ravn is an **API-only** service. [ADR-0007](adr/0007-api-first-scope.md) made the FastAPI app the product, and [ADR-0008](adr/0008-remove-chat-interfaces.md) removed the chat interfaces, the CLI, MCP and i18n.
+Ravn is served over **two front ends on one process**: a REST API, and an MCP endpoint for assistants. [ADR-0007](adr/0007-api-first-scope.md) made the FastAPI app the product, [ADR-0008](adr/0008-remove-chat-interfaces.md) removed the chat interfaces, the CLI and i18n, and [ADR-0012](adr/0012-mcp-streamable-http.md) brought MCP back as a second adapter over the same engine.
 
 ## 1. Overview
 
-Ravn keeps the **ports-and-adapters** design of [ADR-0001](adr/0001-ports-and-adapters.md), with one adapter left:
+Ravn keeps the **ports-and-adapters** design of [ADR-0001](adr/0001-ports-and-adapters.md), with two adapters:
 
-- **The core holds all logic.** That covers TLP, tasks, providers, the intel store and caching.
-- **`adapters/api.py` is the only adapter.** It turns an HTTP request into a `Request` and returns a `TaskResult` as JSON. It contains no task logic.
+- **The core holds all logic.** That covers TLP, lookup functions, tasks, providers, the intel store and caching.
+- **`adapters/api.py`** turns an HTTP request into a `Request` and returns a `LookupResult` or a `Job` as JSON. It contains no lookup logic.
+- **`adapters/mcp.py`** exposes one tool per lookup function on `/mcp` of the same app (§15). It turns a tool call into the same `Request` and returns the engine's findings as JSON. It contains no lookup logic either.
 
 ```
-HTTP client (bearer token, RAVN_API_TOKEN)
-        │
-        │  POST /v1/tasks/{task}  {"value": "…", "tlp": "green"}
-        ▼
-  Request{task, query_tlp}
+HTTP client (bearer token, RAVN_API_TOKEN)          MCP client (same token, /mcp)
+        │                                                   │
+        │  POST /v1/lookup/{function}   {"value": "…", "tlp": "green"}
+        │  POST /v1/tasks               {"text": "…", "tlp": "green"}
+        ▼                                                   ▼
+  Request{lookup, kind, query_tlp}
         │
   OPSEC check (query TLP) ── NOTICE log line
         │
-  Task engine (tasks/*.yaml: IoC types → providers, verdict strategy)
+  Lookup engine (lookups/*.yaml: IoC types → providers, verdict strategy)
         │  asyncio.gather, one timeout per provider
   Local intel store ─┬─ Provider registry ── TTL cache ── rate limiter ── circuit breaker
   (STIX/TAXII/MISP)  │                       │
                      └─ Providers (one module each: lookup() / submit() → Finding{tlp, …})
         │
-  Result TLP label → TaskResult (JSON) → GET /v1/results/{id}/{stix|misp}
+  Result TLP label → LookupResult (JSON) → GET /v1/results/{id}/{stix|misp}
+        │
+  A task repeats this per indicator, records every step in its event log, and can publish
+  the finished task to the configured subscribers.
+        │
+  An MCP tool call stops at the same LookupResult and returns each source's raw payload (§15).
 ```
 
 ## 2. Runtime model
 
 - **One process, one asyncio event loop.** The console script `ravn` (→ `src/ravn/__main__.py:main`) starts four jobs:
-  - **uvicorn**, serving the FastAPI app on `RAVN_API_HOST` / `RAVN_API_PORT`
+  - **uvicorn**, serving the FastAPI app on `RAVN_API_HOST` / `RAVN_API_PORT`. The MCP endpoint is a route on that same app (§15), so it shares the process, the port and the token
   - the **feed poller** (`feeds.run_forever`)
   - **housekeeping**, which every hour purges expired cache rows and expired results
   - the **reachability check** (`health.run_forever`), which every `RAVN_HEALTH_CHECK_INTERVAL` probes every provider endpoint and feeds `GET /health` (§14)
 - **`python -m ravn` is equivalent.** There are no subcommands: `run`, `lookup`, `feeds sync`, `check-config` and `i18n` are gone ([ADR-0008](adr/0008-remove-chat-interfaces.md)).
-- **`ravn --check`** validates the environment, the task files and `feeds.yaml`, prints a one-line summary and exits; it exits non-zero on a configuration error. This is what CI runs.
+- **`ravn --check`** validates the environment, the lookup files, `subscribers.yaml` and `feeds.yaml`, prints a one-line summary and exits; it exits non-zero on a configuration error. This is what CI runs.
 - **The API is the component whose death matters.** If uvicorn stops, Ravn logs CRITICAL and cancels the other jobs.
 - **Vendor SDKs** ([ADR-0003](adr/0003-sdk-policy.md)): asynchronous ones (`vt-py`, `ipinfo`) run on the loop; synchronous ones (`shodan`, `OTXv2`) go through `self.sdk_call()`, which uses `asyncio.to_thread` so they never block it.
 - **One image.** The Dockerfile has `ENTRYPOINT ["ravn"]` and no `CMD`.
@@ -55,10 +62,12 @@ src/ravn/
   services.py            builds and wires every component from Settings
   util.py                durations, secrets, size/depth-limited JSON
   core/
-    ioc.py               detect / refang / normalise / validate / defang / extract
-    models.py            IoC, Fact, Finding, TaskResult, Request, Verdict
-    engine.py            runs a task: OPSEC → providers → verdict → result TLP
-    tasks.py             loads and validates tasks/*.yaml
+    ioc.py               detect / refang / normalise / validate / defang / extract / targets
+    models.py            IoC, Fact, Finding, LookupResult, Request, Verdict
+    engine.py            runs a lookup or scan: OPSEC → providers → verdict → result TLP
+    lookups.py           loads and validates lookups/*.yaml
+    jobs.py              asynchronous tasks: planning, execution, event log
+    subscribers.py       configured publication sinks (log, spool, webhook)
     cache.py             TTL cache (SQLite)
     ratelimit.py         per-provider limiter, daily quota, circuit breaker
     stores.py            stored results
@@ -75,8 +84,10 @@ src/ravn/
     base.py              BaseProvider, DatasetProvider, ProviderHTTP, helpers
     <name>.py            one module per source or family (abusech.py, vulnerabilities.py, …)
   adapters/
-    api.py               FastAPI (REST, health, metrics) — the only adapter
-tasks/*.yaml             built-in task definitions
+    api.py               FastAPI (REST, health, metrics) — no lookup logic
+    mcp.py               MCP over Streamable HTTP at /mcp: one tool per lookup function (§15)
+lookups/*.yaml           built-in lookup and scan definitions
+config/subscribers.example.yaml  example subscribers.yaml
 config/feeds.example.yaml  example feeds.yaml
 tests/                   pytest; shared fixtures in conftest.py
   providers/fixtures/<name>/*.json   synthesised, sanitised API responses
@@ -141,13 +152,14 @@ class Finding(BaseModel):
 
 
 class Request(BaseModel):
-    task: str
+    lookup: str  # the function that answers it, e.g. "ip"
+    kind: Literal["lookup", "scan"] = "lookup"
     query_tlp: TLP = TLP.GREEN  # OPSEC label of the question, not of the answer
 
 
-class TaskResult(BaseModel):
+class LookupResult(BaseModel):
     id: str  # UUIDv7; used by the export endpoint
-    task: str
+    lookup: str
     ioc: IoC
     request: Request
     findings: list[Finding]  # every finding, whatever its TLP (ADR-0006)
@@ -159,11 +171,11 @@ class TaskResult(BaseModel):
 
 **Notes:**
 
-- **`Request` has no caller context.** The task and the query TLP are all it holds: there is no platform, guild, channel, user ID or locale ([ADR-0008](adr/0008-remove-chat-interfaces.md)).
+- **`Request` has no caller context.** The function, its kind and the query TLP are all it holds: there is no platform, guild, channel, user ID or locale ([ADR-0008](adr/0008-remove-chat-interfaces.md)).
 - **`Fact` carries no translation hint.** `translate_value` is gone. `label` is text Ravn writes; `value` is Ravn's own text or data from the source.
 - **`flag(label, value)` returns a `Fact` whose value is `yes` or `no`.** Nothing rewrites or translates it.
-- **Errors carry `message`, not `msgid`.** `TaskRefusedError.message` and `IoCError.message` hold the text handed to the caller.
-- `TaskResult.request` is stored with the result, so an export shows the query TLP it was asked under.
+- **Errors carry `message`, not `msgid`.** `LookupRefusedError.message` and `IoCError.message` hold the text handed to the caller.
+- `LookupResult.request` is stored with the result, so an export shows the query TLP it was asked under.
 
 ## 5. Providers
 
@@ -171,7 +183,7 @@ A **provider** wraps one external (or internal) source. Each provider is one mod
 
 ```python
 class ExampleProvider(BaseProvider):
-    name: ClassVar[str] = "example"  # used in tasks/*.yaml and RAVN_EXAMPLE_*
+    name: ClassVar[str] = "example"  # used in lookups/*.yaml and RAVN_EXAMPLE_*
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.IPV4})
     default_tlp: ClassVar[TLP] = TLP.CLEAR
     discloses_query: ClassVar[bool] = False  # True if the source publishes what is queried
@@ -184,7 +196,7 @@ class ExampleProvider(BaseProvider):
     async def submit(self, ioc: IoC, params: Mapping[str, Any]) -> Finding: ...  # optional
 ```
 
-The registry (`providers/__init__.py`) holds: `local_intel`, `attack`, `abuseipdb`, `ipinfo`, `shodan`, `abusech_urlhaus`, `abusech_threatfox`, `abusech_malwarebazaar`, `abusech_yaraify`, `otx`, `misp`, `urlscan`, `virustotal`, `nvd`, `vulncheck`, `epss` and `cisa_kev`. `RAVN_PROVIDERS_DISABLED` switches individual providers off.
+The registry (`providers/__init__.py`) holds: `local_intel`, `attack`, `abuseipdb`, `ipinfo`, `shodan`, `abusech_urlhaus`, `abusech_threatfox`, `abusech_malwarebazaar`, `abusech_yaraify`, `otx`, `misp`, `urlscan`, `urlquery`, `virustotal`, `nvd`, `vulncheck`, `epss`, `cisa_kev` and the eight `c99_*` sources. `RAVN_PROVIDERS_DISABLED` switches individual providers off.
 
 `BaseProvider` supplies:
 
@@ -206,7 +218,7 @@ The registry (`providers/__init__.py`) holds: `local_intel`, `attack`, `abuseipd
 **Rules:**
 
 - Prefer the vendor's own SDK when it is official, open source, maintained, installable as a wheel and cheap to import; otherwise write a thin `httpx` client ([ADR-0003](adr/0003-sdk-policy.md)). Swapping one for the other touches nothing else. The choice per provider is in [providers.md](providers.md).
-- `lookup()` never changes anything at the source. Anything that sends data to a source (scan, upload, report, add) belongs in `submit()`, and only `kind: submit` tasks may call it.
+- `lookup()` never changes anything at the source. Anything that sends data to a source (scan, upload, report, add) belongs in `submit()`, and only a `kind: scan` function's `submit` list may call it.
 - No exception ever reaches the engine. The engine calls `BaseProvider.run_lookup()` / `run_submit()`, which wrap `lookup()` / `submit()` and turn exceptions into a `Finding` with `status="error"` or `"timeout"`. Provider code can therefore let HTTP and parsing errors raise.
 - IoC values inserted into URL paths are always percent-encoded (`urllib.parse.quote(value, safe="")`).
 - Everything a provider returns in `facts`, `tags` and `raw` is untrusted data.
@@ -215,34 +227,91 @@ The registry (`providers/__init__.py`) holds: `local_intel`, `attack`, `abuseipd
 
 The full list of sources, with their defaults, is in [providers.md](providers.md).
 
-## 6. Tasks
+## 6. Lookups, scans and tasks
 
-A **task** is a YAML file in `tasks/`. Operators can add or override tasks through `RAVN_TASKS_DIR`. A task says:
+Three words, three things ([ADR-0009](adr/0009-endpoint-families.md),
+[ADR-0010](adr/0010-async-tasks-and-subscribers.md)):
+
+| Word | What it is | Where it lives |
+|---|---|---|
+| Lookup function | One question about one indicator | `lookups/*.yaml`, `POST /v1/lookup/{function}` |
+| Scan | A lookup that may then submit the indicator | `lookups/*.yaml` with `kind: scan`, `POST /v1/scan/{function}` |
+| Task | A background job over a block of text | The `tasks` table, `POST /v1/tasks` |
+
+### The lookup function
+
+A lookup function is a YAML file in `lookups/`. Operators can add or override one through
+`RAVN_LOOKUPS_DIR`. It says:
 
 - which IoC types it accepts
 - which providers to ask, with optional per-provider parameters
 - how to combine their verdicts
 - its timeout
-- whether it is a `lookup` or a `submit` task
 
-The schema is in [configuration.md](configuration.md#task-files). Example: [tasks/enrich-ip.yaml](../tasks/enrich-ip.yaml). The tasks themselves are catalogued in [commands.md](commands.md).
+The schema is in [configuration.md](configuration.md#lookup-files). Example:
+[lookups/ip.yaml](../lookups/ip.yaml). The shipped functions are catalogued in
+[commands.md](commands.md).
 
-`GET /v1/tasks/{task}` returns those same fields for one loaded task. The adapter reads the task the loader produced and runs nothing, so it stays free of task logic (ADR-0001). A name that is not loaded is a 404; running a name that is not loaded is the 403 in step 2 below.
+`GET /v1/lookup/{function}` returns those same fields for one loaded function. The adapter
+reads the definition the loader produced and runs nothing, so it stays free of lookup logic
+(ADR-0001). A name that is not loaded is a 404.
 
 **Engine flow (`core/engine.py`):**
 
-1. **Parse the input.** Detect, refang and validate the IoC (`core/ioc.py`). Reject private and reserved IPs, malformed values and IoC types the task does not accept. Input errors become a 422 response.
-2. **Check the task.** Refuse unknown tasks with a 403 response. There is no access check (§7).
-3. **Apply query OPSEC.** If `query_tlp` is AMBER or higher, a `submit` task is refused, and providers with `discloses_query: true` are skipped (§9.2, item 3).
-4. **Fan out.** Run every configured provider through `asyncio.gather`. Each call goes through the cache, then the circuit breaker, then the rate limiter, then the provider, and has its own timeout. The task also has an overall timeout.
-5. **Aggregate** the verdict with the task's strategy:
+1. **Parse the input.** Detect, refang and validate the IoC (`core/ioc.py`). Reject private and
+   reserved IPs, malformed values and IoC types the function does not accept. For an address
+   function, a CIDR block or an `a-b` range expands into up to `RAVN_CIDR_MAX_ADDRESSES`
+   targets. Input errors become a 422 response.
+2. **Check the function.** An unknown name is a 404; the adapter resolves it before the engine
+   runs. There is no access check (§7).
+3. **Apply query OPSEC.** If `query_tlp` is AMBER or higher, a scan is refused (403), and
+   providers with `discloses_query: true` are skipped (§9.2, item 3).
+4. **Fan out.** Run every configured provider through `asyncio.gather`. Each call goes through
+   the cache, then the circuit breaker, then the rate limiter, then the provider, and has its
+   own timeout. The function also has an overall timeout.
+5. **Scan only when nothing was found.** A scan runs its lookup function's providers first; if
+   any of them answered with status `ok`, nothing is submitted. Otherwise every `submit`
+   provider is asked and its finding is appended to the same result.
+6. **Aggregate** the verdict with the function's strategy:
    - `worst` (default): the most severe verdict any provider gave.
-   - `weighted`: providers weighted by the factors in the task file.
-6. **Label the result** with the most restrictive TLP among the findings with data (§9.2), and build the `TaskResult`.
-7. **Store the result** for export (§8).
-8. **Return** the `TaskResult` as JSON.
+   - `weighted`: providers weighted by the factors in the file.
+7. **Label the result** with the most restrictive TLP among the findings with data (§9.2), and
+   build the `LookupResult`.
+8. **Store the result** for export (§8), then **return** it as JSON.
 
-`POST /v1/extract` runs the same engine: it extracts every IoC from the text (up to `RAVN_EXTRACT_MAX_IOCS`), runs the matching task for each, and returns the results with a count of the skipped IoCs and a list of the unsupported ones.
+### The task
+
+`POST /v1/tasks` takes a block of text and returns a UUIDv4 immediately (`core/jobs.py`):
+
+1. **Plan.** Extract and deduplicate the indicators (`extract_iocs`), cap them at
+   `RAVN_TASK_MAX_IOCS`, and map each type to the function that accepts it
+   (`LookupSet.function_for`). An indicator no function accepts is recorded as `unsupported`,
+   with the reason; indicators past the cap are counted as `skipped`.
+2. **Persist and schedule.** The task is stored as `queued`, an event is appended, and the job
+   runs as an asyncio task.
+3. **Run.** Up to three lookups at a time. Each target moves `pending` → `running` → one of
+   `finished`, `unsupported`, `failed`, and each transition updates the task row and appends an
+   event, so a poller sees progress rather than a final state.
+4. **Finish.** The task becomes `finished` (or `failed`, with a message that names no internal
+   detail), the closing event is appended, and the task document is published to the
+   subscribers the request named.
+
+`POST /v1/scan/{function}` creates the same kind of task, with `kind: scan` and one target
+([ADR-0011](adr/0011-scans-are-tasks.md)). The engine runs the lookup pass and, when no source
+had a report, the submit pass; the task finishes when the submission is accepted, and the
+vendor's own scan id and link are in the finding. A scan is validated before its task exists,
+so a refused query (403) or a bad indicator (422) never leaves a task behind.
+
+**Identity.** `Job.id` and `Target.id` are UUIDv4s, and every event refers to a target by
+`target_id`. Nothing in a task is identified by its position: an event stays meaningful on its
+own, whatever happens to the list it indexes.
+
+The event log is the read side: `GET /v1/tasks/{id}/events?after=N&wait=S` replays it and can
+long-poll. A WebSocket stream over the same rows is on the TODO list; nothing about the
+storage would change.
+
+A task does not survive a restart: it runs in the process that accepted it, and an interrupted
+one stays `running` until it is purged with the rest of the retention window.
 
 ## 7. Access
 
@@ -250,7 +319,8 @@ The schema is in [configuration.md](configuration.md#task-files). Example: [task
 
 - **One bearer token.** `RAVN_API_TOKEN`, compared in constant time. When it is not set, every `/v1` call is refused with 401.
 - **The token is the whole boundary.** Who holds it is decided outside Ravn.
-- **Every task run is logged at NOTICE:** task, IoC type, verdict and result ID. The IoC value itself is logged only at INFO.
+- **MCP is behind the same token.** `/mcp` compares the same credential in the same way and answers 401 without it (§15). An MCP client sends it as `Authorization: Bearer …`, so an MCP caller sees exactly what a REST caller sees.
+- **Every task run is logged at NOTICE:** task, IoC type, verdict and result ID. The IoC value itself is logged only at INFO. An MCP tool call goes through the engine, so it logs the same line.
 
 An audit log is on the TODO list.
 
@@ -261,13 +331,15 @@ Ravn keeps everything in one SQLite database (`/data/ravn.sqlite3`, WAL mode):
 | Table | Columns | Purpose | Retention |
 |---|---|---|---|
 | `cache` | `key`, `value`, `expires_at` | Provider responses, keyed by provider + IoC + params | Per provider `cache_ttl` |
-| `results` | `id`, `created_at`, `payload` | Stored `TaskResult`s for export | `RAVN_RESULT_RETENTION` (default 24 h) |
+| `results` | `id`, `created_at`, `payload` | Stored `LookupResult`s for export | `RAVN_RESULT_RETENTION` (default 24 h) |
+| `tasks` | `id`, `created_at`, `updated_at`, `state`, `payload` | Asynchronous tasks and their progress | `RAVN_RESULT_RETENTION` (default 24 h) |
+| `task_events` | `task_id`, `seq`, `at`, `kind`, `payload` | The append-only event log a subscriber reads | `RAVN_RESULT_RETENTION` (default 24 h) |
 | `intel_indicators` | feed, IoC type, value, TLP, verdict, label, source ref, validity | Indicators from TAXII, MISP feeds and imports, each with its TLP, source and validity | `valid_until`, or the feed's `max_age` (default 90 days) |
 | `intel_objects` | feed, id, type, external ID, name, TLP, payload | Other STIX objects, e.g. the ATT&CK knowledge base | Replaced on every sync |
 | `feed_state` | name, last sync, cursor, object count, last error | Last sync time, `added_after` cursor, counts, last error per feed | Kept |
 
 - **There are no user preferences.** `user_prefs` was dropped with the chat interfaces ([ADR-0008](adr/0008-remove-chat-interfaces.md)).
-- **The results schema is replaced, not migrated.** A database from an older version has `results` and `user_prefs` dropped and recreated at startup.
+- **The results schema is replaced, not migrated.** A database from an older version is detected by `PRAGMA user_version` and its `results` table is dropped and recreated at startup: the payload shape changed when `TaskResult.task` became `LookupResult.lookup`, and results only live 24 h.
 - Cache keys never include the caller, so everyone shares the cache. Cached findings keep their TLP label.
 
 ## 9. Traffic Light Protocol (TLP)
@@ -296,9 +368,9 @@ The labels are ordered: CLEAR < GREEN < AMBER < AMBER+STRICT < RED. TLP 1.0 used
    - Internal systems and personal data default to **AMBER** or **AMBER+STRICT**.
    - Data imported from MISP, STIX or TAXII **keeps its own markings**. If an object has several markings, the most restrictive one applies.
    - Defaults are listed per source in [providers.md](providers.md) and can be overridden with `RAVN_<PROVIDER>_TLP`.
-2. **Result label.** Every finding is returned, with its own TLP. The result as a whole is labelled in `TaskResult.tlp` with the most restrictive TLP among its findings with data (for example TLP:RED if one MISP event is RED). Rows without data (no data, not configured, error, timeout) carry no source information and do not count.
-3. **Query OPSEC.** The caller can label the *question* itself with the `tlp` field of `POST /v1/tasks/{task}`, e.g. `{"value": "example.com", "tlp": "amber"}`. The default comes from `RAVN_DEFAULT_QUERY_TLP` (`green`). For a query labelled AMBER or higher:
-   - `submit` tasks are refused.
+2. **Result label.** Every finding is returned, with its own TLP. The result as a whole is labelled in `LookupResult.tlp` with the most restrictive TLP among its findings with data (for example TLP:RED if one MISP event is RED). Rows without data (no data, not configured, error, timeout) carry no source information and do not count.
+3. **Query OPSEC.** The caller can label the *question* itself with the `tlp` field of `POST /v1/lookup/{function}`, `POST /v1/scan/{function}` or `POST /v1/tasks`, e.g. `{"value": "example.com", "tlp": "amber"}`. The default comes from `RAVN_DEFAULT_QUERY_TLP` (`green`). For a query labelled AMBER or higher:
+   - Scans are refused: `POST /v1/scan/{function}` answers 403.
    - Lookup providers with `discloses_query: true` are skipped.
 
    This stops an indicator from an ongoing investigation being leaked to a service where the adversary might see it.
@@ -343,7 +415,7 @@ The marking-definition object IDs are constants in `intel/tlp.py`. They come fro
 
 ## 11. Rendering and i18n (removed)
 
-Removed by [ADR-0008](adr/0008-remove-chat-interfaces.md): there is no text renderer and no translation layer. Ravn returns `TaskResult` JSON, and the data from each source is returned as received.
+Removed by [ADR-0008](adr/0008-remove-chat-interfaces.md): there is no text renderer and no translation layer. Ravn returns `LookupResult` and `Job` JSON, and the data from each source is returned as received.
 
 ## 12. Security model
 
@@ -354,10 +426,10 @@ Removed by [ADR-0008](adr/0008-remove-chat-interfaces.md): there is no text rend
 | **Untrusted data** in responses | Everything a source or an import returns is untrusted: values are length-limited, never interpreted as markup or instructions, and returned as JSON. The API sends `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` |
 | **TLP leaks** | Ravn shows every finding to everyone who holds the token (ADR-0006), so the boundary is `RAVN_API_TOKEN`. Every result carries its TLP label |
 | **Configuration disclosure** | The unauthenticated endpoints return timings and status only. Which sources exist, whether they are configured, their quota and their errors stay on `GET /providers`, which needs the token (§14) |
-| **OPSEC leaks** to public scan services | Lookup and submit are separate. Query TLP blocks submits. urlscan submissions default to `private` |
+| **OPSEC leaks** to public scan services | Lookup and scan are separate endpoints. Query TLP refuses a scan. urlscan submissions default to `private` |
 | **Unwanted callers** (a leaked API token) | The API refuses every call without `RAVN_API_TOKEN` and compares the token in constant time. Rotate the token by changing the secret and restarting |
 | **Malicious import files** (huge, deeply nested) | Size, object-count and depth limits; strict schema validation |
-| **Quota exhaustion and DoS** | Per-provider rate limiter and circuit breaker; caching; `extract` capped at `RAVN_EXTRACT_MAX_IOCS` |
+| **Quota exhaustion and DoS** | Per-provider rate limiter and circuit breaker; caching; a task capped at `RAVN_TASK_MAX_IOCS` and at three concurrent lookups; a CIDR block capped at `RAVN_CIDR_MAX_ADDRESSES` |
 | **Supply chain** | `uv.lock` with hashes; wheels-only installs; images pinned by digest; Renovate for updates |
 | **Container breakout surface** | Non-root user; read-only root filesystem (writes go only to `/data` and `/tmp`); no shell needed at runtime |
 
@@ -439,3 +511,54 @@ The endpoint names in the answer are the hosts that were probed, which is what m
 | `failing` | The database is unreachable | 503 |
 
 An unreachable endpoint of a disabled provider is reported but does not degrade the status. Only `failing` answers 503: a third-party source being briefly unreachable must not restart the container. `degraded` is worked out from the endpoints the enabled providers need, but `/health` does not name the provider concerned; `/providers` does.
+
+## 15. MCP over Streamable HTTP
+
+[ADR-0012](adr/0012-mcp-streamable-http.md) adds MCP as the second adapter. It answers the same
+question the REST API answers, in the protocol assistants speak.
+
+- **Where it lives.** `/mcp` on the same app and the same port as `/v1` (`adapters/mcp.py`). One
+  process, one `RAVN_API_TOKEN`, no second service to deploy or watch.
+- **What it offers.** One tool per loaded **lookup function**, named `lookup_<function>`. The tools
+  are built from `lookups/*.yaml` at startup, so an operator's function in `RAVN_LOOKUPS_DIR` is a
+  tool on the next start. Each tool takes `value` and an optional `tlp`, the two fields
+  `POST /v1/lookup/{function}` takes.
+- **How it runs.** A tool call builds a `Request`, parses the indicator through
+  `Engine.targets()` and awaits `Engine.run_targets()`. It is the same engine, so it gets the same
+  OPSEC check, cache, rate limits, timeouts and providers, and it writes and stores a
+  `LookupResult` like any other call (FR-IF-06). A CIDR block or a range expands the same way.
+- **What it returns.** The raw payload of every source, not a standardised shape:
+
+  ```json
+  {
+    "lookup": "ip",
+    "targets": 1,
+    "results": [
+      {
+        "ioc": {"type": "ipv4", "value": "8.8.8.8"},
+        "verdict": "malicious",
+        "tlp": "clear",
+        "sources": [
+          {"provider": "abuseipdb", "name": "AbuseIPDB", "status": "ok", "tlp": "clear",
+           "data": {"ipAddress": "8.8.8.8", "abuseConfidenceScore": 100}},
+          {"provider": "shodan", "name": "Shodan", "status": "skipped", "tlp": "clear",
+           "data": {}, "error": "not configured"}
+        ]
+      }
+    ]
+  }
+  ```
+
+  `data` is what the source sent, unmodified and untrusted (§12); a row without data says why in
+  `status` and `error`. Standardising this is a later change, so no tool name moves with it.
+- **Errors are tool errors.** An invalid indicator, a private address, a block past
+  `RAVN_CIDR_MAX_ADDRESSES` or an unknown `tlp` comes back as a tool error carrying the text the
+  REST API would put in its 422.
+- **Scans and tasks are not tools.** A scan is a task ([ADR-0011](adr/0011-scans-are-tasks.md)),
+  and a tool call is answered before it returns. An assistant that must submit an indicator uses
+  `POST /v1/scan/{function}`.
+- **The transport is Streamable HTTP** with a session per client, supplied by the `mcp` SDK
+  ([ADR-0003](adr/0003-sdk-policy.md)). DNS-rebinding protection is off: it would admit only
+  `localhost`, and Ravn binds `RAVN_API_HOST` behind a proxy. The token is the boundary (§7).
+- **Nothing about it is in the OpenAPI schema.** An MCP client discovers the tools through
+  `tools/list`, which is `GET /v1/lookups` for the lookup family.

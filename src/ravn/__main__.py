@@ -83,7 +83,7 @@ def _check(settings: Settings) -> None:
     except (ConfigError, ValueError) as exc:
         raise SystemExit(f"configuration error: {exc}") from exc
     if settings.api_token is None:
-        print("warning: RAVN_API_TOKEN is not set; the REST API refuses every /v1 call")
+        print("warning: RAVN_API_TOKEN is not set; the API and the MCP endpoint refuse every call")
     print(
         f"ok: {len(functions)} lookup functions, {len(subscribers)} subscribers,"
         f" {len(feeds.feeds)} feeds"
@@ -104,7 +104,7 @@ async def _housekeeping(services: Services) -> None:
 async def _serve(settings: Settings) -> None:
     services = build_services(settings)
     if settings.api_token is None:
-        log.warning("RAVN_API_TOKEN is not set: the REST API refuses every /v1 call")
+        log.warning("RAVN_API_TOKEN is not set: the API and the MCP endpoint refuse every call")
     server = uvicorn.Server(
         uvicorn.Config(
             create_app(services),

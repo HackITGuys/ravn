@@ -142,7 +142,9 @@ def validate_lookups(functions: LookupSet, providers: Mapping[str, ProviderInfo]
             ref.name for ref in (*definition.providers, *definition.submit)
         }
         if unknown_weights:
-            problems.append(f"{where}: weights for providers not in the function: {unknown_weights}")
+            problems.append(
+                f"{where}: weights for providers not in the function: {unknown_weights}"
+            )
         if definition.kind == "scan":
             if definition.providers:
                 problems.append(f"{where}: a scan inherits the providers of its lookup function")

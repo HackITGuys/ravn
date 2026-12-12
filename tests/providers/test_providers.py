@@ -6,7 +6,9 @@ Every HTTP provider runs through the same failure modes; each also has a happy-p
 from __future__ import annotations
 
 import base64
+import json
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -46,6 +48,7 @@ from ravn.providers.local import AttackProvider, LocalIntelProvider
 from ravn.providers.misp import MISPProvider
 from ravn.providers.otx import OTXProvider
 from ravn.providers.shodan import ShodanProvider
+from ravn.providers.urlquery import URLqueryProvider
 from ravn.providers.urlscan import URLscanProvider
 from ravn.providers.virustotal import VirusTotalProvider, url_id
 from ravn.providers.vulnerabilities import (
@@ -82,6 +85,7 @@ HTTP_CASES: list[tuple[type[BaseProvider], IoC, dict[str, Any]]] = [
     (YARAifyProvider, SHA, {"abusech_auth_key": KEY}),
     (MISPProvider, IP, {"misp_url": "https://misp.example", "misp_api_key": KEY}),
     (URLscanProvider, DOMAIN, {"urlscan_api_key": KEY}),
+    (URLqueryProvider, URL, {"urlquery_api_key": KEY}),
     (NVDProvider, CVE, {"nvd_api_key": KEY}),
     (VulnCheckProvider, CVE, {"vulncheck_api_key": KEY}),
     (EPSSProvider, CVE, {}),
@@ -479,6 +483,88 @@ async def test_urlscan_search(make_provider: MakeProvider, fixture_json: Fixture
 
 
 @respx.mock
+async def test_urlscan_submit(make_provider: MakeProvider, fixture_json: Fixture) -> None:
+    route = respx.post("https://urlscan.io/api/v1/scan").mock(
+        return_value=httpx.Response(200, json=fixture_json("urlscan", "submit"))
+    )
+    finding = (await make_provider(URLscanProvider, urlscan_api_key=KEY).run_submit(URL, {}))[0]
+    request = route.calls.last.request
+    assert json.loads(request.content) == {"url": URL.value, "visibility": "private"}
+    assert request.headers["api-key"] == KEY
+    assert finding.status == "ok" and finding.verdict is Verdict.UNKNOWN
+    assert {f.label: f.value for f in finding.facts}["Visibility"] == "private"
+    assert finding.links == ["https://urlscan.io/result/1c4d5e6f-0000-4000-8000-000000000004/"]
+
+    # Search works without a key, but a scan does not: the message names the variable.
+    blocked = (await make_provider(URLscanProvider).run_submit(URL, {}))[0]
+    assert blocked.status == "error"
+    assert blocked.error is not None and "RAVN_URLSCAN_API_KEY" in blocked.error
+
+    # A scan takes a URL; search is what accepts a domain.
+    not_a_url = (await make_provider(URLscanProvider, urlscan_api_key=KEY).run_submit(DOMAIN, {}))[
+        0
+    ]
+    assert not_a_url.status == "skipped"
+
+
+class FakeVTSubmitClient:
+    """Stands in for `vt.Client` in the submit pass; the provider only calls these two."""
+
+    def __init__(self, analysis: Any) -> None:
+        self.analysis = analysis
+        self.urls: list[str] = []
+        self.files: list[str] = []
+
+    async def scan_url_async(self, url: str, wait_for_completion: bool = False) -> Any:
+        self.urls.append(url)
+        return self.analysis
+
+    async def scan_file_async(self, file: Any, wait_for_completion: bool = False) -> Any:
+        self.files.append(str(getattr(file, "name", "")))
+        return self.analysis
+
+
+async def test_virustotal_submit_url(make_provider: MakeProvider, fixture_json: Fixture) -> None:
+    provider = make_provider(VirusTotalProvider, virustotal_api_key=KEY)
+    client = FakeVTSubmitClient(
+        vt.Object.from_dict(fixture_json("virustotal", "submit_url")["data"])
+    )
+    provider._sdk = client  # type: ignore[attr-defined]
+    finding = (await provider.run_submit(URL, {}))[0]
+    facts = {f.label: f.value for f in finding.facts}
+    assert client.urls == [URL.value] and client.files == []
+    assert finding.status == "ok" and finding.verdict is Verdict.UNKNOWN
+    assert facts["Status"] == "queued"
+    expected = base64.urlsafe_b64encode(URL.value.encode()).decode().rstrip("=")
+    assert finding.links == [f"https://www.virustotal.com/gui/url/{expected}"]
+
+
+async def test_virustotal_upload_needs_the_flag(
+    make_provider: MakeProvider, fixture_json: Fixture, tmp_path: Path
+) -> None:
+    analysis = vt.Object.from_dict(fixture_json("virustotal", "submit_file")["data"])
+    client = FakeVTSubmitClient(analysis)
+    provider = make_provider(VirusTotalProvider, virustotal_api_key=KEY)
+    provider._sdk = client  # type: ignore[attr-defined]
+    finding = (await provider.run_submit(SHA, {}))[0]
+    assert finding.status == "skipped"
+    assert finding.error is not None and "RAVN_VIRUSTOTAL_ALLOW_UPLOAD" in finding.error
+    assert client.files == []  # the sample never left the machine
+
+    allowed = make_provider(
+        VirusTotalProvider, virustotal_api_key=KEY, virustotal_allow_upload=True
+    )
+    allowed._sdk = client  # type: ignore[attr-defined]
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"MZ example payload")
+    uploaded = (await allowed.run_submit(SHA, {"path": str(sample)}))[0]
+    assert uploaded.status == "ok" and client.files == [str(sample)]
+    assert uploaded.links == [f"https://www.virustotal.com/gui/file/{SHA.value}"]
+    # The flag alone is not enough: an upload needs the file itself.
+    assert (await allowed.run_submit(SHA, {}))[0].status == "skipped"
+
+
+@respx.mock
 @respx.mock
 @respx.mock
 async def test_vulnerability_sources(make_provider: MakeProvider, fixture_json: Fixture) -> None:
@@ -623,6 +709,7 @@ NEEDS_CREDENTIAL: dict[str, str] = {
     "misp": "RAVN_MISP_API_KEY",
     "otx": "RAVN_OTX_API_KEY",
     "shodan": "RAVN_SHODAN_API_KEY",
+    "urlquery": "RAVN_URLQUERY_API_KEY",
     "virustotal": "RAVN_VIRUSTOTAL_API_KEY",
     "vulncheck": "RAVN_VULNCHECK_API_KEY",
 }

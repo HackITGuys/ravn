@@ -14,7 +14,7 @@ import httpx
 
 from ravn import __version__
 from ravn.core.ioc import detect, normalise
-from ravn.core.models import HASH_TYPES, IoCType, TaskResult, Verdict
+from ravn.core.models import HASH_TYPES, IoCType, LookupResult, Verdict
 from ravn.intel.store import StoredIndicator
 from ravn.intel.tlp import TLP, misp_tag, tlp_from_misp_tags
 
@@ -211,7 +211,7 @@ async def sync_misp_api(
     return out
 
 
-def export_event(result: TaskResult) -> dict[str, Any]:
+def export_event(result: LookupResult) -> dict[str, Any]:
     """A task result as a MISP event in core format. Only visible findings are included."""
     ioc = result.ioc
     misp_type = _EXPORT_TYPES.get(ioc.type)

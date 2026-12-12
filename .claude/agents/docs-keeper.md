@@ -9,7 +9,7 @@ You keep the documentation of **Ravn**, HackITGuys' threat-intelligence enrichme
 ## What you may change
 
 - **Only documentation:** `README.md`, `TODO.md`, `docs/**/*.md`, `CLAUDE.md`, `config/*.example.yaml`, `env.example`.
-- **Never** change source code, tests, task files in `tasks/`, or real config. Report needed code changes instead.
+- **Never** change source code, tests, lookup files in `lookups/`, or real config. Report needed code changes instead.
 - **Never rewrite an accepted ADR.** If code contradicts an ADR, that is **decision drift**: report it and draft a new ADR as `Proposed`. Do not edit the docs to match the code.
 - **Use Bash only** for `git diff`, `git log`, `git show`, `git status`, `git ls-files`.
 

@@ -1,9 +1,15 @@
-"""Asynchronous tasks: one bulk request, many lookups, one published event log (ADR-0010).
+"""Asynchronous tasks: one request, many lookups, one published event log (ADR-0010, ADR-0011).
 
-A task is not a lookup. `POST /v1/tasks` hands Ravn a block of text, Ravn maps every
-indicator in it to the lookup function that answers it, and the caller gets a UUIDv4 back
-while the work runs in the background. Progress is readable while it runs
-(`GET /v1/tasks/{id}`) and every step is appended to an event log
+A task is not a lookup. Two endpoints create one:
+
+- `POST /v1/tasks` hands Ravn a block of text, and Ravn maps every indicator in it to the
+  lookup function that answers it (`kind: bulk`).
+- `POST /v1/scan/{function}` hands Ravn one indicator to look up and, if nothing is known,
+  to submit for a new scan (`kind: scan`). The task finishes as soon as the submission is
+  accepted; the vendor's own scan id and link are in the finding.
+
+Either way the caller gets a UUIDv4 back while the work runs. Progress is readable while it
+runs (`GET /v1/tasks/{id}`) and every step is appended to an event log
 (`GET /v1/tasks/{id}/events`), which is what a subscriber consumes.
 """
 
@@ -18,14 +24,14 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, computed_field
 
 from ravn.config import Settings
 from ravn.core.db import Database
 from ravn.core.engine import Engine, LookupRefusedError
 from ravn.core.ioc import IoCError, extract_iocs
-from ravn.core.lookups import LookupSet
-from ravn.core.models import Request
+from ravn.core.lookups import LookupDef, LookupSet
+from ravn.core.models import IoC, Request
 from ravn.core.subscribers import Publisher
 from ravn.intel.tlp import TLP
 from ravn.logging import get_logger
@@ -36,6 +42,13 @@ log = get_logger(__name__)
 
 JOB_CONCURRENCY = 3
 """Lookups one task runs at a time, so a bulk job stays inside provider rate limits."""
+
+
+class JobKind(StrEnum):
+    BULK = "bulk"
+    """Many indicators from a block of text, each answered by a lookup function."""
+    SCAN = "scan"
+    """One indicator, looked up and then submitted when no source had a report."""
 
 
 class JobState(StrEnum):
@@ -61,6 +74,8 @@ class TargetState(StrEnum):
 class Target(BaseModel):
     """One indicator inside a task, and how far its lookup got."""
 
+    id: str
+    """UUIDv4. Every target is its own handle, and every event refers to it by this."""
     value: str
     ioc_type: str
     lookup: str | None = None
@@ -72,25 +87,33 @@ class Target(BaseModel):
 class Job(BaseModel):
     id: str
     """UUIDv4: the handle the caller polls and the identifier in every event."""
+    kind: JobKind = JobKind.BULK
     state: JobState = JobState.QUEUED
     created_at: datetime
     started_at: datetime | None = None
     finished_at: datetime | None = None
     query_tlp: TLP = TLP.GREEN
-    text: str
-    """The text the caller sent. It is their own input, echoed back for traceability."""
+    text: str = ""
+    """The text of a bulk task, echoed back for traceability. Empty for a scan."""
     targets: list[Target] = []
     skipped: int = 0
     """Indicators dropped because of RAVN_TASK_MAX_IOCS."""
     subscribers: list[str] = []
     error: str | None = None
 
+    @computed_field  # type: ignore[prop-decorator]
     @property
     def counts(self) -> dict[str, int]:
+        """How many targets are in each state, for a caller following the task."""
         counts: dict[str, int] = {state.value: 0 for state in TargetState}
         for target in self.targets:
             counts[target.state.value] += 1
         return counts
+
+    @property
+    def request_kind(self) -> Literal["lookup", "scan"]:
+        """Which engine pass the targets run: a bulk task always looks up."""
+        return "scan" if self.kind is JobKind.SCAN else "lookup"
 
 
 EventKind = Literal["queued", "started", "target_started", "target_finished", "finished", "failed"]
@@ -124,13 +147,14 @@ class TaskStore:
         row = await self._db.fetchone("SELECT payload FROM tasks WHERE id = ?", (task_id,))
         return None if row is None else Job.model_validate_json(row["payload"])
 
-    async def list(self, states: Iterable[JobState], limit: int = 100) -> list[Job]:
+    async def recent(self, states: Iterable[JobState], limit: int = 100) -> list[Job]:
         wanted = [state.value for state in states]
         if not wanted:
             return []
+        # The placeholders are generated here, never taken from the caller: no injection risk.
         placeholders = ",".join("?" * len(wanted))
         rows = await self._db.fetchall(
-            f"SELECT payload FROM tasks WHERE state IN ({placeholders})"
+            f"SELECT payload FROM tasks WHERE state IN ({placeholders})"  # noqa: S608
             " ORDER BY created_at DESC LIMIT ?",
             (*wanted, limit),
         )
@@ -179,7 +203,7 @@ class TaskStore:
 
 
 class TaskRunner:
-    """Turns a block of text into a background job and drives it to a final state."""
+    """Turns a request into a background job and drives it to a final state."""
 
     def __init__(
         self,
@@ -199,14 +223,15 @@ class TaskRunner:
 
     # --- creating one
 
-    def submit(self, text: str, query_tlp: TLP, subscribers: Sequence[str] = ()) -> Job:
-        """Plan the task and start it. Returns at once; the caller gets the id (FR-ENG-07)."""
+    def create_task(self, text: str, query_tlp: TLP, subscribers: Sequence[str] = ()) -> Job:
+        """Plan a bulk task and start it. Returns at once with the id (FR-ENG-07)."""
         iocs, skipped = extract_iocs(text, self.settings.task_max_iocs)
         targets: list[Target] = []
         for ioc in iocs:
             definition = self.functions.function_for(ioc.type)
             targets.append(
                 Target(
+                    id=str(uuid.uuid4()),
                     value=ioc.value,
                     ioc_type=ioc.type.value,
                     lookup=definition.name if definition else None,
@@ -216,21 +241,56 @@ class TaskRunner:
                     else f"no lookup function accepts {ioc.type.value} values",
                 )
             )
-        job = Job(
-            id=str(uuid.uuid4()),
-            created_at=utcnow(),
-            query_tlp=query_tlp,
-            text=text,
-            targets=targets,
-            skipped=skipped,
-            subscribers=list(subscribers),
-            state=JobState.QUEUED,
+        return self._start(
+            Job(
+                id=str(uuid.uuid4()),
+                kind=JobKind.BULK,
+                created_at=utcnow(),
+                query_tlp=query_tlp,
+                text=text,
+                targets=targets,
+                skipped=skipped,
+                subscribers=list(subscribers),
+            )
         )
-        self.start(job)
+
+    def create_scan(
+        self,
+        definition: LookupDef,
+        ioc: IoC,
+        query_tlp: TLP,
+        subscribers: Sequence[str] = (),
+    ) -> Job:
+        """Start a scan task for one indicator (ADR-0011).
+
+        The definition and the indicator are validated by the caller, so a scan that cannot
+        run is a 403 or a 422 on the request rather than a task that fails later. The task
+        finishes as soon as the submission is accepted: the vendor's own scan id and link are
+        in the finding, and chasing them is the caller's decision.
+        """
+        target = Target(
+            id=str(uuid.uuid4()),
+            value=ioc.value,
+            ioc_type=ioc.type.value,
+            lookup=definition.name,
+        )
+        return self._start(
+            Job(
+                id=str(uuid.uuid4()),
+                kind=JobKind.SCAN,
+                created_at=utcnow(),
+                query_tlp=query_tlp,
+                targets=[target],
+                subscribers=list(subscribers),
+            )
+        )
+
+    def _start(self, job: Job) -> Job:
+        self.schedule(job)
         return job
 
-    def start(self, job: Job) -> None:
-        """Persist and schedule a job. Separate from `submit` so tests can drive one directly."""
+    def schedule(self, job: Job) -> None:
+        """Run a job that is already planned; tests use it to drive one directly."""
         task = asyncio.create_task(self._run(job), name=f"task-{job.id}")
         self._running.add(task)
         task.add_done_callback(self._running.discard)
@@ -249,16 +309,16 @@ class TaskRunner:
 
     async def _run(self, job: Job) -> None:
         await self.store.save(job)
-        await self._publish_event(job.id, "queued", {"targets": len(job.targets)})
+        await self._publish_event(job.id, "queued", _frame(job))
         job = job.model_copy(update={"state": JobState.RUNNING, "started_at": utcnow()})
         await self.store.save(job)
-        await self._publish_event(job.id, "started", {"targets": len(job.targets)})
+        await self._publish_event(job.id, "started", _frame(job))
         semaphore = asyncio.Semaphore(JOB_CONCURRENCY)
 
         async def run_one(index: int) -> None:
             target = job.targets[index]
             if target.state is TargetState.UNSUPPORTED or target.lookup is None:
-                await self._settle(job, index, target, TargetState.UNSUPPORTED)
+                await self._settle(job, target, TargetState.UNSUPPORTED, error=target.error)
                 return
             running = target.model_copy(update={"state": TargetState.RUNNING})
             job.targets[index] = running
@@ -266,26 +326,33 @@ class TaskRunner:
             await self._publish_event(
                 job.id,
                 "target_started",
-                {"index": index, "lookup": running.lookup, "value": running.value},
+                {
+                    "target_id": running.id,
+                    "lookup": running.lookup,
+                    "ioc_type": running.ioc_type,
+                    "value": running.value,
+                },
             )
-            request = Request(lookup=running.lookup, query_tlp=job.query_tlp)
+            request = Request(lookup=running.lookup, kind=job.request_kind, query_tlp=job.query_tlp)
             async with semaphore:
                 try:
                     result = await self.engine.run(request, running.value)
                 except (LookupRefusedError, IoCError) as exc:
                     message = exc.message.format(**exc.params)
-                    await self._settle(
-                        job, index, running, TargetState.FAILED, error=message
-                    )
+                    await self._settle(job, running, TargetState.FAILED, error=message)
                     return
-            await self._settle(job, index, running, TargetState.FINISHED, result_id=result.id)
+            await self._settle(job, running, TargetState.FINISHED, result_id=result.id)
 
         try:
             await asyncio.gather(*(run_one(index) for index in range(len(job.targets))))
         except Exception:
             log.exception("task failed", extra={"task_id": job.id})
             job = job.model_copy(
-                update={"state": JobState.FAILED, "finished_at": utcnow(), "error": "internal error"}
+                update={
+                    "state": JobState.FAILED,
+                    "finished_at": utcnow(),
+                    "error": "internal error",
+                }
             )
             await self.store.save(job)
             await self._publish_event(job.id, "failed", {"error": "internal error"})
@@ -298,14 +365,18 @@ class TaskRunner:
         JOB_RUNS.labels(state=job.state.value).inc()
         log.notice(
             "task finished",
-            extra={"task_id": job.id, "targets": len(job.targets), "skipped": job.skipped},
+            extra={
+                "task_id": job.id,
+                "kind": job.kind.value,
+                "targets": len(job.targets),
+                "skipped": job.skipped,
+            },
         )
         await self._notify(job)
 
     async def _settle(
         self,
         job: Job,
-        index: int,
         target: Target,
         state: TargetState,
         *,
@@ -313,14 +384,18 @@ class TaskRunner:
         error: str | None = None,
     ) -> None:
         settled = target.model_copy(update={"state": state, "result_id": result_id, "error": error})
-        job.targets[index] = settled
+        for position, existing in enumerate(job.targets):
+            if existing.id == settled.id:
+                job.targets[position] = settled
+                break
         await self.store.save(job)
         await self._publish_event(
             job.id,
             "target_finished",
             {
-                "index": index,
+                "target_id": settled.id,
                 "lookup": settled.lookup,
+                "ioc_type": settled.ioc_type,
                 "value": settled.value,
                 "state": state.value,
                 "result_id": result_id,
@@ -360,3 +435,8 @@ class TaskRunner:
                 await asyncio.wait_for(wakeup.wait(), timeout=remaining or 0.01)
             except TimeoutError:
                 return await self.store.events(task_id, after)
+
+
+def _frame(job: Job) -> dict[str, Any]:
+    """The task frame every opening event carries."""
+    return {"kind": job.kind.value, "targets": len(job.targets)}

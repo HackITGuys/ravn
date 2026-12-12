@@ -14,9 +14,9 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from ravn.config import Settings
-from ravn.core.ioc import parse_ioc
+from ravn.core.ioc import parse_ioc, parse_ip_targets
 from ravn.core.lookups import LookupDef, LookupSet, ProviderRef, VerdictConfig
-from ravn.core.models import Finding, IoC, LookupResult, Request, Verdict
+from ravn.core.models import IP_TYPES, Finding, IoC, LookupResult, Request, Verdict
 from ravn.core.stores import ResultStore
 from ravn.intel.tlp import TLP
 from ravn.logging import get_logger
@@ -43,6 +43,8 @@ class LookupRefusedError(Exception):
 @dataclass(frozen=True)
 class Prepared:
     definition: LookupDef
+    refs: list[ProviderRef]
+    """The lookup pass: the function's own sources, or its lookup's when this is a scan."""
     ioc: IoC
     request: Request
 
@@ -63,7 +65,9 @@ def aggregate_verdict(findings: Iterable[Finding], config: VerdictConfig) -> Ver
     if config.strategy == "worst":
         return max((f.verdict for f in ok), key=lambda v: v.severity)
     weighted = [
-        (config.weights.get(f.provider, 1.0), f.verdict) for f in ok if f.verdict is not Verdict.UNKNOWN
+        (config.weights.get(f.provider, 1.0), f.verdict)
+        for f in ok
+        if f.verdict is not Verdict.UNKNOWN
     ]
     total = sum(weight for weight, _ in weighted)
     if total <= 0:
@@ -110,11 +114,29 @@ class Engine:
             )
         return definition
 
+    def lookup_refs(self, definition: LookupDef) -> list[ProviderRef]:
+        """A scan looks up with the sources of the lookup function that shares its name."""
+        if definition.kind == "lookup":
+            return definition.providers
+        base = self.functions.lookups.get(definition.name)
+        return [] if base is None else base.providers
+
+    def targets(self, definition: LookupDef, raw_value: str) -> list[IoC]:
+        """One indicator, or every address of a CIDR block or range (FR-IOC-06).
+
+        An address function expands the input, so one question can cover several addresses.
+        Raises `IoCError` when the value is unusable or expands past the configured cap.
+        """
+        if set(definition.accepts) & IP_TYPES:
+            return parse_ip_targets(raw_value, self.settings.cidr_max_addresses)
+        return [parse_ioc(raw_value, definition.accepts)]
+
     def prepare(self, request: Request, raw_value: str) -> Prepared:
         """Check OPSEC and input before any work starts (raises on refusal)."""
         definition = self.definition(request)
         return Prepared(
             definition=definition,
+            refs=self.lookup_refs(definition),
             ioc=parse_ioc(raw_value, definition.accepts),
             request=request,
         )
@@ -125,13 +147,16 @@ class Engine:
     async def run_targets(self, request: Request, targets: Sequence[IoC]) -> list[LookupResult]:
         """One result per pre-parsed target, e.g. every address in a CIDR block (FR-IOC-06)."""
         definition = self.definition(request)
-        prepared = [Prepared(definition=definition, ioc=ioc, request=request) for ioc in targets]
+        refs = self.lookup_refs(definition)
+        prepared = [
+            Prepared(definition=definition, refs=refs, ioc=ioc, request=request) for ioc in targets
+        ]
         return [await self.execute(item) for item in prepared]
 
     async def execute(self, prepared: Prepared) -> LookupResult:
         definition, ioc, request = prepared.definition, prepared.ioc, prepared.request
         started, clock = utcnow(), time.monotonic()
-        findings = await self._fan_out(definition, definition.providers, ioc, request, submit=False)
+        findings = await self._fan_out(definition, prepared.refs, ioc, request, submit=False)
         # A scan only submits when no source already had an answer (ADR-0010).
         if definition.kind == "scan" and not any(f.status == "ok" for f in findings):
             findings = [
@@ -196,7 +221,7 @@ class Engine:
 
         running = [slot[1] for slot in slots if isinstance(slot, tuple)]
         if running:
-            timeout = definition.timeout_seconds or self.settings.task_timeout_seconds
+            timeout = definition.timeout_seconds or self.settings.lookup_timeout_seconds
             await asyncio.wait(running, timeout=timeout)
         findings: list[Finding] = []
         for slot in slots:

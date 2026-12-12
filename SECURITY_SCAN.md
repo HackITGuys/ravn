@@ -112,9 +112,7 @@ is buffered and parsed in full; the result is memory exhaustion and a dead proce
 ```python
 from ravn.util import load_json_limited
 
-payload = load_json_limited(
-    response.content, max_bytes=self.settings.import_max_bytes
-)
+payload = load_json_limited(response.content, max_bytes=self.settings.import_max_bytes)
 ```
 
 Apply it to the MISP manifest, the MISP event body and the MISP API page. For TAXII,
@@ -148,7 +146,7 @@ for page_no, envelope in enumerate(
     islice(as_pages(target.get_objects, per_request=PAGE_SIZE, **filters), MAX_PAGES)
 ):
     page = envelope.get("objects") or []
-    if not page:              # a hostile "more: true" with an empty page must not loop
+    if not page:  # a hostile "more: true" with an empty page must not loop
         break
     objects.extend(page)
     if len(objects) > max_objects:
@@ -186,12 +184,14 @@ MAX_FACT_LABEL = 100
 MAX_FACT_VALUE = 1_000
 MAX_LINK_LENGTH = 2_048
 
-facts=[
-    Fact(label=f.label[:MAX_FACT_LABEL], value=f.value[:MAX_FACT_VALUE])
-    for f in facts
-    if f.value
-],
-links=[link for link in links if link.startswith("https://") and len(link) <= MAX_LINK_LENGTH],
+facts = (
+    [
+        Fact(label=f.label[:MAX_FACT_LABEL], value=f.value[:MAX_FACT_VALUE])
+        for f in facts
+        if f.value
+    ],
+)
+links = ([link for link in links if link.startswith("https://") and len(link) <= MAX_LINK_LENGTH],)
 ```
 
 and bound the body before parsing it:
@@ -235,11 +235,12 @@ or split the two purposes — keep an anonymous liveness answer that says nothin
 configuration, and move the inventory to an authenticated route:
 
 ```python
-@app.get("/health")                      # anonymous, liveness only
+@app.get("/health")  # anonymous, liveness only
 async def health() -> dict[str, str]:
     return {"status": "ok", "version": __version__}
 
-@app.get("/v1/health", dependencies=[Auth])   # inventory + probe detail
+
+@app.get("/v1/health", dependencies=[Auth])  # inventory + probe detail
 async def health_report(response: Response) -> HealthReport: ...
 ```
 

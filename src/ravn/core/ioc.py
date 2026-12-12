@@ -298,6 +298,7 @@ def _check_public_domain(domain: str) -> None:
 
 # --- targets: one address, a CIDR block or a range ----------------------------------------
 
+
 def parse_ip_targets(raw: str, limit: int) -> list[IoC]:
     """Every public address in a single address, a CIDR block or an a-b range (FR-IOC-06).
 
@@ -351,9 +352,7 @@ def _range_addresses(text: str, limit: int) -> list[str]:
     head, _, tail = text.partition("-")
     start, end = _parse_ip(head.strip()), _parse_ip(tail.strip())
     if start is None or end is None or start.version != end.version:
-        raise IoCError(
-            "A range must be two addresses of one family, such as 192.0.2.1-192.0.2.9."
-        )
+        raise IoCError("A range must be two addresses of one family, such as 192.0.2.1-192.0.2.9.")
     first, last = int(start), int(end)
     if last < first:
         raise IoCError("The end of the range comes before its start.")

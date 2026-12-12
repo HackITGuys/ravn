@@ -1,9 +1,9 @@
-"""Engine behaviour: FR-ENG-02..06, FR-TLP-02/04/05, FR-ACC-08, FR-IOC-05."""
+"""Engine behaviour: FR-ENG-02..06, FR-TLP-02/04/05, FR-ACC-08, FR-IOC-06."""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, ClassVar
 
 import httpx
@@ -11,10 +11,10 @@ import pytest
 
 from ravn.config import Settings
 from ravn.core.db import Database
-from ravn.core.engine import Engine, TaskRefusedError, aggregate_verdict, result_tlp
-from ravn.core.models import Finding, IoC, IoCType, Request, Verdict
+from ravn.core.engine import Engine, LookupRefusedError, aggregate_verdict, result_tlp
+from ravn.core.lookups import LookupDef, LookupSet, VerdictConfig
+from ravn.core.models import Finding, IoC, IoCType, LookupResult, Request, Verdict
 from ravn.core.stores import ResultStore
-from ravn.core.tasks import TaskDef, VerdictConfig
 from ravn.intel.tlp import TLP
 from ravn.providers.base import BaseProvider, fact
 
@@ -30,14 +30,15 @@ def fake_provider(
     configured: bool = True,
     discloses: bool = False,
     raises: Exception | None = None,
-    types: frozenset[IoCType] = frozenset({IoCType.IPV4, IoCType.DOMAIN}),
-    submit: bool = False,
+    types: frozenset[IoCType] = frozenset({IoCType.IPV4, IoCType.DOMAIN, IoCType.URL}),
+    can_submit: bool = False,
+    status: str = "ok",
 ) -> type[BaseProvider]:
     class Fake(BaseProvider):
         ioc_types: ClassVar[frozenset[IoCType]] = types
         default_tlp: ClassVar[TLP] = tlp
         discloses_query: ClassVar[bool] = discloses
-        supports_submit: ClassVar[bool] = submit
+        supports_submit: ClassVar[bool] = can_submit
 
         def is_configured(self) -> bool:
             return configured
@@ -46,35 +47,60 @@ def fake_provider(
             await asyncio.sleep(delay)
             if raises is not None:
                 raise raises
+            if status != "ok":
+                return self.finding(ioc, status=status)  # type: ignore[arg-type]
             return self.finding(ioc, verdict=verdict, facts=[fact("Label", name)])
+
+        async def submit(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
+            return self.finding(ioc, verdict=Verdict.SUSPICIOUS, facts=[fact("Submitted to", name)])
 
     Fake.name = name
     Fake.display_name = name.upper()
     return Fake
 
 
-def task(name: str, providers: list[str | dict[str, Any]], **extra: Any) -> TaskDef:
-    refs = [p if isinstance(p, dict) else {"name": p} for p in providers]
-    data = {
-        "name": name,
-        "kind": "lookup",
-        "description": "test task",
-        "accepts": ["ipv4"],
-        "providers": refs,
-        **extra,
-    }
-    return TaskDef.model_validate(data)
+def function(
+    name: str,
+    providers: Sequence[str | dict[str, Any]],
+    *,
+    kind: str = "lookup",
+    submit: Sequence[str | dict[str, Any]] = (),
+    **extra: Any,
+) -> LookupDef:
+    def refs(items: Sequence[str | dict[str, Any]]) -> list[dict[str, Any]]:
+        return [p if isinstance(p, dict) else {"name": p} for p in items]
+
+    return LookupDef.model_validate(
+        {
+            "name": name,
+            "kind": kind,
+            "description": "test function",
+            "accepts": ["ipv4"],
+            "providers": refs(providers),
+            "submit": refs(submit),
+            **extra,
+        }
+    )
+
+
+def lookup_set(*definitions: LookupDef) -> LookupSet:
+    return LookupSet(
+        lookups={d.name: d for d in definitions if d.kind == "lookup"},
+        scans={d.name: d for d in definitions if d.kind == "scan"},
+    )
 
 
 @pytest.fixture
 def make_engine(settings_factory: Callable[..., Settings], db: Database) -> Callable[..., Engine]:
-    def make(tasks: list[TaskDef], providers: list[type[BaseProvider]], **settings: Any) -> Engine:
+    def make(
+        definitions: Sequence[LookupDef], providers: Sequence[type[BaseProvider]], **settings: Any
+    ) -> Engine:
         config = settings_factory(**settings)
         client = httpx.AsyncClient()
         instances = {cls.name: cls(config, client) for cls in providers}
         return Engine(
             config,
-            {t.name: t for t in tasks},
+            lookup_set(*definitions),
             instances,
             ResultStore(db, config.result_retention),
         )
@@ -82,12 +108,12 @@ def make_engine(settings_factory: Callable[..., Settings], db: Database) -> Call
     return make
 
 
-def request(task_name: str, tlp: TLP = TLP.GREEN) -> Request:
-    return Request(task=task_name, query_tlp=tlp)
+def request(name: str, tlp: TLP = TLP.GREEN, kind: str = "lookup") -> Request:
+    return Request(lookup=name, kind=kind, query_tlp=tlp)  # type: ignore[arg-type]
 
 
-async def test_partial_results_keep_task_order(make_engine: Callable[..., Engine]) -> None:
-    """FR-ENG-02/03: one failing, slow or unconfigured source never fails the task."""
+async def test_partial_results_keep_lookup_order(make_engine: Callable[..., Engine]) -> None:
+    """FR-ENG-02/03: one failing, slow or unconfigured source never fails the lookup."""
     providers = [
         fake_provider("ok", verdict=Verdict.MALICIOUS),
         fake_provider("unconfigured", configured=False),
@@ -97,7 +123,7 @@ async def test_partial_results_keep_task_order(make_engine: Callable[..., Engine
     ]
     engine = make_engine(
         [
-            task(
+            function(
                 "ip",
                 [
                     "ok",
@@ -110,7 +136,7 @@ async def test_partial_results_keep_task_order(make_engine: Callable[..., Engine
             )
         ],
         providers,
-        task_timeout_seconds=0.3,
+        lookup_timeout_seconds=0.3,
     )
     result = await engine.run(request("ip"), "8.8.8.8")
 
@@ -126,7 +152,7 @@ async def test_partial_results_keep_task_order(make_engine: Callable[..., Engine
 
 async def test_provider_timeout(make_engine: Callable[..., Engine]) -> None:
     engine = make_engine(
-        [task("ip", ["slow"])], [fake_provider("slow", delay=1)], provider_timeout_seconds=0.05
+        [function("ip", ["slow"])], [fake_provider("slow", delay=1)], provider_timeout_seconds=0.05
     )
     result = await engine.run(request("ip"), "8.8.8.8")
     assert result.findings[0].status == "timeout"
@@ -174,7 +200,7 @@ async def test_every_finding_is_shown_whatever_its_tlp(
 ) -> None:
     """ADR-0006 / FR-ACC-08: no ceiling. A TLP:RED finding is shown and labels the result."""
     engine = make_engine(
-        [task("ip", ["public", "labelled"])],
+        [function("ip", ["public", "labelled"])],
         [
             fake_provider("public", verdict=Verdict.HARMLESS),
             fake_provider("labelled", verdict=Verdict.MALICIOUS, tlp=label),
@@ -207,7 +233,7 @@ async def test_result_tlp_counts_only_findings_with_data(
 ) -> None:
     """FR-TLP-05: an empty "no data" row does not raise the label of the whole result."""
     engine = make_engine(
-        [task("ip", ["clear", "green-empty"])],
+        [function("ip", ["clear", "green-empty"])],
         [fake_provider("clear"), fake_provider("green-empty", configured=False, tlp=TLP.GREEN)],
     )
     result = await engine.run(request("ip"), "8.8.8.8")
@@ -223,21 +249,45 @@ def test_query_tlp_defaults_to_the_setting(make_engine: Callable[..., Engine]) -
         engine.query_tlp("purple")
 
 
-async def test_submit_tasks_refuse_amber_queries(make_engine: Callable[..., Engine]) -> None:
-    """FR-TLP-04: an AMBER question never reaches a submit task."""
-    submit = task("scan", ["scanner"], kind="submit")
-    engine = make_engine([submit], [fake_provider("scanner", submit=True)])
-    with pytest.raises(TaskRefusedError) as info:
-        engine.prepare(request("scan", tlp=TLP.AMBER), "8.8.8.8")
+async def test_scans_refuse_amber_queries(make_engine: Callable[..., Engine]) -> None:
+    """FR-TLP-04: an AMBER question never reaches a scan (ADR-0010)."""
+    scan = function("url", [], kind="scan", submit=["scanner"])
+    engine = make_engine([function("url", []), scan], [fake_provider("scanner", can_submit=True)])
+    with pytest.raises(LookupRefusedError) as info:
+        engine.prepare(request("url", tlp=TLP.AMBER, kind="scan"), "8.8.8.8")
     assert info.value.reason == "opsec"
-    assert engine.prepare(request("scan", tlp=TLP.GREEN), "8.8.8.8").task.name == "scan"
+    green = engine.prepare(request("url", tlp=TLP.GREEN, kind="scan"), "8.8.8.8")
+    assert green.definition.kind == "scan"
+
+
+async def test_a_scan_submits_only_when_nothing_was_found(
+    make_engine: Callable[..., Engine],
+) -> None:
+    """ADR-0010: an existing report means no scan, so an already-known URL costs nothing."""
+    providers = [
+        fake_provider("known", verdict=Verdict.SUSPICIOUS),
+        fake_provider("scan", can_submit=True),
+    ]
+    engine = make_engine(
+        [function("url", ["known"]), function("url", [], kind="scan", submit=["scan"])], providers
+    )
+    found = await engine.run(request("url", kind="scan"), "8.8.8.8")
+    assert [f.provider for f in found.findings] == ["known"]
+
+    engine = make_engine(
+        [function("url", ["empty"]), function("url", [], kind="scan", submit=["scan"])],
+        [fake_provider("empty", status="not_found"), fake_provider("scan", can_submit=True)],
+    )
+    submitted = await engine.run(request("url", kind="scan"), "8.8.8.8")
+    assert [f.provider for f in submitted.findings] == ["empty", "scan"]
+    assert submitted.verdict is Verdict.SUSPICIOUS
 
 
 async def test_disclosing_sources_are_skipped_for_amber_queries(
     make_engine: Callable[..., Engine],
 ) -> None:
     engine = make_engine(
-        [task("ip", ["quiet", "loud"])],
+        [function("ip", ["quiet", "loud"])],
         [fake_provider("quiet"), fake_provider("loud", discloses=True)],
     )
     amber = await engine.run(request("ip", tlp=TLP.AMBER), "8.8.8.8")
@@ -249,34 +299,23 @@ async def test_disclosing_sources_are_skipped_for_amber_queries(
     assert [f.status for f in green.findings] == ["ok", "ok"]
 
 
-async def test_unknown_tasks_are_refused(make_engine: Callable[..., Engine]) -> None:
-    engine = make_engine([task("ip", ["p"])], [fake_provider("p")])
-    with pytest.raises(TaskRefusedError) as info:
+async def test_unknown_functions_are_refused(make_engine: Callable[..., Engine]) -> None:
+    engine = make_engine([function("ip", ["p"])], [fake_provider("p")])
+    with pytest.raises(LookupRefusedError) as info:
         engine.prepare(request("nope"), "8.8.8.8")
     assert info.value.reason == "unknown"
-    assert engine.known("ip") and engine.known("extract") and not engine.known("nope")
+    assert engine.functions.get("lookup", "ip") is not None
+    assert engine.functions.get("lookup", "nope") is None
+    assert engine.functions.get("scan", "ip") is None
 
 
-async def test_extract_runs_matching_tasks(make_engine: Callable[..., Engine]) -> None:
-    ip_task = task("ip", ["p"])
-    domain_task = task("domain", ["p"], accepts=["domain"])
-    engine = make_engine([ip_task, domain_task], [fake_provider("p")], extract_max_iocs=2)
-    extract = await engine.extract(
-        request("extract"), "8.8.8.8 and evil[.]example and a@evil.example and 1.1.1.1"
-    )
-    assert [(r.task, r.ioc.value) for r in extract.results] == [
-        ("ip", "8.8.8.8"),
-        ("domain", "evil.example"),
-    ]
-    assert extract.skipped == 2
-
-
-async def test_any_holder_of_the_token_can_fetch_a_result(
+async def test_lookup_results_are_addressed_by_their_own_id(
     make_engine: Callable[..., Engine],
 ) -> None:
     """FR-ACC-08: results are not scoped; anyone with the token may export one by ID."""
-    engine = make_engine([task("ip", ["p"])], [fake_provider("p")])
+    engine = make_engine([function("ip", ["p"])], [fake_provider("p")])
     result = await engine.run(request("ip"), "8.8.8.8")
     stored = await engine.results.get(result.id)
-    assert stored is not None and stored.id == result.id
+    assert stored is not None and stored.id == result.id and stored.lookup == "ip"
     assert await engine.results.get("0190-does-not-exist") is None
+    assert isinstance(result, LookupResult)

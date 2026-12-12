@@ -12,6 +12,7 @@ from ravn.core.ioc import (
     extract_iocs,
     normalise,
     parse_ioc,
+    parse_ip_targets,
     refang,
 )
 from ravn.core.models import IoC, IoCType
@@ -46,6 +47,8 @@ BECH32_BTC = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"
         ("+3161234567890123456", None),
         (GENESIS_BTC, IoCType.BTC),
         (BECH32_BTC, IoCType.BTC),
+        ("KB5034441", IoCType.KB),
+        ("kb5034441", IoCType.KB),
         ("hello", None),
         ("invoice", None),
     ],
@@ -219,3 +222,55 @@ def test_extract_ignores_file_names_unless_defanged() -> None:
 )
 def test_normalise(ioc_type: IoCType, raw: str, expected: str | None) -> None:
     assert normalise(ioc_type, raw) == expected
+
+
+def test_kb_numbers_are_recognised_and_upper_cased() -> None:
+    """`/v1/lookup/vulnerability` takes KB numbers as well as CVEs."""
+    assert parse_ioc("kb5034441").value == "KB5034441"
+    assert parse_ioc("KB5034441").type is IoCType.KB
+    assert normalise(IoCType.KB, "KB5034441") == "KB5034441"
+    assert normalise(IoCType.KB, "KB12") is None  # too short to be a real article
+
+
+# --- ip targets: one address, a CIDR block, a range ----------------------------------------
+
+
+def test_a_single_address_is_one_target() -> None:
+    targets = parse_ip_targets("8.8.8[.]8", limit=16)
+    assert [t.value for t in targets] == ["8.8.8.8"]
+
+
+def test_a_cidr_block_expands_to_its_usable_hosts() -> None:
+    assert [t.value for t in parse_ip_targets("8.8.8.0/30", limit=16)] == ["8.8.8.1", "8.8.8.2"]
+    assert [t.value for t in parse_ip_targets("8.8.8.8/32", limit=16)] == ["8.8.8.8"]
+    assert [t.value for t in parse_ip_targets("2606:4700::/127", limit=16)] == [
+        "2606:4700::",
+        "2606:4700::1",
+    ]
+
+
+def test_a_range_expands_inclusively() -> None:
+    targets = parse_ip_targets("8.8.8.1-8.8.8.3", limit=16)
+    assert [t.value for t in targets] == ["8.8.8.1", "8.8.8.2", "8.8.8.3"]
+    assert [t.value for t in parse_ip_targets("2606:4700::1-2606:4700::3", limit=16)] == [
+        "2606:4700::1",
+        "2606:4700::2",
+        "2606:4700::3",
+    ]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "8.8.8.0/24",  # more than the limit
+        "2606:4700::/64",  # vast, and must not be materialised
+        "8.8.8.9-8.8.8.1",  # backwards
+        "8.8.8.1-2606:4700::1",  # mixed families
+        "8.8.8.1-9",  # shorthand is not accepted
+        "10.0.0.0/30",  # private, so refused like a single private address
+        "8.8.8.0/33",  # not a prefix length
+    ],
+)
+def test_oversized_or_invalid_targets_are_refused(value: str) -> None:
+    with pytest.raises(IoCError):
+        parse_ip_targets(value, limit=16)

@@ -6,7 +6,7 @@ Every source Ravn talks to is a **provider**: one module in `src/ravn/providers/
 
 - **Mode:**
   - **L** lookup (read-only)
-  - **S** submit (sends data to the source, needs a `kind: submit` task)
+  - **S** submit (sends data to the source, only from a `kind: scan` function's `submit` list)
   - **F** feed (imported into the local intel store)
   - **D** dataset (reference list downloaded and refreshed)
 - **TLP:** the default label put on results from that source ([what TLP means](architecture.md#9-traffic-light-protocol-tlp)). Override with `RAVN_<PROVIDER>_TLP`.
@@ -23,10 +23,10 @@ key (`local_intel`, `attack`, `epss`, `cisa_kev`) are always on, and `urlscan` (
 declare a free tier. Run `ravn --check` to see which providers are on and which variable each
 one is missing.
 
-## Names in task files (implemented in v0.1)
+## Names in lookup files (implemented in v0.1)
 
-Task files and `RAVN_PROVIDERS_DISABLED` refer to providers by these names. Everything else in
-this document is planned.
+Lookup files and `RAVN_PROVIDERS_DISABLED` refer to providers by these names. Everything else
+in this document is planned.
 
 | Name | Source | Module |
 |---|---|---|
@@ -39,22 +39,25 @@ this document is planned.
 | `abusech_urlhaus`, `abusech_threatfox`, `abusech_malwarebazaar`, `abusech_yaraify` | abuse.ch platforms (one Auth-Key) | `providers/abusech.py` |
 | `otx` | AlienVault OTX | `providers/otx.py` |
 | `misp` | MISP (our instance) | `providers/misp.py` |
-| `urlscan` | urlscan.io (search) | `providers/urlscan.py` |
-| `virustotal` | VirusTotal (lookup) | `providers/virustotal.py` |
+| `urlscan` | urlscan.io (search, and a new scan when submitted) | `providers/urlscan.py` |
+| `urlquery` | urlquery.net (report search only) | `providers/urlquery.py` |
+| `virustotal` | VirusTotal (lookup, and upload when submitted) | `providers/virustotal.py` |
 | `nvd`, `vulncheck`, `epss`, `cisa_kev` | NVD, VulnCheck, FIRST EPSS, CISA KEV | `providers/vulnerabilities.py` |
 
-The eight built-in task files in `tasks/` call these providers:
+The six built-in functions in `lookups/` call these providers:
 
-| Task | Providers |
-|---|---|
-| `ip` | local_intel, abuseipdb (`max_age_days: 90`), ipinfo, shodan, abusech_threatfox, abusech_urlhaus, otx, misp |
-| `domain` | local_intel, abusech_urlhaus, abusech_threatfox, virustotal, urlscan, otx, misp |
-| `hash` | local_intel, virustotal, abusech_malwarebazaar, abusech_yaraify, abusech_threatfox, otx, misp |
-| `url` | local_intel, abusech_urlhaus, abusech_threatfox, virustotal, urlscan, otx, misp |
-| `cve` | nvd, cisa_kev, vulncheck, epss, otx, misp, local_intel |
-| `attack` | attack |
-| `misp` | misp |
-| `c99` | c99_subdomains, c99_whois, c99_host2ip, c99_ip2domains, c99_ip_reputation, c99_tor, c99_waf, c99_phone (each answers only the indicator types it supports) |
+| Function | Kind | Providers |
+|---|---|---|
+| `ip` | lookup | local_intel, abuseipdb (`max_age_days: 90`), ipinfo, shodan, abusech_threatfox, abusech_urlhaus, otx, misp, c99_ip_reputation, c99_ip2domains, c99_tor |
+| `domain` | lookup | local_intel, abusech_urlhaus, abusech_threatfox, virustotal, urlscan, otx, misp, c99_subdomains, c99_whois, c99_host2ip |
+| `url` | lookup | local_intel, abusech_urlhaus, abusech_threatfox, virustotal, urlscan, urlquery, otx, misp |
+| `url` | scan | the `url` lookup, then submits to urlscan and virustotal when no source had a report |
+| `hash` | lookup | local_intel, virustotal, abusech_malwarebazaar, abusech_yaraify, abusech_threatfox, otx, misp |
+| `vulnerability` | lookup | nvd, cisa_kev, vulncheck, epss, otx, misp, local_intel |
+
+There is no `attack` or `misp` function: ATT&CK is a feed and MISP is a source other functions
+ask, so both are providers, not questions of their own. `c99` is not a function either; its
+eight sources answer `ip` and `domain`, and each call spends a c99 credit.
 
 ## IP and network reputation
 
@@ -72,8 +75,8 @@ The eight built-in task files in `tasks/` call these providers:
 
 | Provider | Capabilities | IoC types | Mode | Auth / cost | Rate limit | TLP | Client | Phase | Docs |
 |---|---|---|---|---|---|---|---|---|---|
-| urlscan.io | Search existing scans (L). New scan (S, visibility `private` by default) | url, domain, ipv4, ipv6 | L, S | Search works without a key; API key for higher quota and scans | Per-account quotas | GREEN | httpx | 1 (search), 2 (scan) | https://docs.urlscan.io/apis/urlscan-openapi/generic |
-| urlquery.net | URL analysis report search (L), submit (S) | url | L, S | API key | TODO | GREEN | httpx | 2 | https://docs.urlquery.net/docs/api/overview |
+| urlscan.io | Search existing scans (L). New scan (S, visibility `private` by default), used by `/v1/scan/url` | url, domain, ipv4, ipv6 | L, S | Search works without a key; API key for higher quota and scans | Per-account quotas | GREEN | httpx | 1 (search), 1 (scan) | https://docs.urlscan.io/apis/urlscan-openapi/generic |
+| urlquery.net | URL analysis report search (L). Report submission is deliberately not implemented: it would publish the URL to other accounts | url | L | `RAVN_URLQUERY_API_KEY` | `TODO: verify`: plan-dependent, so 10/min, 100/h, 500/day | GREEN | httpx | 1 | https://docs.urlquery.net/docs/api/overview |
 
 | c99 Subdomain Finder (`c99_subdomains`) | Subdomain enumeration, and CloudFlare resolution in the same call. `realtime=true` is available but not sent | domain | L | `RAVN_C99_API_KEY`; one credit per call | 1 request/s; the scan itself is slow (45 s timeout) | CLEAR | httpx | 1 | https://api.c99.nl |
 | c99 WHOIS (`c99_whois`) | Registration data as JSON | domain | L | same key | 1 request/s | CLEAR | httpx | 1 | https://api.c99.nl |
@@ -83,7 +86,7 @@ The eight built-in task files in `tasks/` call these providers:
 
 | Provider | Capabilities | IoC types | Mode | Auth / cost | Rate limit | TLP | Client | Phase | Docs |
 |---|---|---|---|---|---|---|---|---|---|
-| VirusTotal | File, URL, domain and IP reports (L). File upload (S, disabled unless `RAVN_VIRUSTOTAL_ALLOW_UPLOAD=true`) | md5, sha1, sha256, url, domain, ipv4, ipv6 | L, S | API key. Public API (free, non-commercial) or premium | Public: 4 requests/min, 500/day | GREEN | `vt-py` (Apache-2.0) | 1 (lookup), 2 (upload) | https://docs.virustotal.com/reference |
+| VirusTotal | File, URL, domain and IP reports (L). URL analysis and file upload (S, upload only when `RAVN_VIRUSTOTAL_ALLOW_UPLOAD=true`), used by `/v1/scan/url` | md5, sha1, sha256, url, domain, ipv4, ipv6 | L, S | API key. Public API (free, non-commercial) or premium | Public: 4 requests/min, 500/day | GREEN | `vt-py` (Apache-2.0) | 1 (lookup), 1 (scan) | https://docs.virustotal.com/reference |
 | abuse.ch | One adapter, one **Auth-Key** (mandatory since 2025-06-30, free via auth.abuse.ch). Sub-sources are listed below | see below | L, S | Free Auth-Key | Fair use | CLEAR | httpx | 1 | https://abuse.ch/ |
 | ↳ Hunting | Cross-platform lookup across all abuse.ch platforms | ipv4, domain, url, hashes | L | Auth-Key | | CLEAR | httpx | 2 (TODO: verify the request format; not used yet) | https://hunting.abuse.ch/api/ |
 | ↳ MalwareBazaar (tiers `community` / `business`) | Malware samples, metadata and signatures by hash. `business` is the Spamhaus commercial tier | md5, sha1, sha256 | L | Auth-Key; `business` paid | | CLEAR (`business`: AMBER) | httpx | 1 | https://bazaar.abuse.ch/api/ · https://www.spamhaus.com/data-access/abusech-api/ |

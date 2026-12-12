@@ -43,3 +43,18 @@ def test_a_set_value_survives(tmp_path: Path) -> None:
 
     assert settings.api_token is not None
     assert settings.api_token.get_secret_value() == "abc123"
+
+
+def test_blank_path_is_unset(tmp_path: Path) -> None:
+    """`RAVN_LOOKUPS_DIR=` must not read as `Path(".")`, which would load the cwd."""
+    settings = _settings(tmp_path, RAVN_LOOKUPS_DIR="", RAVN_LOG_FILE="")
+
+    assert settings.lookups_dir is None
+    assert settings.log_file is None
+    assert Path() not in settings.lookup_dirs()
+
+
+def test_a_set_path_survives(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, RAVN_LOOKUPS_DIR=str(tmp_path / "extra"))
+
+    assert settings.lookups_dir == tmp_path / "extra"

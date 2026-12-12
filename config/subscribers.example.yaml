@@ -1,0 +1,27 @@
+# Ravn subscribers: the sinks a finished task may be published to. Copy to /config/subscribers.yaml.
+# Schema: docs/configuration.md  ·  Decision: docs/adr/0010-async-tasks-and-subscribers.md
+#
+# Publishing happens once, when a task reaches `finished` or `failed`. The payload is the task
+# document, the same JSON `GET /v1/tasks/{id}` returns. A sink that is down is logged and
+# skipped; it never fails the task.
+#
+# A request names the sinks it wants: {"text": "...", "subscribers": ["siem"]}.
+# An unknown name is a 422. A caller can never name a URL: every destination here is
+# configuration, because Ravn must not fetch an address a caller chose (NFR-SEC-02).
+#
+# Without this file there are no subscribers, and a request that names one is a 422.
+
+subscribers:
+  # One NOTICE line in Ravn's own log, for a container log collector.
+  - name: audit
+    kind: log
+
+  # One JSON line per publication, appended to this file. The directory is created if missing.
+  - name: siem
+    kind: spool
+    path: /data/spool/siem.jsonl
+
+  # POST the task document to this URL. https only, and a redirect is never followed.
+  - name: partner
+    kind: webhook
+    url: https://partner.example.com/ravn/hook

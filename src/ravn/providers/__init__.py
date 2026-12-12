@@ -6,7 +6,7 @@ import httpx
 
 from ravn.config import Settings
 from ravn.core.cache import Cache
-from ravn.core.tasks import ProviderInfo
+from ravn.core.lookups import ProviderInfo
 from ravn.intel.store import IntelStore
 from ravn.providers.abusech import (
     MalwareBazaarProvider,
@@ -31,6 +31,7 @@ from ravn.providers.local import AttackProvider, LocalIntelProvider
 from ravn.providers.misp import MISPProvider
 from ravn.providers.otx import OTXProvider
 from ravn.providers.shodan import ShodanProvider
+from ravn.providers.urlquery import URLqueryProvider
 from ravn.providers.urlscan import URLscanProvider
 from ravn.providers.virustotal import VirusTotalProvider
 from ravn.providers.vulnerabilities import (
@@ -63,6 +64,7 @@ PROVIDERS: dict[str, type[BaseProvider]] = {
         OTXProvider,
         MISPProvider,
         URLscanProvider,
+        URLqueryProvider,
         VirusTotalProvider,
         NVDProvider,
         VulnCheckProvider,

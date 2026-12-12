@@ -17,7 +17,7 @@ from typing import Any
 
 from ravn import __version__
 from ravn.core.ioc import normalise
-from ravn.core.models import IoCType, TaskResult, Verdict
+from ravn.core.models import IoCType, LookupResult, Verdict
 from ravn.intel.store import StoredIndicator, StoredObject
 from ravn.intel.tlp import (
     TLP,
@@ -242,7 +242,7 @@ def _pattern_value(value: str) -> str:
     return value.replace("\\", "\\\\").replace("'", "\\'")
 
 
-def export_bundle(result: TaskResult, *, tlp_version: int = 2) -> dict[str, Any]:
+def export_bundle(result: LookupResult, *, tlp_version: int = 2) -> dict[str, Any]:
     """A STIX 2.1 bundle for a task result (FR-INT-02). Only visible findings are exported."""
     now = _stix_time(result.finished_at)
     ioc = result.ioc

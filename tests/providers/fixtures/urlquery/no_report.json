@@ -1,0 +1,13 @@
+{
+  "_comment": "Synthesised from https://docs.urlquery.net/docs/api/reports (an empty search result is 200 with items: []), not recorded. Documentation values only.",
+  "success": true,
+  "data": {
+    "query": "url.addr:\"example.com/login\"",
+    "items": [],
+    "page": {
+      "limit": 25,
+      "offset": 0,
+      "total_hits": 0
+    }
+  }
+}

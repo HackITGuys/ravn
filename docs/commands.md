@@ -1,103 +1,303 @@
-# Task catalogue
+# Lookup, scan and task endpoints
 
-Every task is a **task file**: a YAML file in `tasks/` ([configuration.md](configuration.md#task-files)). Tasks are not commands. Ravn has one interface: the REST API. A task is the `{task}` in `POST /v1/tasks/{task}` and in `GET /v1/tasks/{task}`.
+Ravn has one surface with two front ends: the REST API, and an MCP endpoint on the same app for
+assistants ([ADR-0012](adr/0012-mcp-streamable-http.md)). The REST API exposes three families of
+endpoint, and the names are not interchangeable ([ADR-0009](adr/0009-endpoint-families.md)):
 
-Eight tasks ship with Ravn, all `kind: lookup`: `ip`, `domain`, `url`, `hash`, `cve`, `attack`, `misp` and `c99`. Operators can add or override tasks through `RAVN_TASKS_DIR`. `GET /v1/tasks` lists the tasks that are loaded, with their kind, description and accepted IoC types. `GET /v1/tasks/{task}` returns one of them in full.
+| Family | Endpoint | What it is |
+|---|---|---|
+| Lookup | `POST /v1/lookup/{function}` | One question about one indicator, answered before the response returns |
+| Scan | `POST /v1/scan/{function}` | The same question, and a submission to a source when no source had a report. Answers `202` with a task |
+| Task | `POST /v1/tasks` | A background job over a block of text, answered later ([ADR-0010](adr/0010-async-tasks-and-subscribers.md)) |
+
+A *lookup function* is a YAML file in `lookups/`
+([configuration.md](configuration.md#lookup-files)). Six ship with Ravn: five lookups (`ip`,
+`domain`, `url`, `hash`, `vulnerability`) and one scan (`url`). Operators can add or override
+them through `RAVN_LOOKUPS_DIR`.
+
+## Running a lookup
 
 ```text
-POST /v1/tasks/ip          {"value": "203.0.113.42", "tlp": "green"}
+POST /v1/lookup/ip          {"value": "8.8.8.8", "tlp": "green"}
 Authorization: Bearer $RAVN_API_TOKEN
 ```
 
-The response is a `TaskResult` ([architecture.md §4](architecture.md#4-data-model)):
+The response is a `LookupOutput` ([architecture.md §4](architecture.md#4-data-model)):
 
-- `id`: UUIDv7, the handle for export
-- `task`, `ioc` (`type`, `value`, `original`), `request` (`task`, `query_tlp`)
-- `findings`: one per provider, plus one per MISP TLP and one per intel feed
-- `verdict`, `tlp`, `started_at`, `finished_at`
+- `lookup`, `kind`: which function answered, and whether it was a lookup or a scan
+- `targets`: how many indicators were looked up — 1, except for a CIDR block or a range
+- `results`: one `LookupResult` per target, each with:
+  - `id`: UUIDv7, the handle for export
+  - `lookup`, `ioc` (`type`, `value`, `original`), `request` (`lookup`, `kind`, `query_tlp`)
+  - `findings`: one per source, plus one per MISP TLP and one per intel feed
+  - `verdict`, `tlp`, `started_at`, `finished_at`
+
+The envelope is always a list, even for one indicator, because `/lookup/ip` can return
+several. A caller that expects one result reads `results[0]`.
 
 **Errors:**
 
 | Status | Cause |
 |---|---|
 | 401 | The bearer token is missing or wrong, or `RAVN_API_TOKEN` is not set |
-| 403 | The task name is not a loaded task, or the query TLP refuses a submit task |
-| 404 | `GET /v1/tasks/{task}` or `GET /v1/results/{id}/{fmt}` names something that does not exist |
-| 422 | The value is not a valid IoC for that task, is a private or reserved IP, or `tlp` is not a TLP label |
+| 403 | The query TLP refuses a scan |
+| 404 | The function does not exist, or `GET /v1/results/{id}/{fmt}` names an unknown result or format |
+| 422 | The value is not a valid indicator for that function, is a private or reserved address, expands to more addresses than `RAVN_CIDR_MAX_ADDRESSES`, or `tlp` is not a TLP label |
 
-## Reading one task
+## Reading a function
 
 ```text
-GET /v1/tasks/ip
+GET /v1/lookups                  # every function: name, kind, description, accepts
+GET /v1/lookup/ip                # one lookup, in full
+GET /v1/scan/url                 # one scan, in full
 Authorization: Bearer $RAVN_API_TOKEN
 ```
 
-Returns the task exactly as its YAML file declares it, for a caller that wants to know what a task accepts and which sources it asks before running it:
+A single function is returned exactly as its YAML file declares it, for a caller that wants to
+know what it accepts and which sources it asks before running it:
 
 | Field | Meaning |
 |---|---|
-| `name`, `kind`, `description`, `accepts` | The same values as in `GET /v1/tasks` |
-| `timeout_seconds` | The task's own timeout. `null` means `RAVN_TASK_TIMEOUT_SECONDS` applies |
+| `name`, `kind`, `description`, `accepts` | The same values as in `GET /v1/lookups` |
+| `timeout_seconds` | The function's own timeout. `null` means `RAVN_LOOKUP_TIMEOUT_SECONDS` applies |
 | `verdict.strategy`, `verdict.weights` | How the source verdicts are combined (`worst` or `weighted`) |
-| `providers[]` | The sources, in the order they are asked: `name`, `params` and `optional` |
+| `providers[]` | The sources of the lookup pass, in the order they are asked: `name`, `params`, `optional` |
+| `submit[]` | Scan functions only: the sources that may be asked for a new scan |
 
 ```json
 {
-  "name": "ip", "kind": "lookup", "description": "Enrich an IP address",
-  "accepts": ["ipv4", "ipv6"], "timeout_seconds": 15.0,
+  "name": "ip", "kind": "lookup", "description": "Enrich an IP address, a CIDR block or a range",
+  "accepts": ["ipv4", "ipv6"], "timeout_seconds": 30.0,
   "verdict": {"strategy": "worst", "weights": {}},
   "providers": [
     {"name": "local_intel", "params": {}, "optional": false},
     {"name": "abuseipdb", "params": {"max_age_days": 90}, "optional": false}
+  ],
+  "submit": []
+}
+```
+
+Every declared source is listed, whether or not its credentials are configured: a source
+without credentials is disabled at runtime, and the result says so. `GET` runs nothing and
+asks no source. The file name (`lookups/ip.yaml`) is not part of the answer. A name that is
+not loaded is a 404.
+
+## The six functions
+
+The **Sources** column lists the providers in each file, in the order they are asked.
+`local_intel` is the local intel store (TAXII, MISP feeds and imports); `misp` is our MISP
+instance. Per-source defaults, including the TLP of its results, are in
+[providers.md](providers.md).
+
+| Function | Endpoint | Accepts | Sources |
+|---|---|---|---|
+| `ip` | `POST /v1/lookup/ip` | ipv4, ipv6, CIDR block, `a-b` range | local_intel, abuseipdb (`max_age_days` 90), ipinfo, shodan, abusech_threatfox, abusech_urlhaus, otx, misp, c99_ip_reputation, c99_ip2domains, c99_tor |
+| `domain` | `POST /v1/lookup/domain` | domain | local_intel, abusech_urlhaus, abusech_threatfox, virustotal, urlscan, otx, misp, c99_subdomains, c99_whois, c99_host2ip |
+| `url` | `POST /v1/lookup/url` | url | local_intel, abusech_urlhaus, abusech_threatfox, virustotal, urlscan, urlquery, otx, misp |
+| `url` (scan) | `POST /v1/scan/url` | url | runs the `url` lookup, then submits to urlscan and virustotal when nothing was found |
+| `hash` | `POST /v1/lookup/hash` | md5, sha1, sha256, sha512 | local_intel, virustotal, abusech_malwarebazaar, abusech_yaraify, abusech_threatfox, otx, misp |
+| `vulnerability` | `POST /v1/lookup/vulnerability` | cve, kb | nvd, cisa_kev, vulncheck, epss, otx, misp, local_intel |
+
+Notes that matter in practice:
+
+- **`domain` returns subdomains and does not enrich them.** `c99_subdomains` lists the hosts
+  it finds as facts; Ravn never looks them up in turn, so one domain request stays one
+  domain request however many hosts come back.
+- **`ip` accepts one address, a CIDR block or an `a-b` range.** A block or range expands to at
+  most `RAVN_CIDR_MAX_ADDRESSES` addresses (default 16) and returns one result per address. A
+  larger block is a 422, never a partial answer.
+- **`vulnerability` answers CVEs; KB numbers are accepted but no source can answer them yet.**
+  The MSRC provider that would is not in the registry (`TODO.md`).
+- **The c99 sources cost one credit per call.** They are part of `ip` and `domain`, not a
+  separate endpoint, because they are sources. An operator without a c99 budget disables them
+  with `RAVN_PROVIDERS_DISABLED` ([configuration.md](configuration.md)).
+- **`url` reads reports; `scan/url` submits.** `/lookup/url` never sends the URL anywhere new.
+- **There is no `attack` or `misp` function.** ATT&CK and MISP are sources other functions
+  ask, not questions of their own.
+
+## Scans
+
+A scan is a task ([ADR-0011](adr/0011-scans-are-tasks.md)): it answers `202` at once and the
+work shows up in `GET /v1/tasks` like any other task.
+
+```text
+POST /v1/scan/url
+{"value": "https://example.com/login", "tlp": "green", "subscribers": ["siem"]}
+→ 202
+{"id": "0f8c…", "kind": "scan", "state": "queued", "targets": [ { "id": "a1b2…", … } ]}
+```
+
+The task runs the lookup function that shares its name, then decides:
+
+- **A source had a report** (any finding with status `ok`): nothing is submitted. The task
+  finishes with the lookup's result.
+- **Nothing was found:** Ravn submits the indicator to each `submit` source and appends those
+  findings to the same result, so the verdict covers both passes.
+
+The task finishes as soon as the submission is accepted. Ravn does not poll the vendor for the
+finished scan: the finding carries the vendor's own scan id and a link to its result page, and
+chasing that is your decision.
+
+Submitting publishes the indicator to the vendor. urlscan.io scans are `private` by default
+(`RAVN_URLSCAN_DEFAULT_VISIBILITY`); VirusTotal file upload stays off unless
+`RAVN_VIRUSTOTAL_ALLOW_UPLOAD=true`. Because a scan discloses the indicator, it is refused for
+queries at TLP:AMBER or higher.
+
+Everything is validated before the task exists: an unknown function is a 404, an indicator the
+function does not accept is a 422, and a refused query is a 403. A scan takes one indicator;
+only `/lookup/ip` expands a CIDR block or a range.
+
+## The `tlp` field
+
+Every lookup, scan and task takes an optional `tlp` field. It labels **your question**, not
+the answer.
+
+- **CLEAR or GREEN** (the default comes from `RAVN_DEFAULT_QUERY_TLP`, which defaults to
+  `green`): every configured source may be asked.
+- **AMBER, AMBER+STRICT or RED:**
+  - Ravn only uses sources that do not publish what they are asked.
+  - Scans are refused outright: `POST /v1/scan/{function}` answers 403.
+
+  Use this for indicators from an ongoing investigation that must not reach the adversary.
+
+**Results carry TLP too.** Each source's results have a TLP label ([providers.md](providers.md)),
+and every result is returned, TLP:RED included ([ADR-0006](adr/0006-open-access.md)).
+`LookupResult.tlp` is the most restrictive label among the findings with data, so you can see
+at a glance how far you may share the result.
+[architecture.md §9](architecture.md#9-traffic-light-protocol-tlp) explains TLP in full.
+
+## MCP tools
+
+The same lookups are reachable over MCP, so an assistant can ask them without an HTTP client
+([architecture.md §15](architecture.md#15-mcp-over-streamable-http), [ADR-0012](adr/0012-mcp-streamable-http.md)).
+
+```text
+POST http://ravn:8080/mcp
+Authorization: Bearer $RAVN_API_TOKEN
+```
+
+The endpoint speaks **Streamable HTTP** and needs the same bearer token as `/v1`; without it,
+every request is a 401. There is one tool per lookup function, named `lookup_<function>`, built
+from `lookups/*.yaml` at startup: five tools ship today — `lookup_ip`, `lookup_domain`,
+`lookup_url`, `lookup_hash`, `lookup_vulnerability`. An operator's extra function in
+`RAVN_LOOKUPS_DIR` becomes a tool on the next start, and `tools/list` is how a client discovers
+the current names.
+
+Each tool takes the two fields `POST /v1/lookup/{function}` takes:
+
+| Argument | Meaning |
+|---|---|
+| `value` | The indicator. `lookup_ip` also takes a CIDR block or an `a-b` range and expands it |
+| `tlp` | Optional OPSEC label of the question, as in [The `tlp` field](#the-tlp-field) |
+
+A call runs the same engine as the REST lookup and returns **the raw payload of every source** —
+no standardised facts yet, so that the shape can be committed to once there are callers:
+
+```json
+{
+  "lookup": "ip",
+  "targets": 1,
+  "results": [
+    {
+      "ioc": {"type": "ipv4", "value": "8.8.8.8"},
+      "verdict": "malicious",
+      "tlp": "clear",
+      "sources": [
+        {"provider": "abuseipdb", "name": "AbuseIPDB", "status": "ok", "tlp": "clear",
+         "data": {"ipAddress": "8.8.8.8", "abuseConfidenceScore": 100}},
+        {"provider": "shodan", "name": "Shodan", "status": "skipped", "tlp": "clear",
+         "data": {}, "error": "not configured"}
+      ]
+    }
   ]
 }
 ```
 
-Every declared source is listed, whether or not its credentials are configured: a source without credentials is disabled at runtime, and the result says so. `GET` runs nothing and asks no source. The task file name (`tasks/enrich-ip.yaml`) is not part of the answer. A name that is not a loaded task is a 404.
+- `targets` and `results` behave as in the REST envelope: a block or a range gives one result per
+  address.
+- `data` is exactly what the source returned, untrusted and unmodified. A row without data says
+  why in `status` and `error`.
+- The `verdict` and `tlp` are the same aggregation the REST API does.
 
-## The eight tasks
+Bad input is a tool error rather than a crash: a private or reserved address, an indicator the
+function does not accept, a block past `RAVN_CIDR_MAX_ADDRESSES` or an unknown `tlp` label comes
+back with the text the REST API puts in its 422.
 
-The **Sources** column lists the providers in each task file, in the order they are asked. `local_intel` is the local intel store (TAXII, MISP feeds and imports); `attack` is the ATT&CK knowledge base. Defaults per source, including the TLP of its results, are in [providers.md](providers.md).
+Scans and tasks are not tools. A scan is a task ([ADR-0011](adr/0011-scans-are-tasks.md)) and a
+tool call is answered before it returns, so an assistant that must submit an indicator calls
+`POST /v1/scan/{function}`.
 
-| Task | Accepts | Sources | Kind |
-|---|---|---|---|
-| `ip` | ipv4, ipv6 | local_intel, abuseipdb (`max_age_days` 90), ipinfo, shodan, abusech_threatfox, abusech_urlhaus, otx, misp | lookup |
-| `domain` | domain | local_intel, abusech_urlhaus, abusech_threatfox, virustotal, urlscan, otx, misp | lookup |
-| `url` | url | local_intel, abusech_urlhaus, abusech_threatfox, virustotal, urlscan, otx, misp | lookup |
-| `hash` | md5, sha1, sha256, sha512 | local_intel, virustotal, abusech_malwarebazaar, abusech_yaraify, abusech_threatfox, otx, misp | lookup |
-| `cve` | cve | nvd, cisa_kev, vulncheck, epss, otx, misp, local_intel | lookup |
-| `c99` | domain, ipv4, ipv6, url, phone | c99_subdomains, c99_whois, c99_host2ip, c99_ip2domains, c99_ip_reputation, c99_tor, c99_waf, c99_phone (filtered by indicator type; one credit per call) | lookup |
-| `attack` | attack, text | attack | lookup |
-| `misp` | ipv4, ipv6, domain, url, md5, sha1, sha256, sha512, email, cve, asn, btc | misp | lookup |
+## Tasks
 
-The task files are `tasks/enrich-ip.yaml`, `enrich-domain.yaml`, `enrich-url.yaml`, `enrich-hash.yaml`, `enrich-cve.yaml`, `attack.yaml` and `misp.yaml`. Each one declares its IoC types, its providers, its verdict strategy (`worst` by default) and its timeout (`RAVN_TASK_TIMEOUT_SECONDS` overall, `RAVN_PROVIDER_TIMEOUT_SECONDS` per provider).
-
-**No submit task ships.** `url-scan`, `email`, `btc`, `ransomware` and `news` do not exist: their providers are not in the registry. Every task is a lookup, so nothing is sent to a source.
-
-## The `tlp` field
-
-Every task request takes an optional `tlp` field. It labels **your question**, not the answer.
-
-- **CLEAR or GREEN** (the default comes from `RAVN_DEFAULT_QUERY_TLP`, which defaults to `green`): every configured source may be asked.
-- **AMBER, AMBER+STRICT or RED:**
-  - Ravn only uses lookup sources that do not publish what they are asked.
-  - `submit` tasks are refused.
-
-  Use this for indicators from an ongoing investigation that must not reach the adversary.
-
-**Results carry TLP too.** Each source's results have a TLP label ([providers.md](providers.md)), and every result is returned, TLP:RED included ([ADR-0006](adr/0006-open-access.md)). `TaskResult.tlp` is the most restrictive label among the findings with data, so you can see at a glance how far you may share the result. [architecture.md §9](architecture.md#9-traffic-light-protocol-tlp) explains TLP in full.
-
-## Extract
+A task is asynchronous: it takes a block of text, enriches every indicator it finds in the
+background, and hands back an id at once.
 
 ```text
-POST /v1/extract           {"text": "…", "tlp": "green"}
+POST /v1/tasks
+{"text": "8.8.8.8, evil[.]example, CVE-2024-3400", "tlp": "green", "subscribers": ["siem"]}
+→ 202
+{"id": "0f8c…", "state": "queued", "created_at": "…", "targets": [ … ], "skipped": 0}
 ```
 
-Finds every IoC in the text (up to `RAVN_EXTRACT_MAX_IOCS`, default 20), runs the matching task for each one and returns:
+The body is a text with indicators separated by commas, spaces, semicolons, pipes or
+newlines. Ravn extracts them the same way for every task, deduplicates them, and maps each
+one to the function that accepts its type. Mapping is best effort:
 
-- `results`: one `TaskResult` per IoC
-- `skipped`: how many IoCs were dropped because of the `RAVN_EXTRACT_MAX_IOCS` cap
-- `unsupported`: the values no lookup task accepts
+- **An indicator a function accepts** becomes a target that runs that lookup.
+- **An indicator no function accepts** (an email address or a Bitcoin address today) becomes a
+  target with state `unsupported` and a reason. It does not fail the task.
+- **Indicators beyond `RAVN_TASK_MAX_IOCS`** (default 20) are counted in `skipped`.
+
+The id is a UUIDv4. The results carry their own UUIDv7 ids, so they remain exportable after
+the task is finished.
+
+### Following a task
+
+```text
+GET /v1/tasks                        # the open ones; ?state=all, running, finished, failed …
+GET /v1/tasks/{id}                   # one task, with per-indicator state and result ids
+GET /v1/tasks/{id}/events            # the event log from the start
+GET /v1/tasks/{id}/events?after=12&wait=30
+```
+
+`GET /v1/tasks` lists tasks that are still going. `?state=` accepts `open` (the default),
+`all`, `queued`, `running`, `finished` and `failed`.
+
+`GET /v1/tasks/{id}` is the task document: `id`, `kind` (`bulk` or `scan`), `state`,
+`created_at`, `started_at`, `finished_at`, `query_tlp`, the `text` you sent (empty for a scan),
+`skipped`, `counts` per state, and one entry per target:
+
+| Target field | Meaning |
+|---|---|
+| `id` | UUIDv4. The target's own handle, and what every event refers to |
+| `value`, `ioc_type` | The indicator, normalised |
+| `lookup` | The function that answers it, or `null` when none does |
+| `state` | `pending`, `running`, `finished`, `unsupported` or `failed` |
+| `result_id` | The `LookupResult` id once the lookup finished, for `GET /v1/results/{id}/{fmt}` |
+| `error` | Why it did not run, for `unsupported` and `failed` |
+
+`GET /v1/tasks/{id}/events` replays the task's event log: `queued`, `started`,
+`target_started`, `target_finished`, `finished`, `failed`. Every event payload names the task's
+`kind`; the target events carry `target_id`, `lookup`, `ioc_type`, `value` and, once settled,
+`state`, `result_id` and `error`. There is no numeric index: a target is identified by its
+UUIDv4, so an event stays meaningful on its own. Targets run concurrently, so their events
+interleave; an indicator no function accepts never starts, so it gets a `target_finished` with
+`state: unsupported` and no `target_started`.
+
+Pass `after` with the `next_seq` of the previous page to read only what is new, and `wait`
+(seconds, at most `RAVN_EVENT_WAIT_MAX_SECONDS`) to hold the request open until an event
+arrives or the wait expires. That is the subscriber's read side today; a WebSocket stream over
+the same log is on the TODO list.
+
+A finished scan is published the same way: `target_finished` carries the id of the result the
+scan produced, and `finished` closes the task.
+
+### Subscribers
+
+`"subscribers": ["siem"]` publishes the finished task to the sinks an operator configured in
+`config/subscribers.yaml` ([configuration.md](configuration.md#subscribers)). Both `POST
+/v1/tasks` and `POST /v1/scan/{function}` accept it; a name that is not configured is a 422. A
+sink that cannot be reached is logged and skipped; it never fails the task.
 
 ## Export
 
@@ -106,23 +306,28 @@ GET /v1/results/{id}/stix
 GET /v1/results/{id}/misp
 ```
 
-Returns the stored result with that ID as a STIX 2.1 bundle or a MISP event. Results are kept for `RAVN_RESULT_RETENTION` (default 24 h). There is no "latest result" route: the ID from the `TaskResult` is the only handle. An unknown ID or format is a 404.
+Returns the stored result with that ID as a STIX 2.1 bundle or a MISP event. Results are kept
+for `RAVN_RESULT_RETENTION` (default 24 h), and so are tasks and their events. There is no
+"latest result" route: the ID from the `LookupResult` is the only handle. An unknown ID or
+format is a 404.
 
 ## Example
 
-The address below is a documentation example (RFC 5737). Real private and reserved addresses are rejected.
+The addresses below are public documentation addresses from a resolver's own range, because
+private and reserved addresses are refused.
 
 ```text
-POST /v1/tasks/ip  {"value": "203.0.113[.]42", "tlp": "amber"}
-→ 200  id 019a…, task ip, verdict malicious, tlp amber
+POST /v1/lookup/ip  {"value": "8.8.8[.]8", "tlp": "amber"}
+→ 200  results[0] id 019a…, lookup ip, verdict malicious, tlp amber
        abuseipdb        malicious, score 100, 1254 reports
-       ipinfo           AS64500 ExampleNet, NL
-       shodan           ports 22, 80, 8080, 2 known vulnerabilities
+       ipinfo           AS15169 Google LLC, US
+       shodan           ports 53, 443, no known vulnerabilities
        abusech_threatfox botnet_cc, Mirai
        otx              seen in 3 pulses
        local_intel      seen in feed partner-taxii (TLP:AMBER)
 ```
 
-- The IoC is accepted in defanged form and normalised.
-- Each finding keeps its source's TLP; the assembled result is labelled with the most restrictive one.
+- The indicator is accepted in defanged form and normalised.
+- Each finding keeps its source's TLP; the assembled result is labelled with the most
+  restrictive one.
 - Labels written by Ravn are English. Values returned by a source are returned as received.

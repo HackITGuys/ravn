@@ -255,7 +255,7 @@ async def test_provider_statuses_are_ready_or_disabled_with_a_reason(
         statuses = provider_statuses(built.settings, built.providers)
         by_name = {status.name: status for status in statuses}
 
-        assert len(by_name) == 25  # the whole registry, enabled or not
+        assert len(by_name) == 26  # the whole registry, enabled or not
         assert by_name["c99_whois"].state == "disabled"  # switched off by name
         assert "RAVN_PROVIDERS_DISABLED" in (by_name["c99_whois"].reason or "")
         assert by_name["abuseipdb"].state == "disabled"  # built, but no credential

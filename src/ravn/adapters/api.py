@@ -10,13 +10,17 @@ The surface has three parts, and the names are deliberate (ADR-0009):
 - `/v1/lookup/{function}` answers one question about one indicator, synchronously
 - `/v1/scan/{function}` does the same and may then submit the indicator for a new scan
 - `/v1/tasks` starts a background job over a block of text and hands back its id
+
+The MCP endpoint (`adapters/mcp.py`, ADR-0012) is mounted on this app at `/mcp`, so it shares the
+process, the port and the token; `create_app` only wires it in and leaves the tools to that module.
 """
 
 # No `from __future__ import annotations` here: FastAPI must resolve the closure-local
 # dependency annotations (Python 3.14 evaluates annotations lazily anyway).
 
 import hmac
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
@@ -24,13 +28,15 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, s
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, Field
+from starlette.routing import Route
 
 from ravn import __version__
+from ravn.adapters.mcp import MCP_PATH, build_mcp, create_endpoint
 from ravn.core.engine import LookupRefusedError
-from ravn.core.ioc import IoCError, parse_ioc, parse_ip_targets
-from ravn.core.jobs import Job, JobState, TaskEvent
+from ravn.core.ioc import IoCError
+from ravn.core.jobs import Job, JobKind, JobState, TaskEvent
 from ravn.core.lookups import LookupDef, LookupKind, ProviderRef
-from ravn.core.models import IP_TYPES, IoC, LookupResult
+from ravn.core.models import IoC, LookupResult
 from ravn.core.models import Request as RavnRequest
 from ravn.health import HealthReport, ProviderStatus, build_report, provider_statuses
 from ravn.intel import misp, stix
@@ -46,6 +52,11 @@ class LookupInput(BaseModel):
     value: str = Field(min_length=1, max_length=2048)
     """One indicator; `/lookup/ip` also takes a CIDR block or an `a-b` range."""
     tlp: str | None = None
+
+
+class ScanInput(LookupInput):
+    subscribers: list[str] = []
+    """Configured sinks to publish the finished scan task to (docs/configuration.md)."""
 
 
 class LookupOutput(BaseModel):
@@ -66,6 +77,7 @@ class TaskInput(BaseModel):
 
 class JobSummary(BaseModel):
     id: str
+    kind: JobKind
     state: JobState
     created_at: datetime
     started_at: datetime | None = None
@@ -109,13 +121,30 @@ class FunctionDetail(FunctionInfo):
 
 
 def create_app(services: Services, *, readiness: Callable[[], bool] | None = None) -> FastAPI:
-    app = FastAPI(
-        title="Ravn", version=__version__, description="HackITGuys threat-intelligence enrichment"
-    )
     engine = services.engine
     settings = services.settings
     api_token = settings.api_token
     expected = api_token.get_secret_value().encode() if api_token else None
+
+    # The MCP endpoint (ADR-0012) rides on this app: one process, one port, one token. Its
+    # session manager has to run for as long as the app does, which a mount does not do itself.
+    mcp_server = build_mcp(services)
+    mcp_endpoint = create_endpoint(mcp_server, expected)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        async with mcp_server.session_manager.run():
+            yield
+
+    app = FastAPI(
+        title="Ravn",
+        version=__version__,
+        description="HackITGuys threat-intelligence enrichment",
+        lifespan=lifespan,
+    )
+    # A route rather than a mount: a mount of `/mcp` would not match the bare path and would
+    # answer 307 to `/mcp/`, which an MCP client should not have to follow on every call.
+    app.router.routes.append(Route(MCP_PATH, endpoint=mcp_endpoint, include_in_schema=False))
 
     def authenticated(
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
@@ -137,6 +166,23 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
         return RavnRequest(lookup=function, kind=kind, query_tlp=query_tlp)
 
+    def check_subscribers(names: list[str]) -> list[str]:
+        unknown = services.publisher.unknown(names)
+        if unknown:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
+                f"unknown subscriber(s): {', '.join(unknown)}",
+            )
+        return names
+
+    def _refusal(exc: LookupRefusedError) -> HTTPException:
+        return HTTPException(status.HTTP_403_FORBIDDEN, exc.message.format(**exc.params))
+
+    def _invalid(exc: IoCError) -> HTTPException:
+        return HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, exc.message.format(**exc.params)
+        )
+
     def definition_or_404(kind: LookupKind, function: str) -> LookupDef:
         definition = services.lookups.get(kind, function)
         if definition is None:
@@ -146,9 +192,7 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
     def parse_targets(definition: LookupDef, raw: str) -> list[IoC]:
         """One indicator, or every address of a CIDR block / range (FR-IOC-06)."""
         try:
-            if set(definition.accepts) & IP_TYPES:
-                return parse_ip_targets(raw, settings.cidr_max_addresses)
-            return [parse_ioc(raw, definition.accepts)]
+            return engine.targets(definition, raw)
         except IoCError as exc:
             raise HTTPException(
                 status.HTTP_422_UNPROCESSABLE_CONTENT, exc.message.format(**exc.params)
@@ -238,24 +282,38 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
         definition = definition_or_404("lookup", function)
         return await _run("lookup", definition, body)
 
-    @app.post("/v1/scan/{function}", dependencies=[Auth])
-    async def run_scan(function: str, body: LookupInput) -> LookupOutput:
+    @app.post(
+        "/v1/scan/{function}",
+        dependencies=[Auth],
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+    async def start_scan(function: str, body: ScanInput) -> Job:
+        """Start a scan task and return its UUIDv4 at once (ADR-0011).
+
+        The indicator is validated here, so a bad URL is a 422 and a query at AMBER or higher
+        is a 403 before any task exists. The task then runs the lookup and, when nothing was
+        found, submits the indicator; it finishes when the submission is accepted.
+        """
         definition = definition_or_404("scan", function)
-        return await _run("scan", definition, body)
+        request = build_request("scan", definition.name, body.tlp)
+        checked = check_subscribers(body.subscribers)
+        try:
+            prepared = engine.prepare(request, body.value)
+        except LookupRefusedError as exc:
+            raise _refusal(exc) from exc
+        except IoCError as exc:
+            raise _invalid(exc) from exc
+        return services.runner.create_scan(definition, prepared.ioc, request.query_tlp, checked)
 
     async def _run(kind: LookupKind, definition: LookupDef, body: LookupInput) -> LookupOutput:
         request = build_request(kind, definition.name, body.tlp)
-        prepared = parse_targets(definition, body.value)
+        targets = parse_targets(definition, body.value)
         try:
-            results = await engine.run_targets(request, prepared)
+            results = await engine.run_targets(request, targets)
         except LookupRefusedError as exc:
-            raise HTTPException(
-                status.HTTP_403_FORBIDDEN, exc.message.format(**exc.params)
-            ) from exc
+            raise _refusal(exc) from exc
         except IoCError as exc:
-            raise HTTPException(
-                status.HTTP_422_UNPROCESSABLE_CONTENT, exc.message.format(**exc.params)
-            ) from exc
+            raise _invalid(exc) from exc
         return LookupOutput(
             lookup=definition.name, kind=kind, targets=len(results), results=results
         )
@@ -264,26 +322,22 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
 
     @app.post("/v1/tasks", dependencies=[Auth], status_code=status.HTTP_202_ACCEPTED)
     async def start_task(body: TaskInput) -> Job:
-        """Start a background job and return its UUIDv4 at once (FR-ENG-07)."""
-        unknown = services.publisher.unknown(body.subscribers)
-        if unknown:
-            raise HTTPException(
-                status.HTTP_422_UNPROCESSABLE_CONTENT,
-                f"unknown subscriber(s): {', '.join(unknown)}",
-            )
+        """Start a bulk task and return its UUIDv4 at once (FR-ENG-07)."""
+        checked = check_subscribers(body.subscribers)
         try:
             query_tlp = engine.query_tlp(body.tlp)
         except ValueError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
-        return services.runner.submit(body.text, query_tlp, body.subscribers)
+        return services.runner.create_task(body.text, query_tlp, checked)
 
     @app.get("/v1/tasks", dependencies=[Auth])
     async def list_tasks(state: Annotated[JobFilter, Query()] = "open") -> list[JobSummary]:
         """Every task still running by default; `?state=all` includes the finished ones."""
-        jobs = await services.tasks.list(_states(state))
+        jobs = await services.tasks.recent(_states(state))
         return [
             JobSummary(
                 id=job.id,
+                kind=job.kind,
                 state=job.state,
                 created_at=job.created_at,
                 started_at=job.started_at,

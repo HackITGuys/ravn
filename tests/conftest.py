@@ -51,7 +51,7 @@ def settings_factory(tmp_path: Path) -> Callable[..., Settings]:
         values: dict[str, Any] = {
             "data_dir": tmp_path / "data",
             "config_dir": tmp_path / "config",
-            "builtin_tasks_dir": REPO / "tasks",
+            "builtin_lookups_dir": REPO / "lookups",
         }
         values.update(overrides)
         return Settings(**values)

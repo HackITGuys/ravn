@@ -1,11 +1,11 @@
-# Only what the image build needs: pyproject.toml, uv.lock, README.md, LICENSE, src/, tasks/
+# Only what the image build needs: pyproject.toml, uv.lock, README.md, LICENSE, src/, lookups/
 *
 !pyproject.toml
 !uv.lock
 !README.md
 !LICENSE
 !src/
-!tasks/
+!lookups/
 **/__pycache__
 **/*.pyc
 **/*.mo

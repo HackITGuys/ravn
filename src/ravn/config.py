@@ -98,6 +98,24 @@ class Settings(BaseSettings):
     def _strip_slash(cls, value: str | None) -> str | None:
         return value.rstrip("/") + "/" if value else None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _blank_path_is_unset(cls, values: Any) -> Any:
+        """A blank path variable means unset: `Path("")` would otherwise arrive as the cwd.
+
+        `RAVN_LOOKUPS_DIR=` used to add the working directory as a lookup directory, which is
+        never what an empty variable is meant to say.
+        """
+        if not isinstance(values, dict):
+            return values
+        for name, field in cls.model_fields.items():
+            if type(None) not in get_args(field.annotation):
+                continue
+            value = values.get(name)
+            if isinstance(value, str) and not value.strip():
+                values[name] = None
+        return values
+
     @model_validator(mode="after")
     def _blank_is_unset(self) -> Settings:
         """A blank value means unset, the way a copied `.env` or `env.example` provides it.
@@ -114,6 +132,7 @@ class Settings(BaseSettings):
                     setattr(self, name, None)
             elif isinstance(value, str) and not value.strip():
                 setattr(self, name, None)
+
         return self
 
     # --- derived values

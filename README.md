@@ -1,23 +1,24 @@
 # Ravn
 
-**HackITGuys' threat-intelligence enrichment API.** Send Ravn an IP address, domain, URL, file hash, CVE or a block of text. It asks a set of OSINT and commercial intelligence sources in parallel and returns one combined answer over HTTP.
+**HackITGuys' threat-intelligence enrichment API.** Send Ravn an IP address (or a CIDR block or range), a domain, a URL, a file hash, a CVE or a Microsoft KB number. It asks a set of OSINT and commercial intelligence sources in parallel and returns one combined answer over HTTP. A block of text goes to a task instead: Ravn answers with an id and enriches every indicator in it in the background.
 
 > *Ravn* is Norwegian for raven. In Norse myth, Odin's ravens flew out over the world every day and came back to tell him what they had seen. Ravn does the same with indicators of compromise.
 
 **Status:** v0.1. Implemented:
 
-- the FastAPI service: eight lookup tasks over one HTTP API
+- the FastAPI service: five lookup functions and one scan, plus asynchronous tasks, over one HTTP API
+- an MCP endpoint on the same app, with one tool per lookup function, for assistants
 - the phase-1 sources
 - STIX/TAXII/MISP support and TLP management
 
-Ravn has one interface, the HTTP API. It has no chat bot, no CLI and no MCP server, and it writes its own text in English only ([ADR-0008](docs/adr/0008-remove-chat-interfaces.md)). Scope and API references are in [docs/project-description.md](docs/project-description.md). The image build runs in CI and has not been tested outside it yet.
+Ravn has one surface with two front ends: the HTTP API and an MCP endpoint ([ADR-0012](docs/adr/0012-mcp-streamable-http.md)). It has no chat bot and no CLI, and it writes its own text in English only ([ADR-0008](docs/adr/0008-remove-chat-interfaces.md)). Scope and API references are in [docs/project-description.md](docs/project-description.md). The image build runs in CI and has not been tested outside it yet.
 
 ---
 
 ## Why Ravn exists
 
 - **One API, many sources.** Analysts should not have to open twenty browser tabs to triage one indicator.
-- **One engine, many callers.** The same tasks answer scripts, playbooks and AI assistants over HTTP.
+- **One engine, many callers.** The same functions answer scripts, playbooks and AI assistants over HTTP.
 - **Built to outlive its tools.** Ravn is mostly developed with AI coding assistants. Those tools could become unavailable, restricted or embargoed one day. If that happens, the project must still be easy for humans to read, build, run and extend.
 
 ## Design principles
@@ -34,21 +35,25 @@ Ravn has one interface, the HTTP API. It has no chat bot, no CLI and no MCP serv
 3. **TLP and OPSEC aware.**
    - Every result carries a [Traffic Light Protocol](docs/architecture.md#9-traffic-light-protocol-tlp) label, so analysts know how far they may share it.
    - Sensitive queries are never sent to services that publish them.
-4. **Configuration over code.** Enrichment tasks are YAML files. Adding a task that combines existing sources needs no Python.
+4. **Configuration over code.** Lookup functions are YAML files. Adding a function that combines existing sources needs no Python.
 5. **Open source.** Ravn is MIT-licensed, and every library it depends on is open source or free to use ([ADR-0003](docs/adr/0003-sdk-policy.md)).
 
 ## Features (v1)
 
 - **One API:**
-  - `GET /v1/tasks` lists the tasks, their kind and what each one accepts.
-  - `GET /v1/tasks/{task}` returns one task's definition, as declared in its YAML file.
-  - `POST /v1/tasks/{task}` runs one task against one indicator.
-  - `POST /v1/extract` pulls every IoC out of a text (up to `RAVN_EXTRACT_MAX_IOCS`) and enriches each one.
+  - `GET /v1/lookups` lists the functions, their kind and what each one accepts.
+  - `GET /v1/lookup/{function}` returns one lookup function's definition, as declared in its YAML file. `GET /v1/scan/{function}` does the same for a scan.
+  - `POST /v1/lookup/{function}` answers one question about one indicator, synchronously.
+  - `POST /v1/scan/{function}` starts a scan task over the same lookup and may then submit the indicator for a new scan; it answers `202` with a UUIDv4 and the task appears in `GET /v1/tasks`.
+  - `POST /v1/tasks` takes a block of text, answers `202` with a UUIDv4 at once and enriches every indicator in it (up to `RAVN_TASK_MAX_IOCS`) in the background. Every task and every indicator inside it carries its own UUIDv4.
+  - `GET /v1/tasks?state=open|all|queued|running|finished|failed` lists tasks, `GET /v1/tasks/{id}` returns one with per-indicator state, and `GET /v1/tasks/{id}/events?after=&wait=` replays its event log.
   - `GET /v1/results/{id}/{fmt}` returns a stored result as STIX or MISP.
   - Bearer token on every `/v1` call ([ADR-0006](docs/adr/0006-open-access.md)).
 - **IoC handling:**
-  - Recognises and refangs IPv4/IPv6 addresses, domains, URLs, MD5/SHA1/SHA256/SHA512 hashes, email addresses, CVE IDs, ASNs, Bitcoin addresses and ATT&CK IDs.
+  - Recognises and refangs IPv4/IPv6 addresses, domains, URLs, MD5/SHA1/SHA256/SHA512 hashes, email addresses, CVE IDs, Microsoft KB numbers, ASNs, Bitcoin addresses and ATT&CK IDs.
   - Rejects private and reserved addresses.
+  - `/lookup/ip` also takes a CIDR block or an `a-b` range and expands it to at most `RAVN_CIDR_MAX_ADDRESSES` addresses (default 16).
+- **MCP, on the same app:** `/mcp` speaks MCP over Streamable HTTP behind the same bearer token, with one tool per lookup function (`lookup_ip`, `lookup_domain`, `lookup_url`, `lookup_hash`, `lookup_vulnerability`). A tool call runs the same engine and returns each source's raw payload ([ADR-0012](docs/adr/0012-mcp-streamable-http.md)).
 - **Enrichment:**
   - Sources are queried in parallel, each with its own timeout.
   - You get a summary verdict, one entry per source and links to the provider's own web UI.
@@ -58,7 +63,7 @@ Ravn has one interface, the HTTP API. It has no chat bot, no CLI and no MCP serv
   - TAXII 2.1 feed polling.
   - MISP search, import and export.
   - A local intel store that every lookup checks first.
-- **Open to the whole team:** the API token is the only gate. Anyone who holds it can run every task and read every result, TLP:RED included ([ADR-0006](docs/adr/0006-open-access.md)).
+- **Open to the whole team:** the API token is the only gate. Anyone who holds it can run every function, start every task and read every result, TLP:RED included ([ADR-0006](docs/adr/0006-open-access.md)).
 - **TLP management:** every result is labelled with its TLP, queries can be labelled for OPSEC, and exports carry TLP markings.
 - **Operations:**
   - RFC 5424 log levels 0–7, default NOTICE, with JSONL log files.
@@ -67,22 +72,22 @@ Ravn has one interface, the HTTP API. It has no chat bot, no CLI and no MCP serv
   - `/health` (open) returns status, version, uptime, database state and a TCP reachability check of every source endpoint (`RAVN_HEALTH_CHECK_INTERVAL`, default `5m`). It carries no provider configuration.
   - Optional Prometheus metrics on `/metrics`.
 
-## Tasks and endpoints
+## Functions and endpoints
 
-Every task is a YAML file in `tasks/`. There are eight, and each is a lookup.
+A lookup function is one YAML file in `lookups/`. A scan is a second file with `kind: scan`, and it shares its name with the lookup whose sources it uses. Five lookups and one scan ship today.
 
-| Task | Endpoint | What it answers |
+| Function | Endpoint | What it answers |
 |---|---|---|
-| `attack` | `POST /v1/tasks/attack` | MITRE ATT&CK technique, tactic, group or software |
-| `c99` | `POST /v1/tasks/c99` | c99.nl: subdomains, WHOIS, WAF, reverse IP, Tor, reputation and phone lookups |
-| `cve` | `POST /v1/tasks/cve` | CVSS, EPSS, KEV status and exploit intel for a CVE |
-| `domain` | `POST /v1/tasks/domain` | Reputation, scan reports and prior sightings for a domain |
-| `hash` | `POST /v1/tasks/hash` | Malware reports and YARA matches for a file hash |
-| `ip` | `POST /v1/tasks/ip` | Reputation, network owner, open services and abuse reports for an IP |
-| `misp` | `POST /v1/tasks/misp` | Search our MISP instance |
-| `url` | `POST /v1/tasks/url` | Reputation and existing scan reports for a URL |
+| `ip` | `POST /v1/lookup/ip` | Reputation, network owner, open services and abuse reports for an address, a CIDR block or a range |
+| `domain` | `POST /v1/lookup/domain` | Registration, subdomains, reputation and prior sightings for a domain |
+| `url` | `POST /v1/lookup/url` | Reputation and existing scan reports for a URL |
+| `hash` | `POST /v1/lookup/hash` | Malware reports and YARA matches for a file hash |
+| `vulnerability` | `POST /v1/lookup/vulnerability` | CVSS, EPSS, KEV status and exploit intel for a CVE, or a Microsoft KB number |
+| `url` (scan) | `POST /v1/scan/url` | The `url` lookup, then a new scan from urlscan.io and VirusTotal when no source has a report yet |
 
-The full catalogue, including the sources behind each task and how TLP applies, is in [docs/commands.md](docs/commands.md). The endpoints above run a task; `GET /v1/tasks/{task}` returns the same task's definition instead.
+The full catalogue, including the sources behind each function and how TLP applies, is in [docs/commands.md](docs/commands.md). `GET /v1/lookups` is how a client discovers the current names, and `GET /v1/lookup/{function}` returns the definition behind the table.
+
+A scan publishes the indicator to the vendor it asks, so it is refused with `403` for a query labelled TLP:AMBER or higher. `/lookup/url` never submits.
 
 ## Running Ravn
 
@@ -99,8 +104,8 @@ docker run -d --name ravn \
 ```
 
 - `/data` holds the SQLite cache, the intel store and log files.
-- `/config` holds `feeds.yaml` (TAXII/MISP feeds). An example is in [config/](config/).
-- Port 8080 serves the API and the health endpoints. All provider and feed traffic is outbound.
+- `/config` holds `feeds.yaml` (TAXII/MISP feeds) and `subscribers.yaml` (sinks a finished task may be published to). Examples are in [config/](config/).
+- Port 8080 serves the API, the health endpoints and the MCP endpoint at `/mcp`. All provider and feed traffic is outbound.
 
 To validate a configuration without starting anything:
 
@@ -108,7 +113,7 @@ To validate a configuration without starting anything:
 uv run ravn --check
 ```
 
-That checks the environment variables, the task files and `feeds.yaml`, then exits. CI runs the same command. `python -m ravn` is equivalent to `ravn`.
+That checks the environment variables, the lookup files, `subscribers.yaml` and `feeds.yaml`, then exits. CI runs the same command. `python -m ravn` is equivalent to `ravn`.
 
 ## Configuration
 
@@ -118,6 +123,8 @@ All settings are `RAVN_*` environment variables. Each one can also be supplied a
 |---|---|---|
 | `RAVN_API_TOKEN` | — | Bearer token for the API. Unset, every `/v1` call is refused |
 | `RAVN_<PROVIDER>_API_KEY` | — | Credentials for a source. A source without its credentials is disabled automatically |
+| `RAVN_TASK_MAX_IOCS` | `20` | Indicators one `POST /v1/tasks` handles; the rest are counted as skipped |
+| `RAVN_LOOKUP_TIMEOUT_SECONDS` | `15` | Overall timeout for one lookup pass. A function's own `timeout_seconds` overrides it |
 | `RAVN_LOG_LEVEL` | `NOTICE` | 0–7 or a name (`EMERGENCY` … `DEBUG`) |
 | `RAVN_LOG_FILE` | — | Path to a rotating JSONL log file |
 | `RAVN_METRICS_ENABLED` | `false` | Expose Prometheus `/metrics` |
@@ -130,6 +137,7 @@ The full reference, including the YAML schemas, is in [docs/configuration.md](do
 |---|---|
 | Language | Python 3.14, managed with **uv** (`uv.lock` committed) |
 | API / config | FastAPI · Pydantic + pydantic-settings · uvicorn |
+| MCP | the official `mcp` Python SDK (Streamable HTTP) |
 | HTTP / quotas | httpx · aiolimiter |
 | Threat-intel formats | stix2 · taxii2-client · MISP REST API (httpx) |
 | Quality | ruff · mypy (strict) · pytest · respx |
@@ -143,8 +151,8 @@ The full reference, including the YAML schemas, is in [docs/configuration.md](do
 | [docs/requirements.md](docs/requirements.md) | Numbered functional and non-functional requirements with acceptance criteria |
 | [docs/architecture.md](docs/architecture.md) | Components, data model, TLP, security model, logging |
 | [docs/providers.md](docs/providers.md) | Every intelligence source: capabilities, auth, cost, rate limits, TLP, phase |
-| [docs/commands.md](docs/commands.md) | Task catalogue and example output |
-| [docs/configuration.md](docs/configuration.md) | Environment variables, secrets, `feeds.yaml`, task files |
+| [docs/commands.md](docs/commands.md) | Lookup and scan catalogue, with example output |
+| [docs/configuration.md](docs/configuration.md) | Environment variables, secrets and the configuration files |
 | [docs/adr/](docs/adr/) | Architecture decision records |
 | [TODO.md](TODO.md) | Missing and planned work, in brief |
 | [CLAUDE.md](CLAUDE.md) | Conventions for contributors and AI assistants |
@@ -152,10 +160,10 @@ The full reference, including the YAML schemas, is in [docs/configuration.md](do
 ## Roadmap
 
 - **v1:**
-  - The REST API and the eight lookup tasks in [docs/commands.md](docs/commands.md), with the phase-1 sources from [providers.md](docs/providers.md).
+  - The REST API and the lookup and scan functions in [docs/commands.md](docs/commands.md), with the phase-1 sources from [providers.md](docs/providers.md).
   - STIX/TAXII/MISP support and TLP management.
 - **v1.x:**
-  - Phase-2 sources and submit tasks (URL scans, MISP/ThreatFox submissions).
+  - Phase-2 sources, and submissions beyond the URL scan (MISP and ThreatFox).
 
 Open and planned work, in brief, is tracked in [TODO.md](TODO.md).
 
@@ -169,7 +177,7 @@ Read [CLAUDE.md](CLAUDE.md) first: it is written for human contributors as much 
   - `test-engineer`: fixture-based tests
 - **Skills:**
   - `add-provider`: adds a new intelligence source end to end
-  - `add-task`: adds a new enrichment task
+  - `add-lookup`: adds a new lookup function, or the scan that shares its name
 
 None of these helpers are needed to work on the project. Every procedure they follow is also written down in the docs.
 

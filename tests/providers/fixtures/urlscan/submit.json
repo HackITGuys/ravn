@@ -1,0 +1,7 @@
+{
+  "_comment": "Synthesised from https://docs.urlscan.io/apis/urlscan-openapi/scanning (POST /api/v1/scan response), not recorded. Documentation values only: no key, no account, RFC 5737 addresses and example.com.",
+  "uuid": "1c4d5e6f-0000-4000-8000-000000000004",
+  "visibility": "private",
+  "url": "http://example.com/payload.exe",
+  "country": "nl"
+}
