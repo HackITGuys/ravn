@@ -15,7 +15,6 @@ from conftest import FakeRedis
 from ravn.__main__ import _check
 from ravn.adapters.api import create_app
 from ravn.config import Settings
-from ravn.core.cache import ReplyCache
 from ravn.core.jobs import JobState
 from ravn.core.lookups import LookupDef, LookupSet
 from ravn.core.models import Finding, IoC, IoCType, Verdict
@@ -84,8 +83,13 @@ class _StubProvider(BaseProvider):
 
 
 @pytest.fixture
-def services(settings_factory: Callable[..., Settings]) -> Services:
-    built = build_services(settings_factory(api_token=TOKEN), database=":memory:")
+def services(settings_factory: Callable[..., Settings], fake_redis: FakeRedis) -> Services:
+    # Redis is wired in so the reply cache and the task event log (ADR-0015) both work.
+    built = build_services(
+        settings_factory(api_token=TOKEN, redis_url="redis://localhost:6379/0"),
+        database=":memory:",
+        redis_client=fake_redis,
+    )
     built.engine.providers = {"abuseipdb": _StubProvider(built.settings, built.http)}
     return built
 
@@ -176,7 +180,7 @@ async def test_no_cache_bypasses_the_reply_cache(services: Services, fake_redis:
             return self.finding(ioc, verdict=Verdict.MALICIOUS, facts=[fact("Score", "99")])
 
     services.engine.providers = {"abuseipdb": _Counting(services.settings, services.http)}
-    services.engine.reply_cache = ReplyCache(fake_redis, prefix="ravn")
+    # services already has a reply cache over the shared fake_redis (see the fixture).
 
     def abuse_entry(response: httpx.Response) -> dict[str, Any]:
         (entry,) = [e for e in response.json()["entries"] if e["service"] == "abuseipdb"]

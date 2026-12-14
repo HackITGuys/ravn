@@ -76,35 +76,42 @@ class MISPProvider(BaseProvider):
             },
         )
         response.raise_for_status()
-        attributes: list[dict[str, Any]] = (response.json().get("response") or {}).get(
-            "Attribute"
-        ) or []
+        body: dict[str, Any] = response.json()
+        attributes: list[dict[str, Any]] = (body.get("response") or {}).get("Attribute") or []
         if not attributes:
-            return self.not_found(ioc)
+            return self.not_found(ioc, raw=body)
         return self._summarise(
             ioc,
             attributes,
             TLP.most_restrictive((self._attribute_tlp(a) for a in attributes), self.tlp),
+            raw=body,
         )
 
     async def run(
         self, ioc: IoC, params: Mapping[str, Any], *, use_cache: bool = True
     ) -> list[Finding]:
         combined = await self.run_lookup(ioc, params, use_cache=use_cache)
-        attributes = combined.raw.get("attributes")
+        # The finding stores the entire original response (ADR-0017); the TLP split reads
+        # the attribute list back out of it.
+        attributes = (combined.raw.get("response") or {}).get("Attribute")
         if combined.status != "ok" or not isinstance(attributes, list):
             return [combined]
         groups: dict[TLP, list[dict[str, Any]]] = defaultdict(list)
         for attribute in attributes:
             groups[self._attribute_tlp(attribute)].append(attribute)
-        findings = [self._summarise(ioc, group, tlp) for tlp, group in sorted(groups.items())]
+        findings = [
+            self._summarise(ioc, group, tlp, raw=combined.raw)
+            for tlp, group in sorted(groups.items())
+        ]
         return [f.model_copy(update={"cached": combined.cached}) for f in findings]
 
     def _attribute_tlp(self, attribute: Mapping[str, Any]) -> TLP:
         tags = [str(t.get("name", "")) for t in attribute.get("Tag") or [] if isinstance(t, dict)]
         return tlp_from_misp_tags(tags) or self.tlp
 
-    def _summarise(self, ioc: IoC, attributes: list[dict[str, Any]], tlp: TLP) -> Finding:
+    def _summarise(
+        self, ioc: IoC, attributes: list[dict[str, Any]], tlp: TLP, *, raw: dict[str, Any]
+    ) -> Finding:
         events: dict[str, str] = {}
         for attribute in attributes:
             event = attribute.get("Event") or {}
@@ -130,5 +137,5 @@ class MISPProvider(BaseProvider):
             ],
             tags=tags,
             links=[f"{base}events/view/{eid}" for eid in list(events)[:3] if eid.isdigit()],
-            raw={"attributes": attributes},
+            raw=raw,  # the entire original response
         )

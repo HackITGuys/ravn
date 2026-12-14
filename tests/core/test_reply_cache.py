@@ -143,6 +143,30 @@ async def test_reply_round_trip_and_expiry(reply_cache: ReplyCache, fake_redis: 
     assert reply_cache.hit_rate == pytest.approx(0.25)  # 1 hit, 3 misses
 
 
+async def test_a_reply_is_split_into_one_key_per_queried_provider(
+    reply_cache: ReplyCache, fake_redis: FakeRedis
+) -> None:
+    """ADR-0016: no giant blob — each provider that answered has its own key, and the
+    reply key is only the ordered manifest of those providers."""
+    key = reply_cache.reply_key("lookup", "ip", IP)
+    findings = [
+        _finding("alpha", IP),
+        _finding("alpha", IP, verdict=Verdict.SUSPICIOUS),  # one provider, two findings
+        _finding("beta", IP, verdict=Verdict.SUSPICIOUS),
+    ]
+    await reply_cache.set_reply(key, findings, timedelta(hours=1))
+
+    assert fake_redis.lists[key] == ["alpha", "beta"]  # lookup order is kept
+    assert set(fake_redis.store) == {
+        reply_cache.provider_key(key, "alpha"),
+        reply_cache.provider_key(key, "beta"),
+    }
+    alpha = await reply_cache.get_findings(reply_cache.provider_key(key, "alpha"))
+    assert alpha == [findings[0], findings[1]]
+    # A read resolves the manifest and merges the provider keys back into one reply.
+    assert await reply_cache.get_reply(key) == findings
+
+
 async def test_hash_index_points_at_the_reply(
     reply_cache: ReplyCache, fake_redis: FakeRedis
 ) -> None:
@@ -154,16 +178,21 @@ async def test_hash_index_points_at_the_reply(
     assert await reply_cache.indexed_replies(SHA256) == [finding]
     assert await reply_cache.indexed_replies(IP) == []  # only hashes have an index
 
-    # The index entry expires with the reply: members that outlive it simply miss.
-    fake_redis.expires[key] = 0
+    # The index points at the provider key; when it expires, the member simply misses.
+    provider_key = reply_cache.provider_key(key, "p")
+    assert fake_redis.sets[f"ravn:idx:md5:{MD5.value}"] == {provider_key}
+    fake_redis.expires[provider_key] = 0
     assert await reply_cache.indexed_replies(MD5) == []
 
 
 async def test_unreadable_entry_is_a_miss(reply_cache: ReplyCache, fake_redis: FakeRedis) -> None:
     key = reply_cache.reply_key("lookup", "ip", IP)
-    await fake_redis.set(key, "not json at all")
+    provider_key = reply_cache.provider_key(key, "p")
+    await fake_redis.rpush(key, "p")
+    await fake_redis.set(provider_key, "not json at all")
     assert await reply_cache.get_reply(key) is None
-    await fake_redis.set(key, '{"unexpected": true}')
+    assert await reply_cache.get_findings(provider_key) is None
+    await fake_redis.set(provider_key, '{"unexpected": true}')
     assert await reply_cache.get_reply(key) is None
 
 
@@ -200,6 +229,11 @@ async def test_a_second_lookup_is_served_from_the_reply_cache(
     key = ReplyCache(fake_redis).reply_key("lookup", "ip", IP)
     ttl = fake_redis.expires[key] - time.time()
     assert ttl == pytest.approx(72 * 3600, abs=5)  # a valid reply: RAVN_CACHE_TTL
+    # The reply is split: the manifest plus one key per provider, all with that TTL.
+    assert fake_redis.lists[key] == ["p"]
+    provider_key = ReplyCache(fake_redis).provider_key(key, "p")
+    assert provider_key in fake_redis.store
+    assert fake_redis.expires[provider_key] - time.time() == pytest.approx(72 * 3600, abs=5)
 
 
 async def test_a_failed_lookup_is_cached_for_much_less(
@@ -222,6 +256,9 @@ async def test_a_failed_lookup_is_cached_for_much_less(
     key = ReplyCache(fake_redis).reply_key("lookup", "ip", IP)
     ttl = fake_redis.expires[key] - time.time()
     assert ttl == pytest.approx(5 * 60, abs=5)  # much less than the 72 h of a valid reply
+    assert fake_redis.expires[ReplyCache(fake_redis).provider_key(key, "p")] - time.time() == (
+        pytest.approx(5 * 60, abs=5)
+    )
 
 
 async def test_no_cache_bypasses_read_and_write(
@@ -242,11 +279,12 @@ async def test_no_cache_bypasses_read_and_write(
     assert calls == ["8.8.8.8", "8.8.8.8"]
     assert again.findings[0].cached
 
-    # A bypass-only run writes nothing either.
+    # A bypass-only run writes nothing either: no manifest, no provider key.
     other = IoC(type=IoCType.IPV4, value="9.9.9.9", original="9.9.9.9")
     await engine.run(request("ip", use_cache=False), "9.9.9.9")
     key = ReplyCache(fake_redis).reply_key("lookup", "ip", other)
-    assert await fake_redis.get(key) is None
+    assert key not in fake_redis.lists
+    assert not any(name.startswith(key) for name in fake_redis.store)
 
 
 async def test_a_hash_lookup_is_answered_from_the_index(
@@ -274,7 +312,9 @@ async def test_a_hash_lookup_is_answered_from_the_index(
     assert by_hash.verdict is Verdict.MALICIOUS
 
     # The direct key of the hash lookup was never stored; the index served it.
-    assert await fake_redis.get(ReplyCache(fake_redis).reply_key("lookup", "hash", MD5)) is None
+    hash_key = ReplyCache(fake_redis).reply_key("lookup", "hash", MD5)
+    assert hash_key not in fake_redis.lists
+    assert not any(name.startswith(hash_key) for name in fake_redis.store)
 
 
 async def test_scans_are_never_reply_cached(
@@ -308,7 +348,9 @@ async def test_scans_are_never_reply_cached(
     await engine.run(scan_request, "https://example.com/mal.exe")
     # Both the lookup pass and the submit ran twice: nothing about a scan is cached.
     assert calls == [URL.value, "submit:" + URL.value, URL.value, "submit:" + URL.value]
-    assert fake_redis.store == {}  # no reply was cached
+    assert (
+        fake_redis.store == {} and fake_redis.lists == {} and fake_redis.sets == {}
+    )  # nothing cached
 
 
 async def test_without_redis_there_is_no_reply_cache(
@@ -321,4 +363,4 @@ async def test_without_redis_there_is_no_reply_cache(
     await engine.run(request("ip"), "8.8.8.8")
     await engine.run(request("ip"), "8.8.8.8")
     assert calls == ["8.8.8.8", "8.8.8.8"]
-    assert fake_redis.store == {}
+    assert fake_redis.store == {} and fake_redis.lists == {}

@@ -9,18 +9,18 @@ A task is not a lookup. Two endpoints create one:
   accepted; the vendor's own scan id and link are in the finding.
 
 Either way the caller gets a UUIDv4 back while the work runs. Progress is readable while it
-runs (`GET /v1/tasks/{id}`) and every step is appended to an event log
-(`GET /v1/tasks/{id}/events`), which is what a subscriber consumes.
+runs (`GET /v1/tasks/{id}`); the tasks themselves stay in SQLite, and every step is appended to
+the event log (`GET /v1/tasks/{id}/events`) — in Redis when `RAVN_REDIS_URL` is set, else in the
+SQLite `task_events` table as the fallback (ADR-0015). Subscribers consume that log.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 import uuid
 from collections.abc import Iterable, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -29,6 +29,7 @@ from pydantic import BaseModel, computed_field
 from ravn.config import Settings
 from ravn.core.db import Database
 from ravn.core.engine import Engine, LookupRefusedError
+from ravn.core.events import EventKind, EventLog, EventStore, SqliteEventLog, TaskEvent
 from ravn.core.ioc import IoCError, extract_iocs
 from ravn.core.lookups import LookupDef, LookupSet
 from ravn.core.models import HASH_TYPES, IoC, Request
@@ -37,6 +38,8 @@ from ravn.intel.tlp import TLP
 from ravn.logging import get_logger
 from ravn.metrics import JOB_RUNS
 from ravn.util import utcnow
+
+# `EventKind` and `TaskEvent` live in core/events.py; jobs.py imports them for its own use.
 
 log = get_logger(__name__)
 
@@ -118,21 +121,21 @@ class Job(BaseModel):
         return "scan" if self.kind is JobKind.SCAN else "lookup"
 
 
-EventKind = Literal["queued", "started", "target_started", "target_finished", "finished", "failed"]
-
-
-class TaskEvent(BaseModel):
-    seq: int
-    at: datetime
-    kind: EventKind
-    payload: dict[str, Any] = {}
-
-
 class TaskStore:
-    """Tasks and their event log, so both survive a restart."""
+    """Tasks in SQLite; their event log in Redis when it is configured, else in the
+    `task_events` table (ADR-0015): two backends, one active at a time."""
 
-    def __init__(self, db: Database, retention: timedelta, event_retention: timedelta) -> None:
+    def __init__(
+        self,
+        db: Database,
+        events: EventLog | None,
+        retention: timedelta,
+        event_retention: timedelta,
+    ) -> None:
         self._db = db
+        self._events: EventStore = events if events is not None else SqliteEventLog(db)
+        """The active event-log backend: Redis if configured, the SQLite fallback if not."""
+
         self._retention = retention
         self._event_retention = event_retention
 
@@ -163,44 +166,22 @@ class TaskStore:
         return [Job.model_validate_json(row["payload"]) for row in rows]
 
     async def append(self, task_id: str, kind: EventKind, payload: dict[str, Any]) -> TaskEvent:
-        def work(conn: Any) -> int:
-            row = conn.execute(
-                "SELECT COALESCE(MAX(seq), 0) FROM task_events WHERE task_id = ?", (task_id,)
-            ).fetchone()
-            seq = int(row[0]) + 1
-            conn.execute(
-                "INSERT INTO task_events (task_id, seq, at, kind, payload) VALUES (?, ?, ?, ?, ?)",
-                (task_id, seq, time.time(), kind, json.dumps(payload)),
-            )
-            return seq
-
-        seq = await self._db.run(work)
-        return TaskEvent(seq=seq, at=utcnow(), kind=kind, payload=payload)
+        """Append one event to the task's log: Redis when configured, else SQLite (ADR-0015)."""
+        return await self._events.append(task_id, kind, payload)
 
     async def events(self, task_id: str, after: int = 0, limit: int = 200) -> list[TaskEvent]:
-        rows = await self._db.fetchall(
-            "SELECT seq, at, kind, payload FROM task_events WHERE task_id = ? AND seq > ?"
-            " ORDER BY seq LIMIT ?",
-            (task_id, after, limit),
-        )
-        return [
-            TaskEvent(
-                seq=int(row["seq"]),
-                at=datetime.fromtimestamp(row["at"], UTC),
-                kind=row["kind"],
-                payload=json.loads(row["payload"]),
-            )
-            for row in rows
-        ]
+        return await self._events.read(task_id, after, limit)
 
     async def purge(self) -> None:
+        """Drop expired tasks from SQLite and their event logs from the active backend.
+
+        Redis event keys also expire on their own (every append refreshes the key's TTL);
+        the SQLite backend needs its rows deleted explicitly.
+        """
         task_cutoff = time.time() - self._retention.total_seconds()
         event_cutoff = time.time() - self._event_retention.total_seconds()
-        await self._db.execute(
-            "DELETE FROM task_events WHERE task_id IN"
-            " (SELECT id FROM tasks WHERE created_at < ?) OR at < ?",
-            (task_cutoff, event_cutoff),
-        )
+        rows = await self._db.fetchall("SELECT id FROM tasks WHERE created_at < ?", (task_cutoff,))
+        await self._events.purge((str(row["id"]) for row in rows), event_cutoff)
         await self._db.execute("DELETE FROM tasks WHERE created_at < ?", (task_cutoff,))
 
 

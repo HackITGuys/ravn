@@ -1,11 +1,13 @@
 """Caches (FR-ENG-08, FR-ENG-14). Keys never include the user.
 
 - `Cache` is the per-provider TTL cache in SQLite: one finding per (provider, IoC, params).
-- `ReplyCache` is the persistent reply cache in Redis (ADR-0014): one whole reply — the set
-  of findings a lookup function produced for one indicator — per (kind, function, IoC).
-  Every hash a source reported in a stored reply (`related_hashes`) is added to an index
-  (`<prefix>:idx:<hash type>:<hash value>`), a Redis set of reply keys, so a hash that was
-  only ever *seen in* a reply can still be answered from the cache.
+- `ReplyCache` is the persistent reply cache in Redis (ADR-0014, split per provider by
+  ADR-0016): one key per provider that was queried, `<prefix>:reply:<kind>:<function>:<ioc
+  type>:<ioc value>:<provider>`, holding that provider's findings of the reply, plus the
+  reply key itself as a Redis list of those provider names in lookup order (the manifest a
+  read resolves). Every hash a source reported in a stored reply (`related_hashes`) is
+  added to an index (`<prefix>:idx:<hash type>:<hash value>`), a Redis set of provider
+  keys, so a hash that was only ever *seen in* a reply can still be answered from the cache.
 """
 
 from __future__ import annotations
@@ -67,13 +69,16 @@ def _text(value: Any) -> str:
 
 
 class ReplyCache:
-    """The persistent reply cache in Redis (ADR-0014, FR-ENG-14).
+    """The persistent reply cache in Redis (ADR-0014, FR-ENG-14), one key per provider
+    (ADR-0016).
 
-    One entry per (kind, function, IoC): the JSON list of findings the function produced,
-    with a Redis expiry as its TTL. Hash values found in a stored reply are added to the
-    index set of that hash, so `indexed_replies` can answer a hash lookup from replies that
-    merely mentioned the hash. A Redis outage degrades to cache misses, never to failed
-    lookups.
+    A reply — the findings one lookup function produced for one indicator — is stored as
+    one key per provider that was queried, `<reply key>:<provider>`, each with a Redis
+    expiry as its TTL. The reply key itself is a Redis list of those provider names in
+    lookup order, the manifest a read resolves, so no giant blob is read or written. Hash
+    values found in a stored reply are added to the index set of that hash, so
+    `indexed_replies` can answer a hash lookup from replies that merely mentioned the hash.
+    A Redis outage degrades to cache misses, never to failed lookups.
     """
 
     def __init__(self, client: Redis, *, prefix: str = "ravn") -> None:
@@ -83,14 +88,31 @@ class ReplyCache:
         self.misses = 0
 
     def reply_key(self, kind: str, function: str, ioc: IoC) -> str:
-        """The key one reply is cached under: the function and the IoC identifier."""
+        """The key one reply is cached under: the function and the IoC identifier.
+
+        The key itself is a Redis list of the provider names that were queried, in lookup
+        order; each provider's findings live under `provider_key(reply_key, provider)`.
+        """
         return f"{self._prefix}:reply:{kind}:{function}:{ioc.type}:{ioc.value}"
+
+    def provider_key(self, reply_key: str, provider: str) -> str:
+        """The key one provider's findings of a reply are cached under."""
+        return f"{reply_key}:{provider}"
 
     def _index_key(self, ioc: IoC) -> str:
         return f"{self._prefix}:idx:{ioc.type}:{ioc.value}"
 
-    async def get_reply(self, key: str) -> list[Finding] | None:
-        """The cached findings of one reply, or None on a miss or a cache outage."""
+    @staticmethod
+    def _parse(raw: Any) -> list[Finding] | None:
+        """One provider key's payload as findings; None when it is unreadable."""
+        try:
+            return [Finding.model_validate(item) for item in json.loads(_text(raw))]
+        except ValueError:
+            log.warning("reply cache entry is unreadable; treating it as a miss", exc_info=True)
+            return None
+
+    async def get_findings(self, key: str) -> list[Finding] | None:
+        """The cached findings of one provider key, or None on a miss or a cache outage."""
         try:
             raw = await self._redis.get(key)
         except Exception:
@@ -100,10 +122,43 @@ class ReplyCache:
         if raw is None:
             self.misses += 1
             return None
+        findings = self._parse(raw)
+        if findings is None:
+            self.misses += 1
+            return None
+        self.hits += 1
+        return findings
+
+    async def get_reply(self, key: str) -> list[Finding] | None:
+        """The whole cached reply: every queried provider's findings, or None on a miss.
+
+        The reply key's list names the providers, in lookup order; their keys are read in
+        one MGET. A reply whose manifest is gone, or whose provider keys have all expired,
+        is a miss.
+        """
         try:
-            findings = [Finding.model_validate(item) for item in json.loads(_text(raw))]
-        except ValueError:
-            log.warning("reply cache entry is unreadable; treating it as a miss", exc_info=True)
+            names = [_text(name) for name in await self._redis.lrange(key, 0, -1)]
+        except Exception:
+            log.warning("reply cache read failed; treating it as a miss", exc_info=True)
+            self.misses += 1
+            return None
+        if not names:
+            self.misses += 1
+            return None
+        try:
+            raws = await self._redis.mget([self.provider_key(key, name) for name in names])
+        except Exception:
+            log.warning("reply cache read failed; treating it as a miss", exc_info=True)
+            self.misses += 1
+            return None
+        findings: list[Finding] = []
+        for raw in raws:
+            if raw is None:
+                continue  # one provider key expired a moment earlier: the rest still count
+            parsed = self._parse(raw)
+            if parsed is not None:
+                findings.extend(parsed)
+        if not findings:
             self.misses += 1
             return None
         self.hits += 1
@@ -116,25 +171,34 @@ class ReplyCache:
         ttl: timedelta,
         index: Iterable[IoC] = (),
     ) -> None:
-        """Cache one reply for `ttl` and index every hash in `index` to this reply's key."""
+        """Cache one reply for `ttl`, one key per queried provider, and index every hash
+        in `index` to those provider keys."""
         seconds = int(ttl.total_seconds())
         if seconds <= 0:
             return
-        payload = json.dumps([finding.model_dump(mode="json") for finding in findings])
+        by_provider: dict[str, list[Finding]] = {}
+        for finding in findings:
+            by_provider.setdefault(finding.provider, []).append(finding)
+        provider_keys = [self.provider_key(key, provider) for provider in by_provider]
         try:
-            await self._redis.set(key, payload, ex=seconds)
+            await self._redis.delete(key)  # the manifest is rebuilt, never appended to
+            for provider, group in by_provider.items():
+                payload = json.dumps([finding.model_dump(mode="json") for finding in group])
+                await self._redis.set(self.provider_key(key, provider), payload, ex=seconds)
+                await self._redis.rpush(key, provider)
+            await self._redis.expire(key, seconds)
             for ioc in index:
                 index_key = self._index_key(ioc)
-                await self._redis.sadd(index_key, key)
+                await self._redis.sadd(index_key, *provider_keys)
                 await self._redis.expire(index_key, seconds)
         except Exception:
             log.warning("reply cache write failed; the reply is not cached", exc_info=True)
 
     async def indexed_replies(self, ioc: IoC) -> list[Finding]:
-        """Findings of every cached reply that mentioned this hash value.
+        """Findings of every cached provider key that a stored reply indexed under this hash.
 
-        Only hash indicators have an index. Expired reply keys simply miss; the merged list
-        keeps one finding per (provider, status, verdict, score).
+        Only hash indicators have an index. Expired provider keys simply miss; the merged
+        list keeps one finding per (provider, status, verdict, score).
         """
         if ioc.type not in HASH_TYPES:
             return []
@@ -150,7 +214,7 @@ class ReplyCache:
             if member in seen_keys:
                 continue
             seen_keys.add(member)
-            cached = await self.get_reply(member)
+            cached = await self.get_findings(member)
             if cached is None:
                 continue
             for finding in cached:

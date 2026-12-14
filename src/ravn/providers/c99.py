@@ -108,6 +108,14 @@ class _Payload:
     text: str
     body: str
 
+    @property
+    def raw(self) -> dict[str, Any]:
+        """The entire original response: the parsed JSON, or the whole body text.
+
+        Nothing is truncated here; the output trims the payload for callers (ADR-0017).
+        """
+        return self.data if self.data else {"body": self.body}
+
 
 class _C99(BaseProvider):
     """Shared key handling, error mapping and response reading."""
@@ -147,7 +155,7 @@ class _C99(BaseProvider):
             return _Payload(data=data, text="", body=text)
         meaning = _classify(text)
         if meaning is not None:
-            return self._problem(ioc, text, {"body": text[:500]})
+            return self._problem(ioc, text, {"body": text})
         return _Payload(data={}, text=text, body=text)
 
     def _problem(self, ioc: IoC, message: str, raw: dict[str, Any]) -> Finding:
@@ -187,12 +195,12 @@ class SubdomainProvider(_C99):
     def build(self, ioc: IoC, payload: _Payload) -> Finding:
         entries = self.entries(payload)
         if not entries:
-            return self.not_found(ioc, raw=payload.data)
+            return self.not_found(ioc, raw=payload.raw)
         return self.finding(
             ioc,
             facts=[fact("Subdomains", len(entries))],
             tags=entries,
-            raw=payload.data,
+            raw=payload.raw,
         )
 
 
@@ -231,7 +239,7 @@ class IPReputationProvider(_C99):
                 fact("Status", payload.data.get("status")),
             ],
             tags=listings,
-            raw=payload.data or {"body": payload.body[:1000]},
+            raw=payload.raw,
         )
 
 
@@ -255,11 +263,11 @@ class PhoneProvider(_C99):
                 for key, value in payload.data.items()
                 if key != "success" and isinstance(value, (str, int, float, bool))
             ]
-            return self.finding(ioc, facts=facts, raw=payload.data)
+            return self.finding(ioc, facts=facts, raw=payload.raw)
         facts = _pairs(payload.text.splitlines())
         if not facts:
-            return self.not_found(ioc, raw={"body": payload.body[:500]})
-        return self.finding(ioc, facts=facts, raw={"body": payload.body[:1000]})
+            return self.not_found(ioc, raw=payload.raw)
+        return self.finding(ioc, facts=facts, raw=payload.raw)
 
 
 class WAFProvider(_C99):
@@ -282,15 +290,14 @@ class WAFProvider(_C99):
                 ioc,
                 facts=[fact("Firewall", ", ".join(names[:5]))] if names else [],
                 tags=names,
-                raw=payload.data,
+                raw=payload.raw,
             )
         answer = " ".join(payload.text.split())[:200]
-        detected = answer and "no firewall" not in answer.lower()
         return self.finding(
             ioc,
             facts=[fact("Firewall", answer)],
             verdict=Verdict.UNKNOWN,
-            raw={"body": payload.body[:1000]} if detected else {},
+            raw=payload.raw,
         )
 
 
@@ -309,12 +316,12 @@ class HostToIPProvider(_C99):
     def build(self, ioc: IoC, payload: _Payload) -> Finding:
         entries = self.entries(payload)
         if not entries:
-            return self.not_found(ioc, raw={"body": payload.body[:500]})
+            return self.not_found(ioc, raw=payload.raw)
         return self.finding(
             ioc,
             facts=[fact("IP addresses", ", ".join(entries[:5]))],
             tags=entries,
-            raw=payload.data or {"body": payload.body[:1000]},
+            raw=payload.raw,
         )
 
 
@@ -334,12 +341,12 @@ class IPToDomainsProvider(_C99):
     def build(self, ioc: IoC, payload: _Payload) -> Finding:
         entries = self.entries(payload)
         if not entries:
-            return self.not_found(ioc, raw={"body": payload.body[:500]})
+            return self.not_found(ioc, raw=payload.raw)
         return self.finding(
             ioc,
             facts=[fact("Domains", len(entries))],
             tags=entries,
-            raw=payload.data or {"body": payload.body[:1000]},
+            raw=payload.raw,
         )
 
 
@@ -376,8 +383,8 @@ class WhoisProvider(_C99):
         if not payload.data:
             text_pairs = _pairs(payload.text.splitlines())
             if not text_pairs:
-                return self.not_found(ioc, raw={"body": payload.body[:500]})
-            return self.finding(ioc, facts=text_pairs, raw={"body": payload.body[:1000]})
+                return self.not_found(ioc, raw=payload.raw)
+            return self.finding(ioc, facts=text_pairs, raw=payload.raw)
         facts: list[Fact] = []
         for key, label in self._LABELS.items():
             if key in payload.data:
@@ -385,8 +392,8 @@ class WhoisProvider(_C99):
                 if values:
                     facts.append(fact(label, ", ".join(values)[:300]))
         if not facts:
-            return self.not_found(ioc, raw=payload.data)
-        return self.finding(ioc, facts=facts, raw=payload.data)
+            return self.not_found(ioc, raw=payload.raw)
+        return self.finding(ioc, facts=facts, raw=payload.raw)
 
 
 class TorCheckerProvider(_C99):
@@ -406,13 +413,13 @@ class TorCheckerProvider(_C99):
         if payload.data:
             answer = " ".join(_strings(payload.data)).lower()
         if not answer:
-            return self.not_found(ioc, raw={"body": payload.body[:200]})
+            return self.not_found(ioc, raw=payload.raw)
         is_tor = answer.startswith("yes") or " is a tor" in answer or answer == "true"
         return self.finding(
             ioc,
             verdict=Verdict.SUSPICIOUS if is_tor else Verdict.UNKNOWN,
             facts=[fact("Tor exit node", "yes" if is_tor else "no")],
-            raw=payload.data or {"body": payload.body[:500]},
+            raw=payload.raw,
         )
 
 

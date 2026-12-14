@@ -192,11 +192,16 @@ POST /v1/lookup/hash          {"value": "d41d8cd98f00b204e9800998ecf8427e", "no_
 ```
 
 Replies are otherwise cached in Redis when `RAVN_REDIS_URL` is set: one indicator (for
-example one MD5 hash) maps to its cached set of scans, valid replies for `RAVN_CACHE_TTL`
-(72 h by default), failed lookups for `RAVN_CACHE_ERROR_TTL` (5 m). Hash values a source
-reports inside a reply are indexed, so a hash that was only seen in a reply can be answered
-from the cache too. Entries served from the cache carry `cached: true`
-([ADR-0014](adr/0014-redis-reply-cache.md), FR-ENG-14).
+example one MD5 hash) maps to its cached set of scans, stored as **one key per queried
+provider** with the reply key as an ordered manifest of them, valid replies for
+`RAVN_CACHE_TTL` (72 h by default), failed lookups for `RAVN_CACHE_ERROR_TTL` (5 m). Hash
+values a source reports inside a reply are indexed, so a hash that was only seen in a reply
+can be answered from the cache too. Entries served from the cache carry `cached: true`
+([ADR-0014](adr/0014-redis-reply-cache.md), [ADR-0016](adr/0016-reply-cache-per-provider-keys.md), FR-ENG-14).
+
+The `data` field of every entry is the source's payload trimmed of bloat at the output
+boundary; the stored result and both caches keep the entire original response
+([ADR-0017](adr/0017-store-the-whole-response-trim-at-the-output.md)).
 
 ## MCP tools
 
@@ -335,7 +340,9 @@ interleave; an indicator no function accepts never starts, so it gets a `target_
 Pass `after` with the `next_seq` of the previous page to read only what is new, and `wait`
 (seconds, at most `RAVN_EVENT_WAIT_MAX_SECONDS`) to hold the request open until an event
 arrives or the wait expires. That is the subscriber's read side today; a WebSocket stream over
-the same log is on the TODO list.
+the same log is on the TODO list. The log lives in Redis — one list per task, so it survives a
+restart — when `RAVN_REDIS_URL` is set; otherwise it falls back to the SQLite `task_events`
+table ([ADR-0015](adr/0015-redis-event-log.md)).
 
 A finished scan is published the same way: `target_finished` carries the id of the result the
 scan produced, and `finished` closes the task.
@@ -361,7 +368,8 @@ GET /v1/results/{id}/misp
   `target_finished` event) needs no second shape to learn.
 - `stix` returns it as a STIX 2.1 bundle, `misp` as a MISP event.
 
-Results are kept for `RAVN_RESULT_RETENTION` (default 24 h), and so are tasks and their events.
+Results are kept for `RAVN_RESULT_RETENTION` (default 24 h), and so are tasks and their
+events (the event log's Redis keys carry the same retention as their TTL).
 There is no "latest result" route: the ID from the lookup result (in the `results` summaries,
 each `entry`'s `result_id`, or a task target's `result_id`) is the only handle. An unknown ID or
 format is a 404.

@@ -33,8 +33,9 @@ from starlette.routing import Route
 from ravn import __version__
 from ravn.adapters.mcp import MCP_PATH, build_mcp, create_endpoint
 from ravn.core.engine import LookupRefusedError
+from ravn.core.events import TaskEvent
 from ravn.core.ioc import IoCError
-from ravn.core.jobs import Job, JobKind, JobState, TaskEvent
+from ravn.core.jobs import Job, JobKind, JobState
 from ravn.core.lookups import LookupDef, LookupKind, ProviderRef
 from ravn.core.models import IoC
 from ravn.core.models import Request as RavnRequest

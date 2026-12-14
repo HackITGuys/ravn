@@ -34,7 +34,7 @@ GitHub Actions builds Ravn and pushes it to **`ghcr.io/hackitguys/ravn`** for `l
 
 | Path / port | Purpose |
 |---|---|
-| `/data` | **Writable volume.** Holds the SQLite database (provider cache, intel store, results) and log files. The persistent reply cache lives in Redis (`RAVN_REDIS_URL`), not here |
+| `/data` | **Writable volume.** Holds the SQLite database (provider cache, intel store, results, tasks) and log files. The persistent reply cache and the task event log live in Redis (`RAVN_REDIS_URL`), not here |
 | `/config` | `feeds.yaml` (mount read-only) |
 | `/run/secrets` | Docker secrets (optional, see below) |
 | `8080/tcp` | REST API, `/providers`, `/health`, `/healthz`, `/readyz`, `/metrics` (when enabled) |
@@ -78,7 +78,7 @@ Unknown `RAVN_*` variables are ignored, so an older deployment that still sets a
 | `RAVN_CIRCUIT_FAILURES` / `RAVN_CIRCUIT_COOLDOWN_SECONDS` | `5` / `60` | Circuit breaker threshold and cooldown |
 | `RAVN_HEALTH_CHECK_INTERVAL` | `5m` | How often the background reachability check probes every provider endpoint. `0` switches the check off ([architecture.md §14](architecture.md#14-health-provider-status-and-reachability)) |
 | `RAVN_HEALTH_PROBE_TIMEOUT_SECONDS` | `3` | How long one probe may take before the endpoint counts as unreachable |
-| `RAVN_REDIS_URL` | — | Connection for the persistent reply cache, e.g. `redis://localhost:6379/0` (`redis://` or `rediss://` only). Unset: no reply cache, only the per-provider SQLite cache ([ADR-0014](adr/0014-redis-reply-cache.md), FR-ENG-14) |
+| `RAVN_REDIS_URL` | — | Connection for Redis, e.g. `redis://localhost:6379/0` (`redis://` or `rediss://` only): one shared client serves the persistent reply cache ([ADR-0014](adr/0014-redis-reply-cache.md), [ADR-0016](adr/0016-reply-cache-per-provider-keys.md), FR-ENG-14) and the task event log ([ADR-0015](adr/0015-redis-event-log.md)). Unset: no reply cache — only the per-provider SQLite cache runs — and the event log falls back to the SQLite `task_events` table |
 | `RAVN_REDIS_KEY_PREFIX` | `ravn` | Prefix of every key Ravn writes to Redis |
 | `RAVN_CACHE_TTL` | `72h` | How long a valid reply is cached in Redis (FR-ENG-14) |
 | `RAVN_CACHE_ERROR_TTL` | `5m` | How long a failed lookup is cached in Redis: much less than a valid reply |

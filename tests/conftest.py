@@ -22,7 +22,7 @@ REPO = Path(__file__).resolve().parents[1]
 
 
 class FakeRedis:
-    """In-memory stand-in for `redis.asyncio.Redis`: the subset `ReplyCache` uses.
+    """In-memory stand-in for `redis.asyncio.Redis`: the subset `ReplyCache` and `EventLog` use.
 
     Honours `ex`/`expire` against the wall clock, so TTL behaviour is testable without a
     server. Set `fail` to simulate an outage.
@@ -31,6 +31,7 @@ class FakeRedis:
     def __init__(self) -> None:
         self.store: dict[str, str] = {}
         self.sets: dict[str, set[str]] = {}
+        self.lists: dict[str, list[str]] = {}
         self.expires: dict[str, float] = {}
         self.fail = False
 
@@ -45,6 +46,10 @@ class FakeRedis:
     async def get(self, name: str) -> str | None:
         self._check()
         return self.store.get(name) if self._alive(name) else None
+
+    async def mget(self, names: list[str]) -> list[str | None]:
+        self._check()
+        return [self.store.get(name) if self._alive(name) else None for name in names]
 
     async def set(self, name: str, value: str, ex: int | None = None) -> None:
         self._check()
@@ -63,9 +68,28 @@ class FakeRedis:
         self._check()
         return set(self.sets.get(name, set())) if self._alive(name) else set()
 
+    async def rpush(self, name: str, *values: str) -> int:
+        self._check()
+        self.lists.setdefault(name, []).extend(values)
+        return len(self.lists[name])
+
+    async def lrange(self, name: str, start: int, stop: int) -> list[str]:
+        self._check()
+        if not self._alive(name):
+            return []
+        items = self.lists.get(name, [])
+        count = len(items)
+        if start < 0:
+            start = max(0, count + start)
+        if stop < 0:
+            stop = count + stop
+        if stop < start:
+            return []
+        return items[start : stop + 1]
+
     async def expire(self, name: str, seconds: int) -> None:
         self._check()
-        if name in self.store or name in self.sets:
+        if name in self.store or name in self.sets or name in self.lists:
             self.expires[name] = time.time() + seconds
 
     async def delete(self, *names: str) -> None:
@@ -73,6 +97,7 @@ class FakeRedis:
         for name in names:
             self.store.pop(name, None)
             self.sets.pop(name, None)
+            self.lists.pop(name, None)
             self.expires.pop(name, None)
 
     async def ping(self) -> bool:
