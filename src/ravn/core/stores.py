@@ -6,7 +6,7 @@ import time
 from datetime import timedelta
 
 from ravn.core.db import Database
-from ravn.core.models import TaskResult
+from ravn.core.models import LookupResult
 
 
 class ResultStore:
@@ -14,20 +14,20 @@ class ResultStore:
         self._db = db
         self._retention = retention
 
-    async def save(self, result: TaskResult) -> None:
+    async def save(self, result: LookupResult) -> None:
         await self._db.execute(
             "INSERT OR REPLACE INTO results (id, created_at, payload) VALUES (?, ?, ?)",
             (result.id, time.time(), result.model_dump_json()),
         )
 
-    async def get(self, result_id: str) -> TaskResult | None:
+    async def get(self, result_id: str) -> LookupResult | None:
         """A result by ID. Everyone with the token may fetch any result (ADR-0006)."""
         row = await self._db.fetchone(
             "SELECT payload, created_at FROM results WHERE id = ?", (result_id,)
         )
         if row is None or self._expired(row["created_at"]):
             return None
-        return TaskResult.model_validate_json(row["payload"])
+        return LookupResult.model_validate_json(row["payload"])
 
     async def purge(self) -> None:
         cutoff = time.time() - self._retention.total_seconds()

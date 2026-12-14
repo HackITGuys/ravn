@@ -58,7 +58,11 @@ class LocalIntelProvider(_StoreProvider):
             return self.not_found(ioc)
         return self._summarise(ioc, matches)
 
-    async def run(self, ioc: IoC, params: Mapping[str, Any]) -> list[Finding]:
+    async def run(
+        self, ioc: IoC, params: Mapping[str, Any], *, use_cache: bool = True
+    ) -> list[Finding]:
+        # The local intel store is in-process and always fresh, so it ignores `use_cache`;
+        # the engine's reply cache still applies on top.
         if not self.is_configured():
             return [self.skipped(ioc, "not configured")]
         matches = await self._store().lookup(ioc)

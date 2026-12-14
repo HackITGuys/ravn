@@ -1,13 +1,13 @@
 # Ravn: project description
 
-- **Status:** current scope as of 2026-12-11. Decisions: [ADR-0007](adr/0007-api-first-scope.md), the API is the product; [ADR-0008](adr/0008-remove-chat-interfaces.md), the chat interfaces, the CLI, MCP and i18n are deleted and the provider set is pruned.
+- **Status:** current scope as of 2026-12-12. Decisions: [ADR-0007](adr/0007-api-first-scope.md), the API is the product; [ADR-0008](adr/0008-remove-chat-interfaces.md), the chat interfaces, the CLI and i18n are deleted and the provider set is pruned; [ADR-0012](adr/0012-mcp-streamable-http.md), MCP returns as a second adapter over the same engine.
 - **How to read this document:** it describes what Ravn does today. In §4, "In code" means the adapter exists and runs in the current tree; "No" means it is wanted and not built. This document is the authority on scope; where it and an older document disagree, this one wins.
 
 ## 1. What Ravn is
 
-Ravn is an HTTP API for indicator enrichment. A caller sends one indicator — an IP address, domain, URL, file hash, CVE ID, Microsoft KB number or phone number — and gets back one combined JSON answer: what each configured intelligence service knows about it, a verdict, and the Traffic Light Protocol (TLP) label that says how far the answer may be shared.
+Ravn is an HTTP API for indicator enrichment. A caller sends one indicator — an IP address, a CIDR block or range, a domain, a URL, a file hash, a CVE ID or a Microsoft KB number — and gets back one combined JSON answer: what each configured intelligence service knows about it, a verdict, and the Traffic Light Protocol (TLP) label that says how far the answer may be shared. A caller with a block of text sends it to an asynchronous task instead and polls for the answer.
 
-The API is the only surface. There is one process, one endpoint set and one entrypoint (`ravn`, or `ravn --check` to validate configuration), and everything else that used to exist to present an answer — the chat bot, the CLI, the MCP stub, the translation catalogs — has been deleted (§2).
+There is one process and one entrypoint (`ravn`, or `ravn --check` to validate configuration). Programs call the REST API; assistants call the MCP endpoint at `/mcp` on the same app, which answers the same questions with the same engine (ADR-0012). Everything else that used to exist to present an answer — the chat bot, the CLI, the translation catalogs — has been deleted (§2).
 
 **Who it is for:** HackITGuys analysts, scripts and SOAR playbooks, and AI assistants that need one answer instead of ten browser tabs. They need it to be predictable (stable schema, documented error behaviour) and safe (no indicator leaves Ravn for a service that is not configured to receive it).
 
@@ -18,63 +18,67 @@ The API is the only surface. There is one process, one endpoint set and one entr
 **In scope now**
 
 1. One FastAPI application serving `/v1`, with OpenAPI at `/openapi.json`.
-2. Task-based endpoints: one task per indicator type, defined in YAML, combining the sources in §4.
-3. Bulk extraction: pull every indicator out of a block of text and enrich each one.
+2. Lookup endpoints: one lookup function per indicator type, defined in YAML, combining the sources in §4. A scan is a second function with the same name, which runs that lookup first and only then submits the indicator for a new scan.
+3. Asynchronous tasks: a block of text becomes one background task with a UUIDv4, a document to poll and an append-only event log, and can be published to configured subscribers. A scan is a task too, so a caller that started one waits on the same list and the same event log.
 4. Parallel fan-out with a timeout per source; a failing source degrades the answer, never the request.
 5. Caching, per-source rate limiting, a circuit breaker, and partial-result reporting.
 6. One normalised response schema: findings per source, verdict, TLP, and links back to the vendor's own UI.
 7. Machine-readable output only: no rendering, no chat formatting, and vendor data is never translated.
+8. MCP over Streamable HTTP at `/mcp`, behind the same token, with one tool per lookup function. A tool call runs the engine and returns the standard IOC response — the same shape as the REST lookup and the stored-result retrieval; scans and tasks are not tools (ADR-0012, ADR-0013).
 
 **Removed (ADR-0008)**
 
-- The Discord bot, the CLI, the text renderers, the MCP stub and the gettext catalogs, with their dependencies (`discord.py`, `click`, `babel`) and their settings. Nothing is paused: a removed interface has no code path and no configuration key.
+- The Discord bot, the CLI, the text renderers, the MCP stub and the gettext catalogs, with their dependencies (`discord.py`, `click`, `babel`) and their settings. (No MCP code existed; the adapter in scope item 8 is new, ADR-0012.) Nothing is paused: a removed interface has no code path and no configuration key.
 - Chat adapters beyond Discord (Slack, Mattermost, Teams) were never built and are no longer planned.
 - The providers that were not on the agreed list: GreyNoise, RDAP, crt.sh, CIRCL hashlookup, and the Tor exit and cloud provider range datasets.
 
 **Kept deliberately**
 
-- The intel store, STIX 2.1 import and export, TAXII 2.1 polling, MISP over REST and `config/feeds.yaml`. They are how a lookup answers from what the team already knows, and how ATT&CK reaches the `attack` task. Feed ingest is maintained but not being extended.
+- The intel store, STIX 2.1 import and export, TAXII 2.1 polling, MISP over REST and `config/feeds.yaml`. They are how a lookup answers from what the team already knows, and how ATT&CK is kept in the store. Feed ingest is maintained but not being extended.
 
 **Non-goals**
 
 - No LLM at runtime. The API is deterministic.
 - Ravn never fetches a caller-supplied URL itself. A provider may only call its own allow-listed base URLs (NFR-SEC-02).
-- Not a scanner. No port scanning, no active probing, no submissions to third parties unless an explicit submit task says so.
+- Not a scanner. No port scanning, no active probing, no submissions to third parties unless a scan function says so. One scan ships: `POST /v1/scan/url`, which publishes the URL to urlscan.io and VirusTotal.
 - No access control beyond one bearer token ([ADR-0006](adr/0006-open-access.md)). No per-user quotas, no TLP ceiling on output.
 
 ## 3. How one request is answered
 
 ```
 client
-  → POST /v1/tasks/{task}   (bearer token)
-  → engine                 picks the task file, validates the indicator, refangs it
-  → providers in parallel  each: cache → rate limiter → SDK or httpx → Finding
-  → verdict + TLP          worst-case roll-up over the findings that have data
-  → TaskResult JSON        every finding, plus a reason for each source that failed
+  → POST /v1/lookup/{function}   (bearer token; /v1/scan/{function} for a scan)
+  → engine                       picks the function, validates the indicator, refangs it
+  → providers in parallel        each: cache → rate limiter → SDK or httpx → Finding
+  → verdict + TLP                worst-case roll-up over the findings that have data
+  → LookupResult envelope        {lookup, kind, targets, results[]}: every finding, plus a
+                                 reason for each source that failed
 ```
+
+A task is the same flow repeated in the background. `POST /v1/tasks` plans one lookup per indicator it can recognise, answers `202` with the task id, and appends every step to the task's event log.
 
 The pieces that make that predictable:
 
 | Concern | Behaviour |
 |---|---|
-| Task definitions | YAML in `tasks/`. A task names its providers and the indicator types it accepts. Adding a task that combines existing sources needs no Python |
+| Lookup definitions | YAML in `lookups/`. A function names its providers and the indicator types it accepts. Adding a function that combines existing sources needs no Python |
 | Failure isolation | A source that returns 401/403, 404, 429, 5xx, a timeout or malformed JSON becomes a `Finding` carrying its error. The request still answers 200 |
-| Caching | Each provider declares a TTL (15 min–24 h depending on how fast the source's data changes). Cache keys never contain a caller identity |
+| Caching | Each provider declares a TTL (15 min–24 h depending on how fast the source's data changes), cached in SQLite. Whole replies are cached persistently in Redis when `RAVN_REDIS_URL` is set: one indicator (e.g. one MD5 hash) maps to its cached set of scans for 72 h, failed lookups for 5 m, and hashes seen in a reply are indexed to it. Cache keys never contain a caller identity |
 | Rate limits | One limiter per provider, set to the vendor's documented quota. `Retry-After` is honoured on 429. Five consecutive failures open a circuit for 60 s |
 | Credentials | A provider without its credential is disabled, never called, and reported as "not configured: set RAVN_<NAME>" rather than as an error. Sources that answer without a key (urlscan search, NVD, EPSS, CISA KEV, the local store) stay on at a lower quota |
 | Clients | The vendor's own SDK where one is official and cheap to import (VirusTotal, ipinfo, Shodan, OTX), a thin `httpx` client everywhere else. Both sit behind the same provider interface ([ADR-0003](adr/0003-sdk-policy.md)) |
 | Untrusted data | Everything a source returns is treated as untrusted: escaped, length-limited, and never used to build a URL Ravn fetches |
-| OPSEC | The query TLP (default GREEN, `RAVN_DEFAULT_QUERY_TLP`) suppresses submit tasks and skips sources that would publish what they are asked |
+| OPSEC | The query TLP (default GREEN, `RAVN_DEFAULT_QUERY_TLP`) refuses a scan at AMBER or higher and skips sources that would publish what they are asked |
 
 ## 4. Services
 
-Thirteen vendors, twenty-five API surfaces. "In code" means the adapter exists in `src/ravn/providers/` today; a credential for a row marked *No* is read and then ignored, because no provider consumes it yet. A provider whose credential is absent is disabled rather than failing, unless it declares a free tier ([configuration.md](configuration.md#credentials)).
+Fourteen vendors; a vendor may offer more than one API surface. "In code" means the adapter exists in `src/ravn/providers/` today; a credential for a row marked *No* is read and then ignored, because no provider consumes it yet. A provider whose credential is absent is disabled rather than failing, unless it declares a free tier ([configuration.md](configuration.md#credentials)).
 
 ### Reputation and network context
 
 | Service | What Ravn asks it | Endpoint base | Public API documentation | Credential | In code |
 |---|---|---|---|---|---|
-| VirusTotal | File, URL, domain and IP reports | `https://www.virustotal.com/api/v3/` | [docs.virustotal.com/reference/overview](https://docs.virustotal.com/reference/overview) | `RAVN_VIRUSTOTAL_API_KEY` | Yes |
+| VirusTotal | File, URL, domain and IP reports; submitting a URL, and a file when `RAVN_VIRUSTOTAL_ALLOW_UPLOAD=true` | `https://www.virustotal.com/api/v3/` | [docs.virustotal.com/reference/overview](https://docs.virustotal.com/reference/overview) | `RAVN_VIRUSTOTAL_API_KEY` | Yes (lookup and submit) |
 | AbuseIPDB | Abuse confidence score and report history for an IP | `https://api.abuseipdb.com/api/v2/` | [docs.abuseipdb.com](https://docs.abuseipdb.com/) | `RAVN_ABUSEIPDB_API_KEY` | Yes |
 | Criminal IP | IP and domain risk score, open ports, vulnerabilities | `https://api.criminalip.io/v1/` | [criminalip.io/developer/api](https://www.criminalip.io/developer/api) | `RAVN_CRIMINALIP_API_KEY` | No |
 | IPinfo | Geolocation, ASN, organisation; privacy flags on the paid tier | `https://api.ipinfo.io/lite/` | [ipinfo.io/developers/lite-api](https://ipinfo.io/developers/lite-api) · [max-api](https://ipinfo.io/developers/max-api) | `RAVN_IPINFO_TOKEN` | Yes (lite) |
@@ -85,7 +89,8 @@ Thirteen vendors, twenty-five API surfaces. "In code" means the adapter exists i
 
 | Service | What Ravn asks it | Endpoint base | Public API documentation | Credential | In code |
 |---|---|---|---|---|---|
-| urlscan.io | Existing scans and results for a URL, domain or IP | `https://urlscan.io/api/v1/` | [docs.urlscan.io/apis/urlscan-openapi](https://docs.urlscan.io/apis/urlscan-openapi/) | `RAVN_URLSCAN_API_KEY` (search works without) | Yes (search) |
+| urlscan.io | Existing scans and results for a URL, domain or IP; a new private scan of a URL when the `url` scan asks for one | `https://urlscan.io/api/v1/` | [docs.urlscan.io/apis/urlscan-openapi](https://docs.urlscan.io/apis/urlscan-openapi/) | `RAVN_URLSCAN_API_KEY` (search works without; a scan needs the key) | Yes (lookup and submit) |
+| urlquery.net | The analysis report urlquery already made for a URL. Reports only: Ravn never submits here | `https://api.urlquery.net/public/v2/` | [docs.urlquery.net/docs/api/reports](https://docs.urlquery.net/docs/api/reports) | `RAVN_URLQUERY_API_KEY` | Yes (lookup) |
 
 ### Files and malware
 
@@ -101,7 +106,9 @@ One abuse.ch Auth-Key covers all five endpoints. It is free, sent as the `Auth-K
 
 ### c99.nl
 
-One key (`RAVN_C99_API_KEY`), passed as the `key` query parameter. **Every call spends a credit**, so these eight APIs are their own `c99` task instead of being added to `ip`, `domain` and `url`: a routine lookup does not quietly cost money. Each provider answers only the indicator types it supports, so the task returns three rows for a domain, four for an IP, one for a URL and one for a phone number.
+One key (`RAVN_C99_API_KEY`), passed as the `key` query parameter. **Every call spends a credit.** c99 is not a function of its own: each API is a source of the `ip` or `domain` function, so an `ip` or `domain` lookup costs credits whenever the key is set, and a task spends one credit per c99 source per address it finds. Six of the eight are listed by a shipped function: `c99_subdomains`, `c99_whois` and `c99_host2ip` by `domain`, and `c99_ip_reputation`, `c99_ip2domains` and `c99_tor` by `ip`. The WAF detector (`c99_waf`, a URL source) and the phone lookup (`c99_phone`) can still be disabled with `RAVN_PROVIDERS_DISABLED`, and no shipped function lists them, so they are never called.
+
+An operator who does not want to spend credits should switch the c99 providers off: `RAVN_PROVIDERS_DISABLED=c99_subdomains,c99_whois,c99_host2ip,c99_ip_reputation,c99_ip2domains,c99_tor,c99_waf,c99_phone`.
 
 | Service | What Ravn asks it | Endpoint | Public API documentation | Credential | In code |
 |---|---|---|---|---|---|
@@ -133,7 +140,7 @@ Endpoint names and query parameters are verified against the live service; the *
 
 ### Already wired, not on the requested list
 
-Still contributing to the `cve` task: FIRST EPSS and CISA KEV, which supply exploitation context. Still contributing everywhere: MISP, the local intel store and MITRE ATT&CK. GreyNoise, RDAP, crt.sh, CIRCL hashlookup and the Tor/cloud datasets were removed by [ADR-0008](adr/0008-remove-chat-interfaces.md); the reasons are in the removed-sources table in [providers.md](providers.md).
+Still contributing to the `vulnerability` function: FIRST EPSS and CISA KEV, which supply exploitation context. Still contributing to every function: MISP and the local intel store. MITRE ATT&CK is a feed with `purpose: attack`, not a function: the objects are stored, and no `/v1` endpoint answers an ATT&CK ID today. GreyNoise, RDAP, crt.sh, CIRCL hashlookup and the Tor/cloud datasets were removed by [ADR-0008](adr/0008-remove-chat-interfaces.md); the reasons are in the removed-sources table in [providers.md](providers.md).
 
 ## 5. Microsoft CVE and KB lookups
 
@@ -195,79 +202,155 @@ The list gives IDs such as `2024-Feb` and each one's `CvrfUrl`. Use this when yo
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/tasks` | The task catalogue: name, kind, description, accepted indicator types |
-| POST | `/v1/tasks/{task}` | Run one task on one indicator |
-| POST | `/v1/extract` | Pull every indicator out of a text block and enrich each |
-| GET | `/v1/results/{id}/{fmt}` | Export a stored result as `stix` or `misp` |
+| GET | `/v1/lookups` | The function catalogue: name, kind, description, accepted indicator types |
+| GET | `/v1/lookup/{function}` | One lookup function's definition: accepted indicator types, timeout, verdict strategy and its sources with their parameters |
+| GET | `/v1/scan/{function}` | The same for a scan, which lists the sources that may submit |
+| POST | `/v1/lookup/{function}` | Answer one question about one indicator |
+| POST | `/v1/scan/{function}` | Start a task that answers it and then submits the indicator for a new scan when no source had a report. Answers `202` with the task's UUIDv4 |
+| POST | `/v1/tasks` | Start a task over a block of text. Answers `202` with the task's UUIDv4 |
+| GET | `/v1/tasks` | List tasks. `?state=open` (the default) is queued and running; `all` adds finished and failed, and a single state narrows it |
+| GET | `/v1/tasks/{id}` | One task: its state, and per indicator its state, lookup and the id of the result it produced |
+| GET | `/v1/tasks/{id}/events` | Replay the event log from `?after=` and wait up to `?wait=` seconds for a new event |
+| GET | `/providers` | The provider inventory: state, reason, indicator types, TLP, rate limits, daily quota left, circuit breaker and last call (bearer token) |
+| GET | `/health` | Program status and a lean reachability summary per provider endpoint (last check, status, round trip). No provider configuration |
+| GET | `/v1/results/{id}/{fmt}` | Retrieve a stored result: `json` as the standard IOC response (ADR-0013), `stix` or `misp` as an export |
 | GET | `/healthz`, `/readyz` | Liveness; readiness also checks the database |
 | GET | `/metrics` | Prometheus, when `RAVN_METRICS_ENABLED=true` |
 | GET | `/openapi.json` | The schema, generated from the FastAPI app |
 
-There are eight tasks, and this is exactly which tools each one asks:
+`POST /v1/tasks/{task}`, `GET /v1/tasks/{task}` and `POST /v1/extract` are gone, with no compatibility shim ([ADR-0009](adr/0009-endpoint-families.md)): a function is a `/v1/lookup` or `/v1/scan` endpoint, and bulk work is `POST /v1/tasks`. A client that needs the current function names reads `GET /v1/lookups`.
 
-| Task | Accepts | Sources (in task order) |
+Six functions ship today, and this is exactly which tools each one asks:
+
+| Function | Accepts | Sources (in lookup order) |
 |---|---|---|
-| `ip` | ipv4, ipv6 | `local_intel`, AbuseIPDB, IPinfo, Shodan, ThreatFox, URLhaus, OTX, MISP |
-| `domain` | domain | `local_intel`, URLhaus, ThreatFox, VirusTotal, urlscan.io, OTX, MISP |
-| `url` | url | `local_intel`, URLhaus, ThreatFox, VirusTotal, urlscan.io, OTX, MISP |
+| `ip` | ipv4, ipv6 | `local_intel`, AbuseIPDB, IPinfo, Shodan, ThreatFox, URLhaus, OTX, MISP, c99 IP Reputation, c99 IP to Domains, c99 Tor |
+| `domain` | domain | `local_intel`, URLhaus, ThreatFox, VirusTotal, urlscan.io, OTX, MISP, c99 Subdomain Finder, c99 WHOIS, c99 Host to IP |
+| `url` | url | `local_intel`, URLhaus, ThreatFox, VirusTotal, urlscan.io, urlquery.net, OTX, MISP |
 | `hash` | md5, sha1, sha256, sha512 | `local_intel`, VirusTotal, MalwareBazaar, YARAify, ThreatFox, OTX, MISP |
-| `cve` | cve | NVD, CISA KEV, VulnCheck, EPSS, OTX, MISP, `local_intel` |
-| `c99` | domain, ipv4, ipv6, url, phone | the eight c99.nl APIs above, filtered by indicator type |
-| `attack` | attack, text | ATT&CK knowledge base |
-| `misp` | ipv4, ipv6, domain, url, hashes, email, cve, asn, btc | MISP |
+| `vulnerability` | cve, kb | NVD, CISA KEV, VulnCheck, EPSS, OTX, MISP, `local_intel` |
+| `url` (scan) | url | Runs the `url` lookup above, then submits to urlscan.io and VirusTotal |
 
-The task files are in `tasks/`. Changing which tools a task asks, or adding a task that combines existing ones, is a YAML edit; the API and the engine stay as they are.
+The function files are in `lookups/`. Changing which tools a function asks, or adding a function that combines existing ones, is a YAML edit; the API and the engine stay as they are.
 
 ```sh
-curl -s https://ravn.example.internal/v1/tasks/ip \
-  -H "Authorization: Bearer $RAVN_API_TOKEN" \
-  -H "Content-Type: application/json" \
+curl -s https://ravn.example.internal/v1/lookup/ip\
+  -H "Authorization: Bearer $RAVN_API_TOKEN"\
+  -H "Content-Type: application/json"\
   -d '{"value": "8.8.8.8"}'
 ```
 
 ```json
 {
-  "id": "0f6c1f8e2b7a4d51",
-  "task": "ip",
-  "ioc": {"type": "ipv4", "value": "8.8.8.8", "original": "8.8.8.8"},
-  "verdict": "harmless",
-  "tlp": "CLEAR",
-  "findings": [
+  "lookup": "ip",
+  "kind": "lookup",
+  "targets": 1,
+  "results": [
     {
-      "provider": "abuseipdb",
-      "provider_name": "AbuseIPDB",
+      "id": "019bf2c4-6a1f-7c31-9a8e-2d51b0e7c4aa",
+      "ioc": {"type": "ipv4", "value": "8.8.8.8", "original": "8.8.8.8"},
+      "query_tlp": "green",
+      "verdict": "harmless",
+      "tlp": "clear",
+      "started_at": "2026-12-11T18:05:43Z",
+      "finished_at": "2026-12-11T18:05:45Z"
+    }
+  ],
+  "entries": [
+    {
+      "service": "abuseipdb",
+      "service_name": "AbuseIPDB",
+      "lookup": "ip",
+      "kind": "lookup",
+      "ioc": {"type": "ipv4", "value": "8.8.8.8", "original": "8.8.8.8"},
+      "result_id": "019bf2c4-6a1f-7c31-9a8e-2d51b0e7c4aa",
       "status": "ok",
       "verdict": "harmless",
       "score": 0,
       "facts": [{"label": "Abuse reports", "value": "0 in the last 90 days"}],
       "tags": [],
       "links": ["https://www.abuseipdb.com/check/8.8.8.8"],
-      "tlp": "CLEAR",
+      "tlp": "clear",
+      "data": {"ipAddress": "8.8.8.8", "abuseConfidenceScore": 0},
+      "error": null,
       "cached": false,
       "fetched_at": "2026-12-11T18:05:43Z"
     },
     {
-      "provider": "shodan",
-      "provider_name": "Shodan",
+      "service": "shodan",
+      "service_name": "Shodan",
+      "lookup": "ip",
+      "kind": "lookup",
+      "ioc": {"type": "ipv4", "value": "8.8.8.8", "original": "8.8.8.8"},
+      "result_id": "019bf2c4-6a1f-7c31-9a8e-2d51b0e7c4aa",
       "status": "error",
       "verdict": "unknown",
+      "score": null,
       "facts": [],
       "tags": [],
       "links": [],
-      "tlp": "CLEAR",
-      "error": "429 rate limited, retry after 30 s",
+      "tlp": "clear",
+      "data": {},
+      "error": {"code": 429, "type": "http", "message": "rate limited by the source"},
       "cached": false,
       "fetched_at": "2026-12-11T18:05:44Z"
     }
-  ],
-  "started_at": "2026-12-11T18:05:43Z",
-  "finished_at": "2026-12-11T18:05:45Z"
+  ]
 }
 ```
 
-`status` is one of `ok`, `not_found`, `error`, `timeout` or `skipped`. `raw` (the trimmed vendor payload) is present in the model but omitted above for brevity. `request` carries only `task` and `query_tlp`: there is no caller context to record ([ADR-0008](adr/0008-remove-chat-interfaces.md)).
+The envelope is the standard IOC response ([ADR-0013](adr/0013-standard-ioc-response.md)), the same shape whether one indicator or a hundred were looked up and the same shape MCP tools return: `results` carries one summary per indicator and says how many in `targets`; `entries` is the flat list with one object per (service, indicator). Every entry has the same fields. `status` is one of `ok`, `not_found`, `error`, `timeout` or `skipped`. On failure, `error` is the standard definition `{"code", "type", "message"}`: the HTTP status the source answered with (`null` when it never answered), the error `type`, and the caller-readable `message`. `data` is the trimmed vendor payload, untrusted. TLP labels are lower case in JSON (`clear`, `green`), and the display label is `TLP:CLEAR` and so on. `query_tlp` records the OPSEC label of the question: there is no caller context to record ([ADR-0008](adr/0008-remove-chat-interfaces.md)).
 
-Errors are HTTP-significant and shallow: `401` for a missing or wrong token, `403` when the query TLP forbids the task, `404` for an unknown task or result, `422` for an indicator that fails validation. Everything a source does wrong ends up inside `findings`, never as a 5xx.
+A task answers with an id instead of an answer:
+
+```sh
+curl -s -X POST https://ravn.example.internal/v1/tasks\
+  -H "Authorization: Bearer $RAVN_API_TOKEN"\
+  -H "Content-Type: application/json"\
+  -d '{"text": "8.8.8.8 example.com hxxps://example.com/login", "subscribers": ["siem"]}'
+```
+
+```json
+{
+  "id": "9f1d4b3e-58aa-4c07-9b1e-6f0c2d7a8e51",
+  "kind": "bulk",
+  "state": "queued",
+  "created_at": "2026-12-11T18:05:43Z",
+  "started_at": null,
+  "finished_at": null,
+  "query_tlp": "green",
+  "text": "8.8.8.8 example.com hxxps://example.com/login",
+  "targets": [
+    {"id": "0b7c2f18-93d4-4a6e-8f51-2c9d7e4b1a30", "value": "8.8.8.8", "ioc_type": "ipv4", "lookup": "ip", "state": "pending", "result_id": null, "error": null},
+    {"id": "5e2a91c7-4f0b-41d8-a37c-6b8e05d9f214", "value": "example.com", "ioc_type": "domain", "lookup": "domain", "state": "pending", "result_id": null, "error": null},
+    {"id": "d4f60b93-1c58-42e7-95aa-7e3b18c602df", "value": "https://example.com/login", "ioc_type": "url", "lookup": "url", "state": "pending", "result_id": null, "error": null}
+  ],
+  "skipped": 0,
+  "subscribers": ["siem"],
+  "error": null,
+  "counts": {"pending": 3, "running": 0, "finished": 0, "unsupported": 0, "failed": 0}
+}
+```
+
+An indicator that no function accepts is `unsupported` with its reason, and `skipped` counts the ones over `RAVN_TASK_MAX_IOCS`. The subscribers named there receive the finished task document once it reaches `finished` or `failed` ([configuration.md](configuration.md#subscribers)).
+
+`POST /v1/scan/{function}` answers `202` with a document of the same shape: `kind` is `scan`, `text` is empty, and there is exactly one target. The task finishes as soon as the vendor accepts the submission, and the submission's own scan id and link are in the finding, so nothing is polled afterwards:
+
+```json
+{
+  "id": "c1a7d5f2-8b34-4e69-90ac-3d72f4e85b16",
+  "kind": "scan",
+  "state": "queued",
+  "text": "",
+  "targets": [
+    {"id": "7f30ac62-5d1e-4b8f-a2c6-91e4d07b3c85", "value": "https://example.com/login", "ioc_type": "url", "lookup": "url", "state": "pending", "result_id": null, "error": null}
+  ]
+}
+```
+
+Task and target ids are UUIDv4s, and every event refers to a target by `target_id` ([ADR-0011](adr/0011-scans-are-tasks.md)). Nothing in a task is addressed by its position, so an event stays meaningful after the target list it indexes is reloaded.
+
+Errors are HTTP-significant and shallow: `401` for a missing or wrong token, `403` when the query TLP forbids a scan, `404` for an unknown function, task or result, `422` for an indicator that fails validation, a CIDR block or range over `RAVN_CIDR_MAX_ADDRESSES`, a subscriber name that is not configured, or a TLP that is not a label. Everything a source does wrong ends up inside `findings`, never as a 5xx.
 
 ## 7. Configuration
 
@@ -275,21 +358,26 @@ All settings are `RAVN_*` environment variables, each also readable from a Docke
 
 | Setting | Purpose |
 |---|---|
-| `RAVN_API_TOKEN` | Bearer token for every `/v1` call. Without it, the API refuses everything |
+| `RAVN_API_TOKEN` | Bearer token for every `/v1` call and for `/mcp`. Without it, both refuse everything |
 | `RAVN_<PROVIDER>_API_KEY` / `_TOKEN` | Per-source credential. A source without one is disabled |
 | `RAVN_ABUSECH_AUTH_KEY` | One key for all five abuse.ch endpoints |
 | `RAVN_C99_API_KEY` | The c99.nl key. Credit-metered: one credit per call |
 | `RAVN_PROVIDERS_DISABLED` | Comma-separated providers to switch off |
 | `RAVN_DEFAULT_QUERY_TLP` | OPSEC label for queries that do not set one (default `GREEN`) |
+| `RAVN_LOOKUPS_DIR` | Directory that adds to or overrides the built-in functions in `lookups/` |
+| `RAVN_TASK_MAX_IOCS` | Indicators one task handles (default 20) |
 | `RAVN_PROVIDER_TIMEOUT_SECONDS` | Per-source timeout (default 10) |
-| `RAVN_TASK_TIMEOUT_SECONDS` | Overall task timeout (default 15) |
+| `RAVN_LOOKUP_TIMEOUT_SECONDS` | Overall timeout for one lookup pass (default 15). A function's `timeout_seconds` overrides it |
+| `RAVN_CIDR_MAX_ADDRESSES` | Most addresses `/v1/lookup/ip` may expand a CIDR block or range to (default 16) |
+| `RAVN_EVENT_WAIT_MAX_SECONDS` | Longest `wait` the task event endpoint holds the request open (default 30) |
+| `RAVN_RESULT_RETENTION` | How long results, tasks and task events are kept (default 24h) |
 | `RAVN_CIRCUIT_FAILURES`, `RAVN_CIRCUIT_COOLDOWN_SECONDS` | Circuit breaker thresholds |
 | `RAVN_LOG_LEVEL`, `RAVN_LOG_FILE`, `RAVN_LOG_STDOUT_FORMAT` | RFC 5424 levels; JSONL file; `text` or `json` |
 | `RAVN_METRICS_ENABLED` | Expose `/metrics` |
 
 Microsoft needs no configuration: no key, so a new `microsoft` provider is enabled as soon as it exists.
 
-The settings that belonged to the removed interfaces (`RAVN_DISCORD_*`, `RAVN_MCP_ENABLED`, `RAVN_DEFAULT_LOCALE`, `RAVN_JOB_MAX_WAIT_SECONDS`, `RAVN_GREYNOISE_API_KEY`) no longer exist. An older deployment that still sets them starts normally: unknown `RAVN_*` variables are ignored.
+The settings that belonged to the removed interfaces (`RAVN_DISCORD_*`, `RAVN_MCP_ENABLED`, `RAVN_DEFAULT_LOCALE`, `RAVN_JOB_MAX_WAIT_SECONDS`, `RAVN_GREYNOISE_API_KEY`) no longer exist, and `RAVN_TASKS_DIR`, `RAVN_EXTRACT_MAX_IOCS` and `RAVN_TASK_TIMEOUT_SECONDS` were renamed by [ADR-0009](adr/0009-endpoint-families.md) and [ADR-0010](adr/0010-async-tasks-and-subscribers.md). An older deployment that still sets any of them starts normally: unknown `RAVN_*` variables are ignored, and a deployment that set `RAVN_TASKS_DIR` silently gets the built-in functions. `ravn --check` prints the functions and sources the configuration actually loaded.
 
 ## 8. What has to be built
 
@@ -297,18 +385,17 @@ The settings that belonged to the removed interfaces (`RAVN_DISCORD_*`, `RAVN_MC
 |---|---|
 | Have I Been Pwned provider | New adapter. Paid key; results are personal data, so TLP AMBER by default and off unless `RAVN_HIBP_API_KEY` is set |
 | Criminal IP provider | New adapter. The API has per-plan endpoint access, so degrade gracefully when an endpoint returns a plan error instead of a data error |
-| Microsoft MSRC provider | New adapter covering §5: CVE detail, affected products and KBs, and KB-number lookup. Shares the `cve` task with NVD, VulnCheck, CISA KEV and EPSS |
-| `kb` task | New task file with `accepts: [kb]`, which also needs a new `kb` indicator type in `core/ioc.py`. That makes a KB number a first-class indicator alongside a CVE |
+| Microsoft MSRC provider | New adapter covering §5: CVE detail, affected products and KBs, and KB-number lookup. Joins the `vulnerability` function alongside NVD, VulnCheck, CISA KEV and EPSS. The `kb` indicator type already exists and `vulnerability` already accepts it, so a KB number answers an empty result until this provider lands |
 | Verdict rules for Microsoft | `exploited: "Yes"` should raise the verdict to "Exploited in the wild" the same way CISA KEV does |
 
-Order: Microsoft first (no credential, highest value against the existing `cve` task), then HIBP, then Criminal IP.
+Order: Microsoft first (no credential, highest value against the existing `vulnerability` function), then HIBP, then Criminal IP.
 
 ## 9. Open questions
 
-1. **Per-source endpoints?** `GET /v1/virustotal/{indicator}` would be simpler for scripts that want one vendor, but it doubles the API surface and bypasses the combined verdict. The task endpoints are the current design.
+1. **Per-source endpoints?** `GET /v1/virustotal/{indicator}` would be simpler for scripts that want one vendor, but it doubles the API surface and bypasses the combined verdict. The function endpoints are the current design.
 2. **HIBP by default?** It answers questions about people. Opt-in behind its own credential, or available whenever the key is present?
-3. **Daily credit budgets.** Shodan, Criminal IP, VirusTotal and now the eight c99.nl APIs are metered; c99 charges per call. Should Ravn enforce a daily cap per provider, or leave that to the account holder?
-4. **Result retention.** Stored results expire after `RAVN_RESULT_RETENTION` (24 h). Does the API need to keep them longer for exports?
+3. **Daily credit budgets.** Shodan, Criminal IP, VirusTotal and the eight c99.nl APIs are metered; c99 charges per call, and the `ip` and `domain` functions now ask it. Should Ravn enforce a daily cap per provider, or leave that to the account holder?
+4. **Retention.** Stored results, tasks and task events all expire after `RAVN_RESULT_RETENTION` (24 h). Does the API need to keep results longer for exports, or tasks longer for audit?
 
 ## 10. Related documents
 
@@ -317,6 +404,6 @@ Order: Microsoft first (no credential, highest value against the existing `cve` 
 | [requirements.md](requirements.md) | Numbered requirements with IDs (FR-…, NFR-…). Still valid except where ADR-0007 pauses an interface |
 | [architecture.md](architecture.md) | Components, data model, TLP, security model, logging |
 | [providers.md](providers.md) | Every source in detail: capabilities, auth, cost, rate limits, TLP |
-| [configuration.md](configuration.md) | Environment variables, secrets, `feeds.yaml`, task files |
+| [configuration.md](configuration.md) | Environment variables, secrets, `feeds.yaml`, lookup files, `subscribers.yaml` |
 | [adr/0007](adr/0007-api-first-scope.md) | The decision that made the API the product |
 | [adr/0008](adr/0008-remove-chat-interfaces.md) | The decision that deleted the chat interfaces, CLI, MCP and i18n, and pruned the providers |

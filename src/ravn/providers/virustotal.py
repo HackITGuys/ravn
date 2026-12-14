@@ -1,23 +1,27 @@
 """VirusTotal: multi-engine verdicts for files, URLs, domains and IP addresses.
 
 API docs: https://docs.virustotal.com/reference
-Mode:     lookup. File upload (submit) is phase 2 and stays off unless
-          RAVN_VIRUSTOTAL_ALLOW_UPLOAD=true.
+Mode:     lookup, and submit (ask for a new analysis of a URL, or upload a sample when
+          RAVN_VIRUSTOTAL_ALLOW_UPLOAD=true). VirusTotal has no visibility setting: a
+          submitted URL is analysed and its report is public, and an uploaded file is shared
+          with the engines, which is why the upload is off unless an operator turns it on.
 Client:   vt-py, VirusTotal's official SDK (Apache-2.0). It is asynchronous, so it runs on
           the event loop; Ravn's rate limiter still gates every call.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, ClassVar
 from urllib.parse import quote
 
 import vt
 
-from ravn.core.models import Finding, IoC, IoCType, Verdict
+from ravn.core.models import ErrorType, Fact, Finding, IoC, IoCType, Verdict
 from ravn.core.ratelimit import RateLimit
 from ravn.intel.tlp import TLP
 from ravn.providers.base import BaseProvider, ProviderError, fact
@@ -34,6 +38,8 @@ _COLLECTIONS = {
     IoCType.IPV6: ("ip_addresses", "ip-address"),
     IoCType.URL: ("urls", "url"),
 }
+
+_FILE_TYPES = frozenset({IoCType.MD5, IoCType.SHA1, IoCType.SHA256})
 
 _UNAUTHENTICATED = frozenset(
     {"UnauthorizedError", "AuthenticationRequiredError", "WrongCredentialsError"}
@@ -65,6 +71,9 @@ class VirusTotalProvider(BaseProvider):
     rate_limit: ClassVar[RateLimit] = RateLimit(per_minute=4, per_day=500)  # public API
     cache_ttl: ClassVar[timedelta] = timedelta(hours=6)
     credential_attr: ClassVar[str] = "virustotal_api_key"
+    supports_submit: ClassVar[bool] = True
+    base_urls: ClassVar[tuple[str, ...]] = ("https://www.virustotal.com/api/v3/",)
+    """Only for the reachability check: the SDK owns the request path (ravn/health.py)."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -132,6 +141,81 @@ class VirusTotalProvider(BaseProvider):
             links=[f"{UI_URL}{ui}/{quote(object_id, safe='')}"],
             raw=data,
         )
+
+    async def submit(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
+        """Send this indicator to VirusTotal and return the analysis it queued.
+
+        A submitted URL is fetched and analysed by VirusTotal, and the resulting report is
+        public: the source has no per-submission visibility, so a submit belongs to the
+        query's TLP decision alone (the engine refuses submits at AMBER and above). Uploading
+        a file is a second, bigger disclosure, so it needs `RAVN_VIRUSTOTAL_ALLOW_UPLOAD=true`
+        and returns a skipped finding that names the setting when that flag is off.
+        """
+        if ioc.type is IoCType.URL:
+            return await self._submit_url(ioc)
+        if ioc.type in _FILE_TYPES:
+            return await self._submit_file(ioc, params)
+        return self.skipped(
+            ioc, "VirusTotal cannot submit this indicator type", type=ErrorType.UNSUPPORTED
+        )
+
+    async def _submit_url(self, ioc: IoC) -> Finding:
+        analysis: Any = await self._scan(self.sdk.scan_url_async, ioc.value)
+        data: dict[str, Any] = analysis.to_dict()
+        return self.finding(
+            ioc,
+            verdict=Verdict.UNKNOWN,  # a queued analysis says nothing about the URL yet
+            facts=_analysis_facts(data),
+            # The URL's GUI page is where the analysis this submission queued shows up.
+            links=[f"{UI_URL}url/{quote(url_id(ioc.value), safe='')}"],
+            raw=data,
+        )
+
+    async def _submit_file(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
+        if not self.settings.virustotal_allow_upload:
+            return self.skipped(
+                ioc, "file upload is off: set RAVN_VIRUSTOTAL_ALLOW_UPLOAD=true to send samples"
+            )
+        path = params.get("path")
+        # TODO: verify. `path` is Ravn's own name for the sample to upload; the parameter list
+        # of a submit lookup belongs to the lookup file schema (tasks/, docs/commands.md).
+        if not isinstance(path, str) or not path:
+            return self.skipped(
+                ioc,
+                "file upload needs the sample: no `path` was given",
+                type=ErrorType.UNSUPPORTED,
+            )
+        try:
+            sample = await asyncio.to_thread(Path(path).open, "rb")  # never block the loop
+        except OSError as exc:
+            raise ProviderError("could not read the sample to upload") from exc
+        with sample:
+            analysis: Any = await self._scan(self.sdk.scan_file_async, sample)
+        data: dict[str, Any] = analysis.to_dict()
+        return self.finding(
+            ioc,
+            verdict=Verdict.UNKNOWN,
+            facts=_analysis_facts(data),
+            links=[f"{UI_URL}file/{quote(ioc.value, safe='')}"],
+            raw=data,
+        )
+
+    async def _scan(self, call: Any, target: Any) -> Any:
+        """One SDK submission, with a VirusTotal error turned into a Ravn message."""
+        try:
+            return await self.sdk_await(call, target)
+        except vt.error.APIError as exc:
+            raise ProviderError(_message(exc.code)) from exc
+
+
+def _analysis_facts(data: Mapping[str, Any]) -> list[Fact]:
+    """The few fields an analysis object carries when the submission is accepted."""
+    attributes: Mapping[str, Any] = data.get("attributes") or {}
+    return [
+        fact("Analysis ID", data.get("id")),
+        fact("Status", attributes.get("status")),
+        fact("Queued", _date(attributes.get("date"))),
+    ]
 
 
 def _date(epoch: object) -> str | None:

@@ -67,6 +67,8 @@ class ShodanProvider(BaseProvider):
     cache_ttl: ClassVar[timedelta] = timedelta(hours=12)
 
     credential_attr: ClassVar[str] = "shodan_api_key"
+    base_urls: ClassVar[tuple[str, ...]] = ("https://api.shodan.io/",)
+    """Only for the reachability check: the SDK owns the request path (ravn/health.py)."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)

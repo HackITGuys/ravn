@@ -1,0 +1,18 @@
+# Endpoint: POST /v1/scan/url  {"value": "https://example.com/login"}
+# Schema: docs/configuration.md#lookup-files
+#
+# A scan runs the `url` lookup first and only submits when no source had a report, so a URL
+# that is already known costs nothing extra. Submitting publishes the URL to the vendor, so a
+# scan is refused for queries labelled TLP:AMBER or higher (ADR-0010, architecture §9).
+
+name: url
+kind: scan
+description: "Look a URL up, then scan it when no source has a report yet"
+accepts: [url]
+timeout_seconds: 60
+verdict:
+  strategy: worst
+
+submit:
+  - name: urlscan              # private scan by default (RAVN_URLSCAN_DEFAULT_VISIBILITY)
+  - name: virustotal

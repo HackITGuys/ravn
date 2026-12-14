@@ -11,14 +11,24 @@ import asyncio
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from datetime import timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any, ClassVar
 
 import httpx
 
 from ravn.config import Settings
 from ravn.core.cache import Cache
-from ravn.core.models import Fact, Finding, FindingStatus, IoC, IoCType, Verdict
+from ravn.core.models import (
+    ErrorInfo,
+    ErrorType,
+    Fact,
+    Finding,
+    FindingStatus,
+    IoC,
+    IoCType,
+    Verdict,
+)
 from ravn.core.ratelimit import CircuitBreaker, Limiter, QuotaExhaustedError, RateLimit
 from ravn.intel.store import IntelStore
 from ravn.intel.tlp import TLP
@@ -30,6 +40,19 @@ log = get_logger(__name__)
 
 MAX_TAGS = 20
 MAX_TAG_LENGTH = 64
+
+
+@dataclass(frozen=True)
+class LastCall:
+    """The outcome of the last call that actually reached the source.
+
+    Cache hits, skips and refusals do not update it, so `GET /providers` shows how the source
+    itself last behaved, not how the engine answered.
+    """
+
+    status: FindingStatus
+    duration_ms: int
+    at: datetime
 
 
 def _env_name(setting: str) -> str:
@@ -159,6 +182,8 @@ class BaseProvider(ABC):
             self.timeout_seconds or settings.provider_timeout_seconds
         )
         self.ttl = self._override("cache_ttl", parse_duration) or self.cache_ttl
+        self.last_call: LastCall | None = None
+        """The last real call to the source; see `LastCall`."""
 
     def _override[T](self, key: str, convert: Callable[[str], T]) -> T | None:
         raw = self.settings.provider_override(self.name, key)
@@ -242,45 +267,78 @@ class BaseProvider(ABC):
     def supports(self, ioc_type: IoCType) -> bool:
         return ioc_type in self.ioc_types
 
-    async def run(self, ioc: IoC, params: Mapping[str, Any]) -> list[Finding]:
+    async def run(
+        self, ioc: IoC, params: Mapping[str, Any], *, use_cache: bool = True
+    ) -> list[Finding]:
         """Findings for the engine. Most providers return one; some split by TLP."""
-        return [await self.run_lookup(ioc, params)]
+        return [await self.run_lookup(ioc, params, use_cache=use_cache)]
 
-    async def run_lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
+    async def run_submit(self, ioc: IoC, params: Mapping[str, Any]) -> list[Finding]:
+        """The engine's entry point for a scan pass.
+
+        Submitting changes something at the source, so nothing is cached and every call goes
+        out: two scans of the same URL are two scans (ADR-0010).
+        """
+        if not self.supports_submit:
+            return [
+                self.skipped(
+                    ioc, "this source cannot be asked for a new scan", type=ErrorType.UNSUPPORTED
+                )
+            ]
+        if not self.is_configured():
+            return [self.skipped(ioc, self.unconfigured_reason())]
+        if not self.circuit.allow():
+            return [self.error(ioc, "paused after repeated failures", type=ErrorType.CIRCUIT_OPEN)]
+        started = time.monotonic()
+        finding = await self._guarded(ioc, params, submit=True)
+        self._record_call(finding, started)
+        return [finding]
+
+    async def run_lookup(
+        self, ioc: IoC, params: Mapping[str, Any], *, use_cache: bool = True
+    ) -> Finding:
         if not self.is_configured():
             return self.skipped(ioc, self.unconfigured_reason())
-        key = Cache.key(self.name, ioc, params) if self.cache else None
+        key = Cache.key(self.name, ioc, params) if self.cache and use_cache else None
         if self.cache and key:
             cached = await self.cache.get(key)
             if cached is not None:
                 return cached.model_copy(update={"cached": True})
         if not self.circuit.allow():
-            return self.error(ioc, "paused after repeated failures")
+            return self.error(ioc, "paused after repeated failures", type=ErrorType.CIRCUIT_OPEN)
 
         started = time.monotonic()
         finding = await self._guarded(ioc, params)
+        self._record_call(finding, started)
+        if self.cache and key and finding.status in ("ok", "not_found"):
+            await self.cache.set(key, finding, self.ttl)
+        return finding
+
+    def _record_call(self, finding: Finding, started: float) -> None:
+        """Bookkeeping both passes share: last call, metric and log line."""
+        duration_ms = round((time.monotonic() - started) * 1000)
+        self.last_call = LastCall(status=finding.status, duration_ms=duration_ms, at=utcnow())
         PROVIDER_CALLS.labels(provider=self.name, status=finding.status).inc()
         log.info(
             "provider call",
             extra={
                 "provider": self.name,
                 "status": finding.status,
-                "duration_ms": round((time.monotonic() - started) * 1000),
+                "duration_ms": duration_ms,
             },
         )
-        if self.cache and key and finding.status in ("ok", "not_found"):
-            await self.cache.set(key, finding, self.ttl)
-        return finding
 
-    async def _guarded(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
+    async def _guarded(
+        self, ioc: IoC, params: Mapping[str, Any], *, submit: bool = False
+    ) -> Finding:
         try:
             async with asyncio.timeout(self.timeout):
-                finding = await self.lookup(ioc, params)
+                finding = await (self.submit(ioc, params) if submit else self.lookup(ioc, params))
         except TimeoutError, httpx.TimeoutException:
             self.circuit.record_failure()
             return self.timeout_finding(ioc)
         except QuotaExhaustedError:
-            return self.error(ioc, "daily quota used up")
+            return self.error(ioc, "daily quota used up", type=ErrorType.QUOTA)
         except httpx.HTTPStatusError as exc:
             self.circuit.record_failure()
             code = exc.response.status_code
@@ -290,32 +348,32 @@ class BaseProvider(ABC):
                 if code >= 500
                 else "unexpected response from the source"
             )
-            return self.error(ioc, message)
+            return self.error(ioc, message, type=ErrorType.HTTP, code=code)
         except UnsafeURLError as exc:
             log.error(
                 "blocked request outside the provider allowlist",
                 extra={"provider": self.name, "url": str(exc)},
             )
-            return self.error(ioc, "blocked an unsafe request")
+            return self.error(ioc, "blocked an unsafe request", type=ErrorType.UNSAFE_REQUEST)
         except ProviderError as exc:
             self.circuit.record_failure()
             log.warning(
                 "provider reported a failure",
                 extra={"provider": self.name, "reason": str(exc)},
             )
-            return self.error(ioc, str(exc))
+            return self.error(ioc, str(exc), type=ErrorType.PROVIDER)
         except httpx.HTTPError:
             self.circuit.record_failure()
-            return self.error(ioc, "could not reach the source")
+            return self.error(ioc, "could not reach the source", type=ErrorType.UNREACHABLE)
         except ValueError, KeyError, TypeError, IndexError:
             self.circuit.record_failure()
             log.warning(
                 "could not parse provider response", extra={"provider": self.name}, exc_info=True
             )
-            return self.error(ioc, "unexpected response from the source")
+            return self.error(ioc, "unexpected response from the source", type=ErrorType.PARSE)
         except Exception:
             log.exception("provider failed", extra={"provider": self.name})
-            return self.error(ioc, "internal error")
+            return self.error(ioc, "internal error", type=ErrorType.INTERNAL)
         self.circuit.record_success()
         return finding
 
@@ -353,15 +411,32 @@ class BaseProvider(ABC):
     def not_found(self, ioc: IoC, *, raw: Mapping[str, Any] | None = None) -> Finding:
         return self.finding(ioc, status="not_found", raw=raw)
 
-    def error(self, ioc: IoC, message: str) -> Finding:
-        return self.finding(ioc, status="error").model_copy(update={"error": message})
+    def error(
+        self,
+        ioc: IoC,
+        message: str,
+        *,
+        type: ErrorType = ErrorType.PROVIDER,
+        code: int | None = None,
+    ) -> Finding:
+        """An error finding with the standard error definition (ADR-0013)."""
 
-    def skipped(self, ioc: IoC, message: str) -> Finding:
-        return self.finding(ioc, status="skipped").model_copy(update={"error": message})
+        finding = self.finding(ioc, status="error")
+        return finding.model_copy(
+            update={"error": ErrorInfo(code=code, type=type, message=message)}
+        )
+
+    def skipped(
+        self, ioc: IoC, message: str, *, type: ErrorType = ErrorType.NOT_CONFIGURED
+    ) -> Finding:
+        finding = self.finding(ioc, status="skipped")
+        return finding.model_copy(update={"error": ErrorInfo(type=type, message=message)})
 
     def timeout_finding(self, ioc: IoC) -> Finding:
         finding = self.finding(ioc, status="timeout")
-        return finding.model_copy(update={"error": "no answer in time"})
+        return finding.model_copy(
+            update={"error": ErrorInfo(type=ErrorType.TIMEOUT, message="no answer in time")}
+        )
 
     @staticmethod
     def secret(value: Any) -> str:

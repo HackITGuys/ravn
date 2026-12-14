@@ -1,0 +1,25 @@
+# Endpoint: POST /v1/lookup/domain  {"value": "example.com"}
+# Schema: docs/configuration.md#lookup-files
+#
+# `c99_subdomains` lists subdomains as facts; Ravn never enriches them in turn, so one domain
+# request stays one domain request however many hosts the source returns.
+
+name: domain
+kind: lookup
+description: "Enrich a domain, its registration and its subdomains"
+accepts: [domain]
+timeout_seconds: 60            # the c99 subdomain scan is slow
+verdict:
+  strategy: worst
+
+providers:
+  - name: local_intel
+  - name: abusech_urlhaus
+  - name: abusech_threatfox
+  - name: virustotal
+  - name: urlscan
+  - name: otx
+  - name: misp
+  - name: c99_subdomains        # Subdomain Finder and CloudFlare Resolver
+  - name: c99_whois
+  - name: c99_host2ip

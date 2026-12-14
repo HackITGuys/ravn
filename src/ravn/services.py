@@ -3,22 +3,28 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import httpx
+from redis.asyncio import Redis
 
 from ravn import USER_AGENT
 from ravn.config import Settings
-from ravn.core.cache import Cache
+from ravn.core.cache import Cache, ReplyCache
 from ravn.core.db import Database
 from ravn.core.engine import Engine
+from ravn.core.jobs import TaskRunner, TaskStore
+from ravn.core.lookups import LookupSet, load_lookups, validate_lookups
 from ravn.core.stores import ResultStore
-from ravn.core.tasks import TaskDef, load_tasks, validate_tasks
+from ravn.core.subscribers import Publisher, SubscriberDef, load_subscribers, validate_subscribers
+from ravn.health import HealthChecker
 from ravn.intel.feeds import FeedManager, load_feeds
 from ravn.intel.store import IntelStore
 from ravn.logging import REDACTOR
 from ravn.providers import build_providers, provider_info
 from ravn.providers.base import BaseProvider
+from ravn.util import utcnow
 
 
 class ConfigError(ValueError):
@@ -31,31 +37,52 @@ class Services:
     db: Database
     http: httpx.AsyncClient
     cache: Cache
+    reply_cache: ReplyCache | None
+    """The persistent reply cache; None when RAVN_REDIS_URL is not set."""
+
     store: IntelStore
     providers: dict[str, BaseProvider]
-    tasks: dict[str, TaskDef]
+    lookups: LookupSet
     results: ResultStore
+    tasks: TaskStore
+    runner: TaskRunner
+    publisher: Publisher
     engine: Engine
     feeds: FeedManager
+    health: HealthChecker
+    started_at: datetime
 
     async def aclose(self) -> None:
+        self.runner.cancel()
+        await self.runner.drain()
         for provider in self.providers.values():
             await provider.aclose()
+        if self.reply_cache is not None:
+            await self.reply_cache.aclose()
         await self.http.aclose()
         self.db.close()
 
 
-def load_and_validate_tasks(settings: Settings) -> dict[str, TaskDef]:
-    tasks = load_tasks(settings.task_dirs())
-    problems = validate_tasks(tasks, provider_info())
+def load_and_validate_lookups(settings: Settings) -> LookupSet:
+    functions = load_lookups(settings.lookup_dirs())
+    problems = validate_lookups(functions, provider_info())
     if problems:
         raise ConfigError("\n".join(problems))
-    return tasks
+    return functions
+
+
+def load_and_validate_subscribers(settings: Settings) -> dict[str, SubscriberDef]:
+    subscribers = load_subscribers(settings.subscribers_file)
+    problems = validate_subscribers(subscribers)
+    if problems:
+        raise ConfigError("\n".join(problems))
+    return subscribers
 
 
 def build_services(settings: Settings, *, database: Path | str | None = None) -> Services:
     REDACTOR.add(*settings.secret_values())
-    tasks = load_and_validate_tasks(settings)
+    functions = load_and_validate_lookups(settings)
+    subscribers = load_and_validate_subscribers(settings)
     db = Database(database if database is not None else settings.database_path)
     http = httpx.AsyncClient(
         timeout=httpx.Timeout(settings.provider_timeout_seconds),
@@ -63,20 +90,35 @@ def build_services(settings: Settings, *, database: Path | str | None = None) ->
         headers={"User-Agent": USER_AGENT},
     )
     cache = Cache(db)
+    reply_cache: ReplyCache | None = None
+    if settings.redis_url is not None:
+        reply_cache = ReplyCache(
+            Redis.from_url(settings.redis_url.get_secret_value(), decode_responses=True),
+            prefix=settings.redis_key_prefix,
+        )
     store = IntelStore(db)
     providers = build_providers(settings, http, cache=cache, store=store)
     results = ResultStore(db, settings.result_retention)
-    engine = Engine(settings, tasks, providers, results)
+    tasks = TaskStore(db, settings.result_retention, settings.result_retention)
+    publisher = Publisher(subscribers, http)
+    engine = Engine(settings, functions, providers, results, reply_cache=reply_cache)
+    runner = TaskRunner(settings, functions, engine, tasks, publisher)
     feeds = FeedManager(load_feeds(settings.config_dir / "feeds.yaml"), store)
     return Services(
         settings=settings,
         db=db,
         http=http,
         cache=cache,
+        reply_cache=reply_cache,
         store=store,
         providers=providers,
-        tasks=tasks,
+        lookups=functions,
         results=results,
+        tasks=tasks,
+        runner=runner,
+        publisher=publisher,
         engine=engine,
         feeds=feeds,
+        health=HealthChecker(settings, providers),
+        started_at=utcnow(),
     )

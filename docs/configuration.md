@@ -1,10 +1,15 @@
 # Configuration
 
-Ravn is configured in three places:
+Ravn is configured in these places:
 
 - **Environment variables** (`RAVN_*`): settings and credentials.
 - **A YAML file** in `RAVN_CONFIG_DIR` (default `/config`): `feeds.yaml`.
-- **Task files** in `tasks/`, plus any extra directory you set in `RAVN_TASKS_DIR`.
+- **Lookup files** in `lookups/`, plus any extra directory you set in `RAVN_LOOKUPS_DIR`, and **subscribers** in `config/subscribers.yaml`.
+- **A dotenv file** `.env` in the working directory: for running from a checkout only.
+
+`ravn` reads `.env` when you start it from a checkout, which is what makes `uv run ravn --check` see your keys. A real environment variable always outranks it, and the container never reads the file: there the values come from the environment or from `/run/secrets`. Copy `env.example` to `.env` to start; never commit it, and it is excluded from the image.
+
+A blank value counts as unset, so `RAVN_API_TOKEN=` leaves the API refusing every `/v1` and `/mcp` call and a blank provider credential leaves that source disabled, exactly as if the variable were absent.
 
 ## Entrypoint
 
@@ -29,16 +34,16 @@ GitHub Actions builds Ravn and pushes it to **`ghcr.io/hackitguys/ravn`** for `l
 
 | Path / port | Purpose |
 |---|---|
-| `/data` | **Writable volume.** Holds the SQLite database (provider cache, intel store, results) and log files |
+| `/data` | **Writable volume.** Holds the SQLite database (provider cache, intel store, results) and log files. The persistent reply cache lives in Redis (`RAVN_REDIS_URL`), not here |
 | `/config` | `feeds.yaml` (mount read-only) |
 | `/run/secrets` | Docker secrets (optional, see below) |
-| `8080/tcp` | REST API, `/healthz`, `/readyz`, `/metrics` (when enabled) |
+| `8080/tcp` | REST API, `/providers`, `/health`, `/healthz`, `/readyz`, `/metrics` (when enabled) |
 
 The container runs as a non-root user and works with a read-only root filesystem (`--read-only`, with `/tmp` as tmpfs). The image entrypoint is `ENTRYPOINT ["ravn"]` with no `CMD`.
 
 ```sh
 docker run -d --name ravn --read-only --tmpfs /tmp \
-  --env-file ravn.env \
+  --env-file .env \
   -v ravn-data:/data -v ./config:/config:ro \
   -p 8080:8080 \
   ghcr.io/hackitguys/ravn:latest
@@ -57,25 +62,33 @@ Unknown `RAVN_*` variables are ignored, so an older deployment that still sets a
 | Variable | Default | Description |
 |---|---|---|
 | `RAVN_DATA_DIR` | `/data` | Database and log location |
-| `RAVN_CONFIG_DIR` | `/config` | Location of `feeds.yaml` |
-| `RAVN_TASKS_DIR` | — | Extra task directory. Its files override built-in tasks with the same `name` |
-| `RAVN_BUILTIN_TASKS_DIR` | `/app/tasks` in the image | Where the built-in task files are (rarely changed) |
+| `RAVN_CONFIG_DIR` | `/config` | Location of `feeds.yaml` and `subscribers.yaml` |
+| `RAVN_LOOKUPS_DIR` | — | Extra lookup directory. Its files override built-in functions with the same `kind` and `name` |
+| `RAVN_BUILTIN_LOOKUPS_DIR` | `/app/lookups` in the image | Where the built-in lookup files are (rarely changed) |
 | `RAVN_DEFAULT_QUERY_TLP` | `green` | Default `tlp` of a query when the request sets none |
-| `RAVN_EXTRACT_MAX_IOCS` | `20` | Maximum IoCs handled by one `extract` |
-| `RAVN_TASK_TIMEOUT_SECONDS` | `15` | Overall timeout for one task |
+| `RAVN_TASK_MAX_IOCS` | `20` | Indicators one `POST /v1/tasks` handles; the rest are counted as `skipped` |
+| `RAVN_EVENT_WAIT_MAX_SECONDS` | `30` | Longest `GET /v1/tasks/{id}/events?wait=` holds the request open |
+| `RAVN_LOOKUP_TIMEOUT_SECONDS` | `15` | Overall timeout for one lookup; a task inherits it |
+| `RAVN_CIDR_MAX_ADDRESSES` | `16` | Addresses one `/v1/lookup/ip` request may expand a CIDR block or range to (max 256) |
 | `RAVN_PROVIDER_TIMEOUT_SECONDS` | `10` | Default timeout per provider call |
-| `RAVN_RESULT_RETENTION` | `24h` | How long results are kept for `GET /v1/results/{id}/{fmt}` |
+| `RAVN_RESULT_RETENTION` | `24h` | How long results, tasks and their events are kept |
 | `RAVN_IMPORT_MAX_BYTES` | `5242880` | Maximum size of one imported file (5 MiB) |
 | `RAVN_IMPORT_MAX_OBJECTS` | `10000` | Maximum objects per imported file |
 | `RAVN_PROVIDERS_DISABLED` | — | Comma-separated provider names to switch off even if configured |
 | `RAVN_CIRCUIT_FAILURES` / `RAVN_CIRCUIT_COOLDOWN_SECONDS` | `5` / `60` | Circuit breaker threshold and cooldown |
+| `RAVN_HEALTH_CHECK_INTERVAL` | `5m` | How often the background reachability check probes every provider endpoint. `0` switches the check off ([architecture.md §14](architecture.md#14-health-provider-status-and-reachability)) |
+| `RAVN_HEALTH_PROBE_TIMEOUT_SECONDS` | `3` | How long one probe may take before the endpoint counts as unreachable |
+| `RAVN_REDIS_URL` | — | Connection for the persistent reply cache, e.g. `redis://localhost:6379/0` (`redis://` or `rediss://` only). Unset: no reply cache, only the per-provider SQLite cache ([ADR-0014](adr/0014-redis-reply-cache.md), FR-ENG-14) |
+| `RAVN_REDIS_KEY_PREFIX` | `ravn` | Prefix of every key Ravn writes to Redis |
+| `RAVN_CACHE_TTL` | `72h` | How long a valid reply is cached in Redis (FR-ENG-14) |
+| `RAVN_CACHE_ERROR_TTL` | `5m` | How long a failed lookup is cached in Redis: much less than a valid reply |
 
 ### API
 
 | Variable | Default | Description |
 |---|---|---|
 | `RAVN_API_HOST` / `RAVN_API_PORT` | `0.0.0.0` / `8080` | HTTP listener |
-| `RAVN_API_TOKEN` | — | Bearer token for the REST API (secret). Anyone with it can run every task ([ADR-0006](adr/0006-open-access.md)). Not set = every `/v1` call is refused |
+| `RAVN_API_TOKEN` | — | Bearer token for the REST API and the MCP endpoint at `/mcp` (secret). Anyone with it can run every task ([ADR-0006](adr/0006-open-access.md)). Not set = every `/v1` and `/mcp` call is refused |
 | `RAVN_METRICS_ENABLED` | `false` | Serve Prometheus metrics at `/metrics` |
 
 ### Logging
@@ -123,7 +136,7 @@ call is made. In v0.1 that covers CriminalIP, urlquery.net, Malpedia, GitHub Adv
 Dependency-Track, CIRCL Passive DNS, mnemonic, Have I Been Pwned and FreshRSS — see the *In code*
 column of [project-description.md §4](project-description.md#4-services).
 
-Every provider also accepts these per-provider overrides (environment only, not secrets files). `<PROVIDER>` is the provider's name from [providers.md](providers.md#names-in-task-files-implemented-in-v01) in upper case, e.g. `RAVN_ABUSECH_THREATFOX_TLP`:
+Every provider also accepts these per-provider overrides (environment only, not secrets files). `<PROVIDER>` is the provider's name from [providers.md](providers.md#names-in-lookup-files-implemented-in-v01) in upper case, e.g. `RAVN_ABUSECH_THREATFOX_TLP`:
 
 - `RAVN_<PROVIDER>_TLP`: overrides its default TLP.
 - `RAVN_<PROVIDER>_TIMEOUT_SECONDS`: overrides its timeout.
@@ -183,16 +196,17 @@ feeds:
 | `max_age` | no (`90d`) | Indicators older than this expire |
 | `verify_tls` | no (`true`) | Only for self-hosted servers |
 
-## Task files
+## Lookup files
 
-Each task is one YAML file. Built-in tasks live in `tasks/` in the image; `RAVN_TASKS_DIR` can add or override them. Example: [tasks/enrich-ip.yaml](../tasks/enrich-ip.yaml).
+Each function is one YAML file. Built-in functions live in `lookups/` in the image;
+`RAVN_LOOKUPS_DIR` can add or override them. Example: [lookups/ip.yaml](../lookups/ip.yaml).
 
 ```yaml
-name: ip                       # task name: 1–32 chars, lowercase, a–z 0–9 - _
-kind: lookup                   # lookup | submit
-description: "Enrich an IP address"   # shown as-is; never translated
+name: ip                       # function name: 1-32 chars, lowercase, a-z 0-9 - _
+kind: lookup                   # lookup | scan
+description: "Enrich an IP address, a CIDR block or a range"   # shown as-is; never translated
 accepts: [ipv4, ipv6]          # IoC types
-timeout_seconds: 15
+timeout_seconds: 30
 verdict:
   strategy: worst              # worst | weighted
   # weights: {abuseipdb: 2, shodan: 1}   # only for `weighted`
@@ -204,14 +218,64 @@ providers:
     optional: true             # silently skip if not configured, instead of listing it as "not configured"
 ```
 
+A scan shares its name with a lookup, keeps `providers` empty, and lists the sources that may
+submit in `submit`. It runs the lookup's sources first and only submits when none of them had
+a report ([ADR-0009](adr/0009-endpoint-families.md), [ADR-0010](adr/0010-async-tasks-and-subscribers.md)):
+
+```yaml
+name: url                      # same name as the lookup it extends
+kind: scan
+description: "Look a URL up, then scan it when no source has a report yet"
+accepts: [url]                 # must match the lookup's accepts
+submit:
+  - name: urlscan
+  - name: virustotal
+```
+
 | Key | Required | Meaning |
 |---|---|---|
-| `name` | yes | Unique; the `{task}` of `POST /v1/tasks/{task}` |
-| `kind` | yes | `lookup` may only call `lookup()`. `submit` may call `submit()` and is refused for queries at AMBER or higher |
+| `name` | yes | Unique per `kind`; the `{function}` of `POST /v1/lookup/{function}` and `POST /v1/scan/{function}` |
+| `kind` | yes | `lookup` reads what sources already know. `scan` may also submit, and is refused for queries at AMBER or higher |
 | `description` | yes | English text, returned unchanged |
 | `accepts` | yes | One or more IoC types from [architecture.md §4](architecture.md#4-data-model) |
-| `timeout_seconds` | no | Overrides `RAVN_TASK_TIMEOUT_SECONDS` |
+| `timeout_seconds` | no | Overrides `RAVN_LOOKUP_TIMEOUT_SECONDS` |
 | `verdict.strategy` | no (`worst`) | How provider verdicts are combined |
-| `providers[].name` | yes | A provider name from [providers.md](providers.md) |
+| `providers[]` | `lookup` | The lookup pass, in the order the sources are asked |
+| `submit[]` | `scan` | The sources that may be asked for a new scan; only providers with `supports_submit` |
+| `providers[].name` / `submit[].name` | yes | A provider name from [providers.md](providers.md) |
 | `providers[].params` | no | Provider-specific parameters |
 | `providers[].optional` | no (`false`) | Hide this provider when it is not configured |
+
+`ravn --check` validates every file at startup and in CI: unknown providers, a scan without a
+matching lookup, a scan that declares its own `providers`, an empty `accepts`, and weights for
+a provider the file does not name are all configuration errors.
+
+## Subscribers
+
+`config/subscribers.yaml` names the sinks a finished task may be published to. A request
+selects them by name with `{"subscribers": ["siem"]}`; there is no way for a caller to name a
+URL, because Ravn must not fetch addresses a caller chose (NFR-SEC-02). Example:
+[config/subscribers.example.yaml](../config/subscribers.example.yaml).
+
+```yaml
+subscribers:
+  - name: audit               # 1-32 chars, lowercase, a-z 0-9 - _
+    kind: log                 # one NOTICE line per task
+  - name: siem
+    kind: spool               # one JSON line per task, appended to the file
+    path: /data/spool/siem.jsonl
+  - name: partner
+    kind: webhook             # POST the task document to this URL
+    url: https://partner.example.com/ravn/hook
+```
+
+| Key | Required | Meaning |
+|---|---|---|
+| `name` | yes | The value a request puts in `subscribers` |
+| `kind` | yes | `log`, `spool` or `webhook` |
+| `path` | `spool` | File the JSON lines are appended to. Its directory is created if missing |
+| `url` | `webhook` | Destination. Must start with `https://` |
+
+A publication is one task document, sent once when the task reaches `finished` or `failed`. A
+sink that fails is logged and skipped; it never fails the task. Without this file there are no
+subscribers, and `"subscribers"` in a request is a 422.

@@ -1,0 +1,8 @@
+{
+  "_comment": "Synthesised from https://docs.urlquery.net/docs/api/reports: the envelope is right but items is not the documented list of report overviews, so the provider must report an error instead of guessing. Documentation values only.",
+  "success": true,
+  "data": {
+    "query": "url.addr:\"example.com/login\"",
+    "items": "not-a-list"
+  }
+}

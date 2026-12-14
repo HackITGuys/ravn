@@ -20,7 +20,7 @@ Fill in every field below before writing code. Take values from the vendor's doc
 | `name` | Short, lowercase, `a-z0-9_`, e.g. `abuseipdb`. It becomes the module name, the name used in task files and the `RAVN_<NAME>_*` settings |
 | Capabilities | What does the source tell us? |
 | IoC types | Which of: ipv4, ipv6, domain, url, md5, sha1, sha256, sha512, email, cve, asn, btc, attack, text |
-| Mode | Lookup only, or also submit (scan, upload, report, add)? Submit → a separate `submit()` method and a `kind: submit` task |
+| Mode | Lookup only, or also submit (scan, upload, report, add)? Submit → a separate `submit()` method and a `kind: scan` lookup file |
 | `discloses_query` | Does the source make what we ask **public**? Examples: public scans, public "recent searches" lists |
 | Auth | None, API key (header name), token, basic auth, or account approval needed? |
 | Cost | Free, free tier, or paid. Note any tiers (they become a `RAVN_<NAME>_TIER` setting) |
@@ -86,7 +86,7 @@ If the source was listed under "Candidates", move it.
 
 - Add the provider to the relevant `tasks/*.yaml` files. Use `optional: true` for phase-2 or paid sources.
 - Update the matching rows in `docs/commands.md`.
-- For a new kind of query, follow the **add-task** skill instead.
+- For a new kind of query, follow the **add-lookup** skill instead.
 
 ## 8. Quality gates
 

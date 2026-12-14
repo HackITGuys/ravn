@@ -15,8 +15,8 @@ from ravn.core.models import (
     Finding,
     IoC,
     IoCType,
+    LookupResult,
     Request,
-    TaskResult,
     Verdict,
 )
 from ravn.intel import misp, stix
@@ -156,7 +156,7 @@ def test_parse_bundle_limits() -> None:
 # --- STIX / MISP export -----------------------------------------------------------------
 
 
-def _result(ioc: IoC, verdict: Verdict = Verdict.MALICIOUS) -> TaskResult:
+def _result(ioc: IoC, verdict: Verdict = Verdict.MALICIOUS) -> LookupResult:
     finding = Finding(
         provider="p",
         provider_name="Provider",
@@ -167,10 +167,10 @@ def _result(ioc: IoC, verdict: Verdict = Verdict.MALICIOUS) -> TaskResult:
         tlp=TLP.GREEN,
         fetched_at="2026-10-31T12:00:00Z",
     )  # type: ignore[arg-type]
-    request = Request(task="ip")
-    return TaskResult(
+    request = Request(lookup="ip")
+    return LookupResult(
         id="0190",
-        task="ip",
+        lookup="ip",
         ioc=ioc,
         request=request,
         findings=[finding],

@@ -1,0 +1,18 @@
+{
+  "_comment": "Synthesised from https://docs.virustotal.com/reference/analyses-object and the URL scan endpoint (POST /urls returns an analysis object), not recorded. Documentation values only: no key, no account, example.com.",
+  "data": {
+    "type": "analysis",
+    "id": "dXJsLWFuYWx5c2lzLWV4YW1wbGUtMDAwMDAwMDAwMDAwMDA",
+    "attributes": {
+      "status": "queued",
+      "date": 1793440000,
+      "stats": {
+        "harmless": 0,
+        "malicious": 0,
+        "suspicious": 0,
+        "timeout": 0,
+        "undetected": 0
+      }
+    }
+  }
+}

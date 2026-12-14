@@ -1,9 +1,0 @@
-# Built-in task: POST /v1/tasks/attack  {"value": "<ATT&CK ID or name>"}
-# Needs a feed with `purpose: attack` in feeds.yaml (see config/feeds.example.yaml).
-
-name: attack
-kind: lookup
-description: "Look up a MITRE ATT&CK technique, tactic, group or software"
-accepts: [attack, text]
-providers:
-  - name: attack

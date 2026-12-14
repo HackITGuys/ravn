@@ -1,4 +1,4 @@
-"""Task files (FR-ENG-01, FR-ENG-06), cache (FR-ENG-08) and rate limits (FR-ENG-09)."""
+"""Lookup files (FR-ENG-01, FR-ENG-06), cache (FR-ENG-08) and rate limits (FR-ENG-09)."""
 
 from __future__ import annotations
 
@@ -9,45 +9,89 @@ import pytest
 
 from ravn.core.cache import Cache
 from ravn.core.db import Database
+from ravn.core.lookups import LookupFileError, load_lookups, validate_lookups
 from ravn.core.models import Finding, IoC, IoCType
 from ravn.core.ratelimit import CircuitBreaker, Limiter, QuotaExhaustedError, RateLimit
-from ravn.core.tasks import TaskFileError, load_tasks, validate_tasks
 from ravn.providers import provider_info
 
 REPO = Path(__file__).resolve().parents[2]
 
 
-def test_builtin_tasks_are_valid() -> None:
-    tasks = load_tasks([REPO / "tasks"])
-    assert {"ip", "domain", "url", "hash", "cve", "attack", "misp"} <= set(tasks)
-    assert validate_tasks(tasks, provider_info()) == []
+def test_builtin_functions_are_valid() -> None:
+    functions = load_lookups([REPO / "lookups"])
+    assert {"ip", "domain", "url", "hash", "vulnerability"} <= set(functions.lookups)
+    assert set(functions.scans) == {"url"}
+    assert validate_lookups(functions, provider_info()) == []
 
 
-def test_operator_tasks_override_builtins(tmp_path: Path) -> None:
+def test_a_bulk_task_maps_each_type_to_one_function() -> None:
+    """POST /v1/tasks relies on this mapping, so it must follow the loaded files."""
+    functions = load_lookups([REPO / "lookups"])
+    assert functions.function_for(IoCType.IPV4) is functions.lookups["ip"]
+    assert functions.function_for(IoCType.SHA256) is functions.lookups["hash"]
+    assert functions.function_for(IoCType.KB) is functions.lookups["vulnerability"]
+    assert functions.function_for(IoCType.EMAIL) is None  # no function accepts it
+    assert functions.function_for(IoCType.ATTACK) is None  # ATT&CK is not a function
+    assert functions.scan_for(IoCType.URL) is functions.scans["url"]
+    assert functions.scan_for(IoCType.IPV4) is None
+
+
+def test_operator_functions_override_builtins(tmp_path: Path) -> None:
     (tmp_path / "ip.yaml").write_text(
         "name: ip\nkind: lookup\ndescription: Custom\naccepts: [ipv4]\n"
         "providers: [{name: abuseipdb}]\n",
         encoding="utf-8",
     )
-    tasks = load_tasks([REPO / "tasks", tmp_path])
-    assert tasks["ip"].description == "Custom"
+    functions = load_lookups([REPO / "lookups", tmp_path])
+    assert functions.lookups["ip"].description == "Custom"
 
 
 @pytest.mark.parametrize(
     "content",
     [
         "name: Bad Name\nkind: lookup\ndescription: x\naccepts: [ipv4]\nproviders: [{name: a}]\n",
-        "name: extract\nkind: lookup\ndescription: x\naccepts: [ipv4]\nproviders: [{name: a}]\n",
         "name: x\nkind: maybe\ndescription: x\naccepts: [ipv4]\nproviders: [{name: a}]\n",
         "name: x\nkind: lookup\ndescription: x\naccepts: []\nproviders: [{name: a}]\n",
         "name: x\nkind: lookup\ndescription: x\naccepts: [ipv4]\nproviders: []\nextra: 1\n",
         "{not yaml",
     ],
 )
-def test_invalid_task_files(tmp_path: Path, content: str) -> None:
+def test_invalid_function_files(tmp_path: Path, content: str) -> None:
     (tmp_path / "bad.yaml").write_text(content, encoding="utf-8")
-    with pytest.raises(TaskFileError):
-        load_tasks([tmp_path])
+    with pytest.raises(LookupFileError):
+        load_lookups([tmp_path])
+
+
+def test_a_scan_must_match_a_lookup(tmp_path: Path) -> None:
+    """A scan inherits its lookup's providers, so it cannot exist on its own."""
+    (tmp_path / "scan.yaml").write_text(
+        "name: nowhere\nkind: scan\ndescription: x\naccepts: [url]\nsubmit: [{name: urlscan}]\n",
+        encoding="utf-8",
+    )
+    problems = validate_lookups(load_lookups([tmp_path]), provider_info())
+    assert any("no lookup 'nowhere' to run first" in p for p in problems)
+
+
+def test_a_lookup_needs_a_provider(tmp_path: Path) -> None:
+    (tmp_path / "empty.yaml").write_text(
+        "name: empty\nkind: lookup\ndescription: x\naccepts: [ipv4]\n", encoding="utf-8"
+    )
+    problems = validate_lookups(load_lookups([tmp_path]), provider_info())
+    assert any("a lookup needs at least one provider" in p for p in problems)
+
+
+def test_a_scan_cannot_add_its_own_lookup_providers(tmp_path: Path) -> None:
+    (tmp_path / "base.yaml").write_text(
+        "name: url\nkind: lookup\ndescription: x\naccepts: [url]\nproviders: [{name: urlscan}]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "scan.yaml").write_text(
+        "name: url\nkind: scan\ndescription: x\naccepts: [url]\n"
+        "providers: [{name: virustotal}]\nsubmit: [{name: urlscan}]\n",
+        encoding="utf-8",
+    )
+    problems = validate_lookups(load_lookups([tmp_path]), provider_info())
+    assert any("inherits the providers of its lookup function" in p for p in problems)
 
 
 def test_validation_catches_wiring_mistakes(tmp_path: Path) -> None:
@@ -56,7 +100,7 @@ def test_validation_catches_wiring_mistakes(tmp_path: Path) -> None:
         "providers: [{name: nosuch}, {name: abuseipdb}]\nverdict: {weights: {other: 2}}\n",
         encoding="utf-8",
     )
-    problems = validate_tasks(load_tasks([tmp_path]), provider_info())
+    problems = validate_lookups(load_lookups([tmp_path]), provider_info())
     assert any("unknown provider 'nosuch'" in p for p in problems)
     assert any("'abuseipdb' supports none of" in p for p in problems)
     assert any("weights" in p for p in problems)

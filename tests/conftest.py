@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import socket
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,70 @@ from ravn.providers.base import BaseProvider
 
 FIXTURES = Path(__file__).parent / "providers" / "fixtures"
 REPO = Path(__file__).resolve().parents[1]
+
+
+class FakeRedis:
+    """In-memory stand-in for `redis.asyncio.Redis`: the subset `ReplyCache` uses.
+
+    Honours `ex`/`expire` against the wall clock, so TTL behaviour is testable without a
+    server. Set `fail` to simulate an outage.
+    """
+
+    def __init__(self) -> None:
+        self.store: dict[str, str] = {}
+        self.sets: dict[str, set[str]] = {}
+        self.expires: dict[str, float] = {}
+        self.fail = False
+
+    def _alive(self, name: str) -> bool:
+        deadline = self.expires.get(name)
+        return deadline is None or deadline > time.time()
+
+    def _check(self) -> None:
+        if self.fail:
+            raise ConnectionError("redis is down")
+
+    async def get(self, name: str) -> str | None:
+        self._check()
+        return self.store.get(name) if self._alive(name) else None
+
+    async def set(self, name: str, value: str, ex: int | None = None) -> None:
+        self._check()
+        self.store[name] = value
+        if ex is None:
+            self.expires.pop(name, None)
+        else:
+            self.expires[name] = time.time() + ex
+
+    async def sadd(self, name: str, *values: str) -> int:
+        self._check()
+        self.sets.setdefault(name, set()).update(values)
+        return len(values)
+
+    async def smembers(self, name: str) -> set[str]:
+        self._check()
+        return set(self.sets.get(name, set())) if self._alive(name) else set()
+
+    async def expire(self, name: str, seconds: int) -> None:
+        self._check()
+        if name in self.store or name in self.sets:
+            self.expires[name] = time.time() + seconds
+
+    async def delete(self, *names: str) -> None:
+        self._check()
+        for name in names:
+            self.store.pop(name, None)
+            self.sets.pop(name, None)
+            self.expires.pop(name, None)
+
+    async def ping(self) -> bool:
+        self._check()
+        return True
+
+    async def aclose(self) -> None:
+        pass
+
+
 _LOOPBACK = ("127.0.0.1", "::1", "localhost")
 
 
@@ -51,7 +116,7 @@ def settings_factory(tmp_path: Path) -> Callable[..., Settings]:
         values: dict[str, Any] = {
             "data_dir": tmp_path / "data",
             "config_dir": tmp_path / "config",
-            "builtin_tasks_dir": REPO / "tasks",
+            "builtin_lookups_dir": REPO / "lookups",
         }
         values.update(overrides)
         return Settings(**values)
@@ -69,6 +134,11 @@ def db() -> Iterator[Database]:
     database = Database(":memory:")
     yield database
     database.close()
+
+
+@pytest.fixture
+def fake_redis() -> FakeRedis:
+    return FakeRedis()
 
 
 @pytest.fixture

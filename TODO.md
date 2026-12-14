@@ -11,25 +11,43 @@ Tick an item off in the same change that does it.
 
 The FastAPI service is the product ([ADR-0007](docs/adr/0007-api-first-scope.md), [ADR-0008](docs/adr/0008-remove-chat-interfaces.md)). Scope and API references are in [docs/project-description.md](docs/project-description.md).
 
+- [ X ] One endpoint per function: `/v1/lookup/{function}` for a report, `/v1/scan/{function}` for a report and, when nothing is known, a submission ([ADR-0009](docs/adr/0009-endpoint-families.md))
+- [ X ] Asynchronous tasks: `POST /v1/tasks` takes a block of text, answers `202` with a UUIDv4 and is polled (FR-ENG-11, FR-ENG-07, [ADR-0010](docs/adr/0010-async-tasks-and-subscribers.md))
+- [ X ] Subscribers: a finished task is published once to the `log`, `spool` and `webhook` sinks in `config/subscribers.yaml` (FR-ENG-12, ADR-0010)
+- [ X ] Scans are tasks: `POST /v1/scan/{function}` answers `202`, is listed in `GET /v1/tasks` and is published when it finishes ([ADR-0011](docs/adr/0011-scans-are-tasks.md))
+- [ X ] UUIDv4 identity: every task and every target has one, and an event refers to a target by `target_id` (FR-ENG-13, ADR-0011)
+- [ X ] MCP over Streamable HTTP at `/mcp`: one tool per lookup function, built from `lookups/*.yaml`, returning each source's raw payload (FR-IF-09, [ADR-0012](docs/adr/0012-mcp-streamable-http.md))
+- [ X ] `kb` indicator type, accepted by `/v1/lookup/vulnerability`. No source answers it yet, so the second half of this item waits for MSRC below
 - [ ] Microsoft MSRC provider: CVE detail, affected products and KBs, and lookup by KB number
-- [ ] `kb` indicator type and a `kb` task
-- [ ] Have I Been Pwned provider (paid key, TLP AMBER for personal data)
-- [ ] CriminalIP provider
 - [ ] Decide where the OpenAPI schema is published as a versioned contract
+- [ ] Stream task events over a WebSocket instead of the long-poll on `GET /v1/tasks/{id}/events?after=&wait=`
+- [ X ] Standardise what an MCP tool returns. Every lookup answer — REST, MCP and `GET /v1/results/{id}/json` — is now the standard IOC response: a flat `entries` list of (service, indicator) objects with a standard `error` definition ([ADR-0013](docs/adr/0013-standard-ioc-response.md), FR-OUT-07)
+- [ ] Scans and tasks over MCP, so an assistant can submit an indicator. Needs a decision about how it follows the event log ([ADR-0011](docs/adr/0011-scans-are-tasks.md))
 
-## Removed (ADR-0008)
+## Removed, and not coming back
 
-- The Discord bot, the CLI, the MCP server and i18n are gone, with the GreyNoise, RDAP, crt.sh, CIRCL hashlookup, Tor-exit and cloud-range providers ([ADR-0008](docs/adr/0008-remove-chat-interfaces.md)).
+Gone on purpose, with the ADR that did it. Do not re-add them.
 
-## Missing from v0.1
+- The `task` function family, `POST /v1/extract`, and the per-function task endpoints `POST /v1/tasks/{task}` and `GET /v1/tasks/{task}`. A function is `/v1/lookup` or `/v1/scan`, and bulk work is `POST /v1/tasks` ([ADR-0009](docs/adr/0009-endpoint-families.md))
+- `attack`, `misp` and `c99` as tasks. ATT&CK is a feed (`purpose: attack`), MISP is a source in every shipped function, and c99 is eight providers that keep their credentials, quotas and rate limits (ADR-0009)
+- `RAVN_TASKS_DIR`, `tasks/`, `RAVN_EXTRACT_MAX_IOCS` and `RAVN_TASK_TIMEOUT_SECONDS`; they are `RAVN_LOOKUPS_DIR`, `lookups/`, `RAVN_TASK_MAX_IOCS` and `RAVN_LOOKUP_TIMEOUT_SECONDS` now ([ADR-0009](docs/adr/0009-endpoint-families.md), [ADR-0010](docs/adr/0010-async-tasks-and-subscribers.md))
+- The Discord interface and the MCP *stub*, with their settings (`RAVN_DISCORD_*`, `RAVN_MCP_ENABLED`, `RAVN_DEFAULT_LOCALE`, `RAVN_JOB_MAX_WAIT_SECONDS`, `RAVN_GREYNOISE_API_KEY`) and the sources only they used: RDAP, crt.sh, CIRCL hashlookup, the Tor and cloud datasets ([ADR-0008](docs/adr/0008-remove-chat-interfaces.md)). The MCP adapter that exists now is new code with no settings ([ADR-0012](docs/adr/0012-mcp-streamable-http.md))
+- Positional references to a task or an indicator, such as `index` in an event payload. The UUIDv4 `target_id` replaces them ([ADR-0011](docs/adr/0011-scans-are-tasks.md))
 
-- [ ] Long-running jobs; needed once submit tasks exist (FR-ENG-07)
-- [ ] MISP: add events and sightings through submit tasks (FR-INT-05)
+## Missing, or opened by the endpoint refactor
+
+- [ ] Scan tasks finish on submission ([ADR-0011](docs/adr/0011-scans-are-tasks.md)). Poll urlscan.io and VirusTotal for the finished report and append it to the task, so a caller can wait for the verdict and not only for the scan id
+- [ ] MISP: add events and sightings through a scan function (FR-INT-05). MISP is a source today; this is a function of its own with a `submit` block, plus a provider that writes
 - [ ] MISP↔STIX conversion with misp-stix (FR-INT-07, [ADR-0005](docs/adr/0005-misp-over-rest.md))
+- [ ] Subscribers cover `log`, `spool` and `webhook`. Decide whether a queue sink (NATS or Redis) earns its place before a partner asks
+- [ ] Have I Been Pwned provider (paid key, TLP AMBER for personal data). Catalogued in [providers.md](docs/providers.md) only
+- [ ] CriminalIP provider. Catalogued in [providers.md](docs/providers.md) only
+- [ ] `c99_phone` and `c99_waf` are implemented and listed by `GET /providers`, but no function asks them. Give them a function or delete them
 
 ## Not verified yet
 
 - [ ] First CI run: Docker image build and GHCR push. The image has never been built locally
+- [ ] Live responses on the new submit paths, where the tests use recorded fixtures only: urlscan.io private scan, VirusTotal URL and file analysis, urlquery.net report
 - [ ] VulnCheck KEV endpoint and response fields
 - [ ] YARAify response shape
 - [ ] OTX encoding of URL values
@@ -52,11 +70,12 @@ This waits until the team knows MISP well enough to run it. The idea: MISP inges
 - [ ] MISP lookups: add warninglist hits (`/warninglists/checkValue`), sightings, the number of correlating events, and feed-cache search
 - [ ] Incremental MISP API sync: a timestamp cursor instead of re-pulling `last: 30d` every time
 - [ ] Perhaps: forward polled TAXII objects into MISP. Ravn would then write to MISP, so this needs its own ADR
-- [ ] Alternatives: OpenCTI if partners mostly share over TAXII. ClickHouse only for high-volume data such as passive DNS or sensor logs. Redis only as a shared cache
+- [ ] Alternatives: OpenCTI if partners mostly share over TAXII. ClickHouse only for high-volume data such as passive DNS or sensor logs. (Redis is now in use as the shared reply cache — ADR-0014 — not as a queue or broker.)
 
-## Phase 2: tasks
+## Phase 2: functions
 
-- [ ] `url-scan`: urlscan.io (private scan), urlquery.net
+- [ X ] urlscan.io private scan and VirusTotal URL analysis, as `/v1/scan/url` (ADR-0011)
+- [ X ] urlquery.net report lookup, in the `url` function and as a provider
 - [ ] `btc`: ransomwhe.re
 - [ ] `ransomware`: Malpedia, ATT&CK, ThreatFox
 - [ ] `news`: FreshRSS
@@ -65,7 +84,7 @@ This waits until the team knows MISP well enough to run it. The idea: MISP inges
 
 - [ ] IP and domain: ipinfo `max`
 - [ ] Passive DNS: CIRCL Passive DNS, mnemonic PassiveDNS
-- [ ] URLs: urlquery.net, abuse.ch Hunting
+- [ ] URLs: abuse.ch Hunting
 - [ ] Malware: Malpedia, ransomwhe.re
 - [ ] Vulnerabilities: CIRCL Vulnerability-Lookup, GitHub Advisory Database, Dependency-Track
 - [ ] Other: FreshRSS
