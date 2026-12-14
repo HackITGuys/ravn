@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from ravn.core.models import (
@@ -14,7 +16,16 @@ from ravn.core.models import (
     Request,
     Verdict,
 )
-from ravn.core.output import LookupEntry, LookupResponse, entry_of, response_of
+from ravn.core.output import (
+    MAX_DATA_DEPTH,
+    MAX_DATA_ITEMS,
+    MAX_DATA_STRING,
+    LookupEntry,
+    LookupResponse,
+    entry_of,
+    response_of,
+    trim_data,
+)
 from ravn.intel.tlp import TLP
 from ravn.util import utcnow
 
@@ -109,3 +120,42 @@ def test_entry_of_maps_the_finding_onto_the_entry() -> None:
 def test_an_empty_response_is_refused() -> None:
     with pytest.raises(ValueError, match="at least one result"):
         response_of([])
+
+
+# --- the output-side trim (ADR-0017) ------------------------------------------------------
+
+
+def test_entry_data_is_trimmed_but_the_finding_keeps_the_whole_response() -> None:
+    """The stored finding keeps the entire original response; the entry's `data` is slim."""
+    raw = {
+        "big_string": "x" * (MAX_DATA_STRING + 100),
+        "items": list(range(MAX_DATA_ITEMS + 50)),
+        "nested": {"level": 1},
+    }
+    finding = _finding(HASH_A, "virustotal")
+    finding = finding.model_copy(update={"raw": raw})
+    result = _result(HASH_A, [finding])
+
+    (entry,) = response_of([result]).entries
+    assert entry.data["big_string"] == "x" * MAX_DATA_STRING + "…"
+    assert entry.data["items"] == list(range(MAX_DATA_ITEMS))
+    assert entry.data["nested"] == {"level": 1}
+    assert finding.raw == raw  # the stored finding is untouched
+
+
+def test_trim_data_caps_depth_items_and_scalars() -> None:
+    # Past the depth cap a value collapses to the marker.
+    deep: dict[str, Any] = {"value": 1}
+    for _ in range(MAX_DATA_DEPTH + 2):
+        deep = {"child": deep}
+    assert trim_data(deep, depth=MAX_DATA_DEPTH) == "…"
+    # Lists and objects are capped at MAX_DATA_ITEMS; strings at MAX_DATA_STRING.
+    assert trim_data(list(range(MAX_DATA_ITEMS + 1))) == list(range(MAX_DATA_ITEMS))
+    assert trim_data({str(i): i for i in range(MAX_DATA_ITEMS + 1)}) == {
+        str(i): i for i in range(MAX_DATA_ITEMS)
+    }
+    assert trim_data("x" * (MAX_DATA_STRING + 1)) == "x" * MAX_DATA_STRING + "…"
+    # Scalars pass through untouched.
+    assert trim_data("short") == "short"
+    assert trim_data(42) == 42
+    assert trim_data(None) is None

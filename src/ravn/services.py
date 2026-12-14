@@ -14,6 +14,7 @@ from ravn.config import Settings
 from ravn.core.cache import Cache, ReplyCache
 from ravn.core.db import Database
 from ravn.core.engine import Engine
+from ravn.core.events import EventLog
 from ravn.core.jobs import TaskRunner, TaskStore
 from ravn.core.lookups import LookupSet, load_lookups, validate_lookups
 from ravn.core.stores import ResultStore
@@ -40,6 +41,11 @@ class Services:
     reply_cache: ReplyCache | None
     """The persistent reply cache; None when RAVN_REDIS_URL is not set."""
 
+    event_log: EventLog | None
+    """The Redis task event log; None when RAVN_REDIS_URL is not set, in which case the
+    event log falls back to the SQLite `task_events` table. Shares the reply cache's
+    Redis client (ADR-0015)."""
+
     store: IntelStore
     providers: dict[str, BaseProvider]
     lookups: LookupSet
@@ -58,6 +64,7 @@ class Services:
         for provider in self.providers.values():
             await provider.aclose()
         if self.reply_cache is not None:
+            # Closes the shared Redis client the event log uses too (ADR-0015).
             await self.reply_cache.aclose()
         await self.http.aclose()
         self.db.close()
@@ -79,7 +86,14 @@ def load_and_validate_subscribers(settings: Settings) -> dict[str, SubscriberDef
     return subscribers
 
 
-def build_services(settings: Settings, *, database: Path | str | None = None) -> Services:
+def build_services(
+    settings: Settings,
+    *,
+    database: Path | str | None = None,
+    redis_client: Redis | None = None,
+) -> Services:
+    """Wire everything. `redis_client` is for tests; normally the client comes from
+    RAVN_REDIS_URL."""
     REDACTOR.add(*settings.secret_values())
     functions = load_and_validate_lookups(settings)
     subscribers = load_and_validate_subscribers(settings)
@@ -91,15 +105,23 @@ def build_services(settings: Settings, *, database: Path | str | None = None) ->
     )
     cache = Cache(db)
     reply_cache: ReplyCache | None = None
+    event_log: EventLog | None = None
     if settings.redis_url is not None:
-        reply_cache = ReplyCache(
-            Redis.from_url(settings.redis_url.get_secret_value(), decode_responses=True),
+        client = redis_client or Redis.from_url(
+            settings.redis_url.get_secret_value(), decode_responses=True
+        )
+        # One client for both Redis consumers: the reply cache and the event log (ADR-0015).
+        # Without Redis, TaskStore falls back to the SQLite task_events table.
+        reply_cache = ReplyCache(client, prefix=settings.redis_key_prefix)
+        event_log = EventLog(
+            client,
             prefix=settings.redis_key_prefix,
+            retention=settings.result_retention,
         )
     store = IntelStore(db)
     providers = build_providers(settings, http, cache=cache, store=store)
     results = ResultStore(db, settings.result_retention)
-    tasks = TaskStore(db, settings.result_retention, settings.result_retention)
+    tasks = TaskStore(db, event_log, settings.result_retention, settings.result_retention)
     publisher = Publisher(subscribers, http)
     engine = Engine(settings, functions, providers, results, reply_cache=reply_cache)
     runner = TaskRunner(settings, functions, engine, tasks, publisher)
@@ -110,6 +132,7 @@ def build_services(settings: Settings, *, database: Path | str | None = None) ->
         http=http,
         cache=cache,
         reply_cache=reply_cache,
+        event_log=event_log,
         store=store,
         providers=providers,
         lookups=functions,

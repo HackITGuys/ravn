@@ -379,8 +379,11 @@ so a refused query (403) or a bad indicator (422) never leaves a task behind.
 own, whatever happens to the list it indexes.
 
 The event log is the read side: `GET /v1/tasks/{id}/events?after=N&wait=S` replays it and can
-long-poll. A WebSocket stream over the same rows is on the TODO list; nothing about the
-storage would change.
+long-poll. The log lives in Redis when `RAVN_REDIS_URL` is set — one list per task under
+`<RAVN_REDIS_KEY_PREFIX>:events:<task id>`, with `seq` as the list position
+([ADR-0015](adr/0015-redis-event-log.md)) — so it survives a restart and shares the reply
+cache's client; without Redis it falls back to the `task_events` SQLite table. A WebSocket
+stream over the same entries is on the TODO list; nothing about the storage would change.
 
 A task does not survive a restart: it runs in the process that accepted it, and an interrupted
 one stays `running` until it is purged with the rest of the retention window.
@@ -398,23 +401,36 @@ An audit log is on the TODO list.
 
 ## 8. Storage
 
-Ravn keeps everything in one SQLite database (`/data/ravn.sqlite3`, WAL mode):
+Ravn keeps its state in one SQLite database (`/data/ravn.sqlite3`, WAL mode) and in Redis:
 
 | Table | Columns | Purpose | Retention |
 |---|---|---|---|
 | `cache` | `key`, `value`, `expires_at` | Provider responses, keyed by provider + IoC + params | Per provider `cache_ttl` |
-| `results` | `id`, `created_at`, `payload` | Stored `LookupResult`s for export | `RAVN_RESULT_RETENTION` (default 24 h) |
+| `results` | `id`, `created_at`, `payload` | Stored `LookupResult`s for export, each holding the entire original source responses | `RAVN_RESULT_RETENTION` (default 24 h) |
 | `tasks` | `id`, `created_at`, `updated_at`, `state`, `payload` | Asynchronous tasks and their progress | `RAVN_RESULT_RETENTION` (default 24 h) |
-| `task_events` | `task_id`, `seq`, `at`, `kind`, `payload` | The append-only event log a subscriber reads | `RAVN_RESULT_RETENTION` (default 24 h) |
+| `task_events` | `task_id`, `seq`, `at`, `kind`, `payload` | The append-only event log — the fallback backend when Redis is not set (ADR-0015) | `RAVN_RESULT_RETENTION` (default 24 h) |
 | `intel_indicators` | feed, IoC type, value, TLP, verdict, label, source ref, validity | Indicators from TAXII, MISP feeds and imports, each with its TLP, source and validity | `valid_until`, or the feed's `max_age` (default 90 days) |
 | `intel_objects` | feed, id, type, external ID, name, TLP, payload | Other STIX objects, e.g. the ATT&CK knowledge base | Replaced on every sync |
 | `feed_state` | name, last sync, cursor, object count, last error | Last sync time, `added_after` cursor, counts, last error per feed | Kept |
+
+In Redis (one shared client, key prefix `RAVN_REDIS_KEY_PREFIX`):
+
+| Key | Type | Purpose | Retention |
+|---|---|---|---|
+| `<prefix>:events:<task id>` | list | The append-only event log a subscriber reads, when Redis is set (`seq` = list position, ADR-0015); otherwise the log is the `task_events` table above | Key expiry = `RAVN_RESULT_RETENTION`, refreshed on every append; dropped when the task is purged |
+| `<prefix>:reply:<kind>:<function>:<ioc type>:<ioc value>` | list | The reply's manifest: the queried provider names in lookup order (ADR-0016) | The reply's TTL |
+| `<prefix>:reply:…:<provider>` | string | One queried provider's findings of that reply, as JSON (ADR-0016) | The reply's TTL |
+| `<prefix>:idx:<hash type>:<hash value>` | set | Provider keys of replies that mentioned this hash | The reply's TTL |
 
 - **There are no user preferences.** `user_prefs` was dropped with the chat interfaces ([ADR-0008](adr/0008-remove-chat-interfaces.md)).
 - **The results schema is replaced, not migrated.** A database from an older version is detected by `PRAGMA user_version` and its `results` (and `cache`) tables are dropped and recreated at startup: the payload shape changed when `TaskResult.task` became `LookupResult.lookup` (version 2) and again when `Finding.error` became an `ErrorInfo` object (version 3, ADR-0013). Results and cache rows only live for their retention/TTL anyway.
 - Cache keys never include the caller, so everyone shares the cache. Cached findings keep their TLP label.
 
-**The reply cache lives in Redis, not SQLite** ([ADR-0014](adr/0014-redis-reply-cache.md), FR-ENG-14). When `RAVN_REDIS_URL` is set, the engine caches every *lookup* reply — the whole set of findings one function produced for one indicator — under `<RAVN_REDIS_KEY_PREFIX>:reply:lookup:<function>:<ioc type>:<ioc value>`, with a Redis expiry as TTL: `RAVN_CACHE_TTL` (default 72 h) when a source answered (`ok`/`not_found`), `RAVN_CACHE_ERROR_TTL` (default 5 m) when the lookup failed. Every hash a source reported in the reply is added to the lookup index `<prefix>:idx:<hash type>:<hash value>` (a Redis set of reply keys), so a hash that was only ever seen inside a reply can still be answered from the cache. Scans are never reply-cached (ADR-0010). Redis keys expire on their own, so housekeeping does not touch them; a Redis outage degrades to cache misses, never to failed lookups. A request with `no_cache: true` bypasses the caches for that call.
+**The reply cache lives in Redis, not SQLite** ([ADR-0014](adr/0014-redis-reply-cache.md), FR-ENG-14), split into **one key per queried provider** with the reply key as an ordered manifest ([ADR-0016](adr/0016-reply-cache-per-provider-keys.md)): when `RAVN_REDIS_URL` is set, the engine caches every *lookup* reply — the set of findings one function produced for one indicator — under `<RAVN_REDIS_KEY_PREFIX>:reply:lookup:<function>:<ioc type>:<ioc value>:<provider>`, with a Redis expiry as TTL: `RAVN_CACHE_TTL` (default 72 h) when a source answered (`ok`/`not_found`), `RAVN_CACHE_ERROR_TTL` (default 5 m) when the lookup failed. Every hash a source reported in the reply is added to the lookup index `<prefix>:idx:<hash type>:<hash value>` (a Redis set of provider keys), so a hash that was only ever seen inside a reply can still be answered from the cache. Scans are never reply-cached (ADR-0010). Redis keys expire on their own, so housekeeping does not touch them; a Redis outage degrades to cache misses, never to failed lookups. A request with `no_cache: true` bypasses the caches for that call.
+
+**The task event log lives in Redis too when `RAVN_REDIS_URL` is set** ([ADR-0015](adr/0015-redis-event-log.md)): one list per task, so `GET /v1/tasks/{id}/events` replays the same events across a restart. Without `RAVN_REDIS_URL` the log falls back to the `task_events` table. A Redis outage degrades (WARNING, empty page), never the task itself.
+
+**Stored payloads are whole; the output is trimmed** ([ADR-0017](adr/0017-store-the-whole-response-trim-at-the-output.md)): providers put the entire original source response into the finding's `raw`, so stored results and both caches keep it, and only the `data` field of an output entry is capped (`trim_data` in `core/output.py`: 12 levels, 100 items per list/object, 4096 chars per string).
 
 ## 9. Traffic Light Protocol (TLP)
 

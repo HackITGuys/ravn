@@ -84,7 +84,8 @@ class ShodanProvider(BaseProvider):
 
     async def lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
         try:
-            payload: dict[str, Any] = await self.sdk_call(self.sdk.host, ioc.value, minify=True)
+            # minify=False: the whole original response is stored; the output trims it (ADR-0017).
+            payload: dict[str, Any] = await self.sdk_call(self.sdk.host, ioc.value, minify=False)
         except shodan.APIError as exc:
             if NOT_FOUND_MESSAGE in str(exc):
                 return self.not_found(ioc)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 from collections.abc import Callable, Mapping
 from datetime import timedelta
@@ -12,9 +13,11 @@ import httpx
 import pytest
 import respx
 
+from conftest import FakeRedis
 from ravn.config import Settings
 from ravn.core.db import Database
 from ravn.core.engine import Engine
+from ravn.core.events import EventLog
 from ravn.core.ioc import parse_ioc
 from ravn.core.jobs import Job, JobKind, JobState, TargetState, TaskRunner, TaskStore
 from ravn.core.lookups import LookupDef, LookupSet
@@ -98,7 +101,10 @@ def _functions() -> LookupSet:
 
 @pytest.fixture
 def runner(
-    settings_factory: Callable[..., Settings], db: Database, http_client: httpx.AsyncClient
+    settings_factory: Callable[..., Settings],
+    db: Database,
+    http_client: httpx.AsyncClient,
+    fake_redis: FakeRedis,
 ) -> Callable[..., TaskRunner]:
     def make(subscribers: Mapping[str, SubscriberDef] | None = None, **settings: Any) -> TaskRunner:
         config = settings_factory(**settings)
@@ -109,7 +115,12 @@ def runner(
         }
         results = ResultStore(db, config.result_retention)
         engine = Engine(config, functions, providers, results)
-        store = TaskStore(db, config.result_retention, config.result_retention)
+        store = TaskStore(
+            db,
+            EventLog(fake_redis, prefix="ravn"),
+            config.result_retention,
+            config.result_retention,
+        )
         publisher = Publisher(
             subscribers or {"audit": SubscriberDef(name="audit", kind="log")},
             http_client,
@@ -147,6 +158,7 @@ async def test_a_task_plans_one_target_per_indicator(runner: Callable[..., TaskR
 
 async def test_a_task_runs_every_lookup_and_publishes_its_events(
     runner: Callable[..., TaskRunner],
+    fake_redis: FakeRedis,
 ) -> None:
     tasks = runner()
     job = tasks.create_task("8.8.8.8, evil[.]example", TLP.GREEN, ["audit"])
@@ -178,6 +190,12 @@ async def test_a_task_runs_every_lookup_and_publishes_its_events(
         if event.kind.startswith("target_"):
             assert event.payload["target_id"] in target_ids
             assert "index" not in event.payload
+
+    # ADR-0015: the log is a Redis list under one key per task, with a TTL refreshed on
+    # every append — seq is the list position.
+    log_key = EventLog(fake_redis, prefix="ravn").key(job.id)
+    assert len(fake_redis.lists[log_key]) == len(events)
+    assert fake_redis.expires[log_key] > time.time()
 
 
 async def test_events_can_be_read_incrementally(runner: Callable[..., TaskRunner]) -> None:
@@ -218,7 +236,10 @@ class _HashFeed(_Stub):
 
 
 async def test_hash_targets_run_in_series_and_dedupe(
-    settings_factory: Callable[..., Settings], db: Database, http_client: httpx.AsyncClient
+    settings_factory: Callable[..., Settings],
+    db: Database,
+    http_client: httpx.AsyncClient,
+    fake_redis: FakeRedis,
 ) -> None:
     """A bulk task holding an MD5 and its SHA256 asks the source once, not twice."""
     config = settings_factory()
@@ -237,7 +258,9 @@ async def test_hash_targets_run_in_series_and_dedupe(
     )
     feed = _HashFeed(config, http_client)
     engine = Engine(config, functions, {"hashfeed": feed}, ResultStore(db, config.result_retention))
-    store = TaskStore(db, config.result_retention, config.result_retention)
+    store = TaskStore(
+        db, EventLog(fake_redis, prefix="ravn"), config.result_retention, config.result_retention
+    )
     publisher = Publisher({"audit": SubscriberDef(name="audit", kind="log")}, http_client)
     runner = TaskRunner(config, functions, engine, store, publisher)
 
@@ -269,16 +292,47 @@ async def test_an_unsupported_indicator_is_reported_not_run(
 
 
 async def test_running_tasks_are_listed_and_expired_ones_purged(
-    runner: Callable[..., TaskRunner], db: Database
+    runner: Callable[..., TaskRunner], db: Database, fake_redis: FakeRedis
 ) -> None:
     tasks = runner(result_retention=timedelta(seconds=-1))
     job = tasks.create_task("8.8.8.8", TLP.GREEN)
     await tasks.drain()
     assert [item.id for item in await tasks.store.recent([JobState.FINISHED])] == [job.id]
     assert await tasks.store.recent([JobState.RUNNING]) == []
+    # The event log lives in Redis: one list per task.
+    log_key = EventLog(fake_redis, prefix="ravn").key(job.id)
+    assert log_key in fake_redis.lists
     await tasks.store.purge()
     assert await tasks.store.get(job.id) is None
     assert await tasks.events(job.id) == []
+    assert log_key not in fake_redis.lists  # the purged task's log is dropped with it
+
+
+async def test_without_redis_the_event_log_falls_back_to_sqlite(
+    settings_factory: Callable[..., Settings], db: Database
+) -> None:
+    """ADR-0015: no RAVN_REDIS_URL means the event log uses the SQLite fallback: same
+    seq/cursor semantics, persisted in the `task_events` table."""
+    store = TaskStore(db, None, timedelta(hours=24), timedelta(hours=24))
+    first = await store.append("task-1", "queued", {"kind": "bulk"})
+    second = await store.append("task-1", "started", {"kind": "bulk"})
+    assert (first.seq, second.seq) == (1, 2)
+
+    events = await store.events("task-1")
+    assert [(e.seq, e.kind) for e in events] == [(1, "queued"), (2, "started")]
+    assert [e.seq for e in await store.events("task-1", after=1)] == [2]
+    rows = await db.fetchall("SELECT seq, kind FROM task_events WHERE task_id = 'task-1'")
+    assert [(row["seq"], row["kind"]) for row in rows] == [(1, "queued"), (2, "started")]
+
+    # Purging a task drops its SQLite event rows with it.
+    await db.execute(
+        "INSERT INTO tasks (id, created_at, updated_at, state, payload) VALUES (?, ?, ?, ?, ?)",
+        ("task-1", 0.0, 0.0, "finished", "{}"),
+    )
+    await store.purge()
+    assert await store.events("task-1") == []
+    remaining = await db.fetchone("SELECT COUNT(*) AS n FROM task_events WHERE task_id = 'task-1'")
+    assert remaining is not None and remaining["n"] == 0
 
 
 # --- scans as tasks (ADR-0011) --------------------------------------------------------------

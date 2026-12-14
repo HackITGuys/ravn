@@ -112,7 +112,8 @@ async def test_waf_none(make_provider: MakeProvider) -> None:
     )
     finding = await make_provider(WAFProvider, c99_api_key=KEY).run_lookup(URL, {})
     assert "No firewall" in _facts(finding)["Firewall"]
-    assert finding.raw == {}  # nothing worth keeping
+    # The entire original body is stored even when there is nothing to report (ADR-0017).
+    assert finding.raw == {"body": "No firewall detected."}
 
 
 @respx.mock

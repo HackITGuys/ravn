@@ -13,11 +13,14 @@ Each significant decision gets a short record covering its context, the decision
 | [0007](0007-api-first-scope.md) | The API is the product; other interfaces are paused | Accepted, amended by 0008 |
 | [0008](0008-remove-chat-interfaces.md) | Remove the chat interfaces, the CLI, MCP and i18n; prune providers | Accepted, amended by 0012 |
 | [0009](0009-endpoint-families.md) | Three endpoint families: lookups, scans and tasks | Accepted, amended by 0011 |
-| [0010](0010-async-tasks-and-subscribers.md) | Asynchronous tasks with an event log and configured subscribers | Accepted, amended by 0011 |
+| [0010](0010-async-tasks-and-subscribers.md) | Asynchronous tasks with an event log and configured subscribers | Accepted, amended by 0011 and 0015 |
 | [0011](0011-scans-are-tasks.md) | A scan is a task, and every task and target carries a UUIDv4 | Accepted |
 | [0012](0012-mcp-streamable-http.md) | MCP over Streamable HTTP: one tool per lookup function | Accepted, amended by 0013 |
-| [0013](0013-standard-ioc-response.md) | The standard IOC response: one envelope, a flat list of (service, indicator) objects with a standard error definition | Accepted |
-| [0014](0014-redis-reply-cache.md) | A persistent reply cache in Redis, keyed by indicator, with a hash lookup index and a `no_cache` override | Accepted |
+| [0013](0013-standard-ioc-response.md) | The standard IOC response: one envelope, a flat list of (service, indicator) objects with a standard error definition | Accepted, amended by 0017 |
+| [0014](0014-redis-reply-cache.md) | A persistent reply cache in Redis, keyed by indicator, with a hash lookup index and a `no_cache` override | Accepted, amended by 0016 |
+| [0015](0015-redis-event-log.md) | The task event log lives in Redis (one list per task, shared client with the reply cache), with the SQLite `task_events` table as the fallback when Redis is not set | Accepted |
+| [0016](0016-reply-cache-per-provider-keys.md) | The reply cache stores one key per queried provider plus an ordered manifest, not one blob per reply | Accepted |
+| [0017](0017-store-the-whole-response-trim-at-the-output.md) | Store the entire original source response; trim bloat only in the `data` of the output entries | Accepted |
 
 Template for new ADRs:
 

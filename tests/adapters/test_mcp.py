@@ -18,7 +18,6 @@ from conftest import FakeRedis
 from ravn.adapters.api import create_app
 from ravn.adapters.mcp import MCP_PATH, build_mcp
 from ravn.config import Settings
-from ravn.core.cache import ReplyCache
 from ravn.core.lookups import LookupDef, LookupSet
 from ravn.core.models import Finding, IoC, IoCType, Verdict
 from ravn.providers.base import BaseProvider, fact
@@ -84,8 +83,12 @@ def _functions() -> LookupSet:
 
 
 @pytest.fixture
-def services(settings_factory: Callable[..., Settings]) -> Services:
-    built = build_services(settings_factory(api_token=TOKEN), database=":memory:")
+def services(settings_factory: Callable[..., Settings], fake_redis: FakeRedis) -> Services:
+    built = build_services(
+        settings_factory(api_token=TOKEN, redis_url="redis://localhost:6379/0"),
+        database=":memory:",
+        redis_client=fake_redis,
+    )
     functions = _functions()
     built.lookups, built.engine.functions, built.runner.functions = functions, functions, functions
     built.engine.providers = {
@@ -205,7 +208,7 @@ async def test_the_no_cache_argument_bypasses_the_reply_cache(
             return await super().lookup(ioc, params)
 
     services.engine.providers["abuseipdb"] = _Counting(services.settings, services.http)
-    services.engine.reply_cache = ReplyCache(fake_redis, prefix="ravn")
+    # services already has a reply cache over the shared fake_redis (see the fixture).
 
     server = build_mcp(services)
     await server.call_tool("lookup_ip", {"value": "8.8.8.8"})

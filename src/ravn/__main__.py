@@ -87,8 +87,14 @@ def _check(settings: Settings) -> None:
     if settings.redis_url is not None:
         # No URL printed: it may embed a password (NFR-SEC-01).
         print(
-            f"reply cache: redis enabled (key prefix {settings.redis_key_prefix!r},"
-            f" ttl {settings.cache_ttl}, error ttl {settings.cache_error_ttl})"
+            f"redis: reply cache and task event log enabled (key prefix"
+            f" {settings.redis_key_prefix!r}, ttl {settings.cache_ttl},"
+            f" error ttl {settings.cache_error_ttl})"
+        )
+    else:
+        print(
+            "warning: RAVN_REDIS_URL is not set; only the per-provider SQLite cache runs and"
+            " the task event log falls back to the SQLite task_events table (ADR-0015)"
         )
     print(
         f"ok: {len(functions)} lookup functions, {len(subscribers)} subscribers,"
@@ -113,14 +119,23 @@ async def _serve(settings: Settings) -> None:
         log.warning("RAVN_API_TOKEN is not set: the API and the MCP endpoint refuse every call")
     if services.reply_cache is not None:
         # Connect at startup so a bad RAVN_REDIS_URL is visible immediately; a failed
-        # ping only warns — lookups then degrade to cache misses (FR-ENG-14).
+        # ping only warns — lookups then degrade to cache misses and events are lost
+        # (FR-ENG-14, ADR-0015).
         if await services.reply_cache.ping():
             log.notice(
-                "reply cache connected",
+                "redis connected: reply cache and task event log",
                 extra={"key_prefix": settings.redis_key_prefix, "ttl": str(settings.cache_ttl)},
             )
         else:
-            log.warning("reply cache is not reachable; running without the persistent reply cache")
+            log.warning(
+                "redis is not reachable; running without the persistent reply cache,"
+                " and event log writes are lost until Redis returns (ADR-0015)"
+            )
+    else:
+        log.warning(
+            "RAVN_REDIS_URL is not set: the task event log falls back to the SQLite"
+            " task_events table (ADR-0015)"
+        )
     server = uvicorn.Server(
         uvicorn.Config(
             create_app(services),

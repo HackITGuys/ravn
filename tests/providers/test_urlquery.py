@@ -38,8 +38,12 @@ def _search_route(case: Any) -> respx.Route:
 
 @respx.mock
 async def test_report_with_detections(make_provider: MakeProvider, fixture_json: Fixture) -> None:
-    route = _search_route(fixture_json("urlquery", "report_malicious"))
+    case = fixture_json("urlquery", "report_malicious")
+    route = _search_route(case)
     finding = await make_provider(URLqueryProvider, urlquery_api_key=KEY).run_lookup(URL, {})
+
+    # The entire original response is stored (ADR-0017); the output trims it, not here.
+    assert finding.raw == case
 
     request = route.calls.last.request
     assert request.url.params["query"] == 'url.addr:"example.com/login"'
@@ -76,10 +80,11 @@ async def test_report_without_alerts_is_not_a_verdict(
 
 @respx.mock
 async def test_no_report_is_not_found(make_provider: MakeProvider, fixture_json: Fixture) -> None:
-    _search_route(fixture_json("urlquery", "no_report"))
+    case = fixture_json("urlquery", "no_report")
+    _search_route(case)
     finding = await make_provider(URLqueryProvider, urlquery_api_key=KEY).run_lookup(URL, {})
     assert finding.status == "not_found"
-    assert finding.raw["query"] == 'url.addr:"example.com/login"'
+    assert finding.raw == case  # the entire original response, not a summary of it
 
 
 @respx.mock

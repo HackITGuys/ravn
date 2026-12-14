@@ -70,7 +70,7 @@ This waits until the team knows MISP well enough to run it. The idea: MISP inges
 - [ ] MISP lookups: add warninglist hits (`/warninglists/checkValue`), sightings, the number of correlating events, and feed-cache search
 - [ ] Incremental MISP API sync: a timestamp cursor instead of re-pulling `last: 30d` every time
 - [ ] Perhaps: forward polled TAXII objects into MISP. Ravn would then write to MISP, so this needs its own ADR
-- [ ] Alternatives: OpenCTI if partners mostly share over TAXII. ClickHouse only for high-volume data such as passive DNS or sensor logs. (Redis is now in use as the shared reply cache — ADR-0014 — not as a queue or broker.)
+- [ ] Alternatives: OpenCTI if partners mostly share over TAXII. ClickHouse only for high-volume data such as passive DNS or sensor logs. (Redis is now in use as the shared reply cache and the task event log — ADR-0014/0015/0016 — not as a queue or broker.)
 
 ## Phase 2: functions
 

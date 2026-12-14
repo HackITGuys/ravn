@@ -228,7 +228,8 @@ class URLqueryProvider(BaseProvider):
             return self.not_found(ioc)
         response.raise_for_status()  # turned into an error finding by run_lookup()
 
-        payload = _SearchResponse.model_validate(response.json())
+        body: dict[str, Any] = response.json()
+        payload = _SearchResponse.model_validate(body)
         if not payload.success:
             code = (payload.error.error if payload.error else None) or ""
             raise ProviderError(f"urlquery rejected the search ({code[:40] or 'no code'})")
@@ -236,7 +237,8 @@ class URLqueryProvider(BaseProvider):
             raise ValueError("urlquery returned no data")
         reports = [report for report in payload.data.items if _matches(report, ioc.value)]
         if not reports:
-            return self.not_found(ioc, raw={"query": expression, "items": []})
+            # The entire original response is stored; the output trims it (ADR-0017).
+            return self.not_found(ioc, raw=body)
 
         # Newest first: the search order is the vendor's, and a report is dated.
         report = max(reports, key=lambda item: item.date or "")
@@ -263,7 +265,7 @@ class URLqueryProvider(BaseProvider):
             ],
             tags=report.tags,
             links=[f"{UI_URL}{quote(link_id, safe='')}"] if link_id else [],
-            raw={"report": report.model_dump(by_alias=True, mode="json")},
+            raw=body,  # the entire original response, every report the search returned
         )
 
 
