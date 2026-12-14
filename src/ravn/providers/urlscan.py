@@ -16,7 +16,7 @@ from typing import Any, ClassVar
 
 from pydantic import BaseModel, ConfigDict
 
-from ravn.core.models import Finding, IoC, IoCType, Verdict
+from ravn.core.models import ErrorType, Finding, IoC, IoCType, Verdict
 from ravn.core.ratelimit import RateLimit
 from ravn.intel.tlp import TLP
 from ravn.providers.base import BaseProvider, ProviderError, fact
@@ -104,7 +104,7 @@ class URLscanProvider(BaseProvider):
         """
         if ioc.type is not IoCType.URL:
             # Search accepts domains and addresses; a scan only accepts a URL.
-            return self.skipped(ioc, "urlscan can only scan a URL")
+            return self.skipped(ioc, "urlscan can only scan a URL", type=ErrorType.UNSUPPORTED)
         api_key = self.settings.urlscan_api_key
         if api_key is None:
             # A key is not needed for search, so the source is configured without one.

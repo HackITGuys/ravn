@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
 
 from ravn.config import Settings
 
@@ -58,3 +62,30 @@ def test_a_set_path_survives(tmp_path: Path) -> None:
     settings = _settings(tmp_path, RAVN_LOOKUPS_DIR=str(tmp_path / "extra"))
 
     assert settings.lookups_dir == tmp_path / "extra"
+
+
+def test_reply_cache_settings_default_to_off_with_72h_and_5m(tmp_path: Path) -> None:
+    """FR-ENG-14: no RAVN_REDIS_URL means no reply cache; valid 72 h, failed much less."""
+    settings = _settings(tmp_path)
+
+    assert settings.redis_url is None
+    assert settings.redis_key_prefix == "ravn"
+    assert settings.cache_ttl == timedelta(hours=72)
+    assert settings.cache_error_ttl == timedelta(minutes=5)
+
+
+def test_redis_url_accepts_redis_and_rediss_only(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, RAVN_REDIS_URL="redis://localhost:6379/0")
+    assert settings.redis_url is not None
+    assert settings.redis_url.get_secret_value() == "redis://localhost:6379/0"
+    tls = _settings(tmp_path, RAVN_REDIS_URL="rediss://cache.example.com:6380/2")
+    assert tls.redis_url is not None
+    assert tls.redis_url.get_secret_value() == "rediss://cache.example.com:6380/2"
+    with pytest.raises(ValidationError):
+        _settings(tmp_path, RAVN_REDIS_URL="http://localhost:6379")
+
+
+def test_redis_url_is_a_secret_so_a_password_stays_out_of_logs(tmp_path: Path) -> None:
+    """NFR-SEC-01: the URL may embed a password, so it is a SecretStr and gets redacted."""
+    settings = _settings(tmp_path, RAVN_REDIS_URL="rediss://:s3cret@cache.example.com:6380/0")
+    assert any("s3cret" in value for value in settings.secret_values())

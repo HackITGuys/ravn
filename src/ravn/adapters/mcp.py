@@ -2,9 +2,11 @@
 
 The tools come from the loaded lookup set, so a function an operator adds to
 `RAVN_LOOKUPS_DIR` is a tool on the next start, with the name `lookup_<function>`. A call runs
-the same engine as `POST /v1/lookup/{function}` (FR-IF-06) and answers with **the raw payload of
-every source**: `data` is what the source returned, unmodified and unstandardised. A shape shared
-by all the tools can come later without renaming any of them.
+the same engine as `POST /v1/lookup/{function}` (FR-IF-06) and answers with the **standard IOC
+response** (ADR-0013): the same `LookupResponse` the REST API returns, whose `entries` is a flat
+list with one object per (service, indicator). Every entry carries what was looked up, the
+result that service got, and — when the lookup failed — the standard error definition
+`error: {code, type, message}`.
 
 The endpoint is mounted at `/mcp` on the API app, so there is one process, one port and one
 token (ADR-0006): a request without the bearer token is refused, exactly like a `/v1` call.
@@ -30,8 +32,8 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from ravn import __version__
 from ravn.core.engine import LookupRefusedError
 from ravn.core.lookups import LookupDef
-from ravn.core.models import Finding, LookupResult
 from ravn.core.models import Request as RavnRequest
+from ravn.core.output import response_of
 from ravn.services import Services
 
 MCP_PATH = "/mcp"
@@ -57,6 +59,15 @@ QueryTLP = Annotated[
         )
     ),
 ]
+NoCache = Annotated[
+    bool,
+    Field(
+        description=(
+            "Bypass the caches for this call (default false): nothing is read from them and "
+            "nothing is written to them, so the sources are asked again."
+        )
+    ),
+]
 
 
 def build_mcp(services: Services) -> MCPServer:
@@ -67,28 +78,33 @@ def build_mcp(services: Services) -> MCPServer:
         version=__version__,
         instructions=(
             "Ravn enriches indicators with threat-intelligence sources. Every tool answers one "
-            "question about one indicator and returns, per source, the raw JSON that source "
-            "returned in `data`. Rows without data say why in `status` and `error`."
+            "question about one indicator and returns the standard IOC response: `entries` is a "
+            "list with one object per source per indicator, each carrying the `service`, the "
+            "`ioc` looked up, the result in `status`/`verdict`/`data`, and — on failure — the "
+            "standard `error` object `{code, type, message}`."
         ),
     )
 
-    async def ask(definition: LookupDef, value: str, tlp: str | None) -> dict[str, Any]:
+    async def ask(
+        definition: LookupDef, value: str, tlp: str | None, no_cache: bool = False
+    ) -> dict[str, Any]:
         try:
             request = RavnRequest(
-                lookup=definition.name, kind="lookup", query_tlp=engine.query_tlp(tlp)
+                lookup=definition.name,
+                kind="lookup",
+                query_tlp=engine.query_tlp(tlp),
+                use_cache=not no_cache,
             )
             results = await engine.run_targets(request, engine.targets(definition, value))
         except (LookupRefusedError, ValueError) as exc:
             raise ToolError(_caller_message(exc)) from exc
-        return {
-            "lookup": definition.name,
-            "targets": len(results),
-            "results": [_payload(result) for result in results],
-        }
+        return response_of(results).model_dump(mode="json")
 
     def register(definition: LookupDef) -> None:
-        async def tool(value: Indicator, tlp: QueryTLP = None) -> dict[str, Any]:
-            return await ask(definition, value, tlp)
+        async def tool(
+            value: Indicator, tlp: QueryTLP = None, no_cache: NoCache = False
+        ) -> dict[str, Any]:
+            return await ask(definition, value, tlp, no_cache)
 
         accepts = ", ".join(item.value for item in definition.accepts)
         server.add_tool(
@@ -118,29 +134,6 @@ def create_endpoint(server: MCPServer, expected_token: bytes | None) -> ASGIApp:
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False)
     )
     return _BearerAuth(StreamableHTTPASGIApp(server.session_manager), expected_token)
-
-
-def _payload(result: LookupResult) -> dict[str, Any]:
-    """One indicator's answer: the same for every tool until the output is standardised."""
-    return {
-        "ioc": {"type": result.ioc.type.value, "value": result.ioc.value},
-        "verdict": result.verdict.value,
-        "tlp": result.tlp.value,
-        "sources": [_source(finding) for finding in result.findings],
-    }
-
-
-def _source(finding: Finding) -> dict[str, Any]:
-    row: dict[str, Any] = {
-        "provider": finding.provider,
-        "name": finding.provider_name,
-        "status": finding.status,
-        "tlp": finding.tlp.value,
-        "data": finding.raw,
-    }
-    if finding.error:
-        row["error"] = finding.error
-    return row
 
 
 def _caller_message(exc: LookupRefusedError | ValueError) -> str:

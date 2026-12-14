@@ -21,7 +21,7 @@ The FastAPI service is the product ([ADR-0007](docs/adr/0007-api-first-scope.md)
 - [ ] Microsoft MSRC provider: CVE detail, affected products and KBs, and lookup by KB number
 - [ ] Decide where the OpenAPI schema is published as a versioned contract
 - [ ] Stream task events over a WebSocket instead of the long-poll on `GET /v1/tasks/{id}/events?after=&wait=`
-- [ ] Standardise what an MCP tool returns. Today every tool answers with each source's raw payload ([ADR-0012](docs/adr/0012-mcp-streamable-http.md)); give the tools one shape once there are callers to ask
+- [ X ] Standardise what an MCP tool returns. Every lookup answer — REST, MCP and `GET /v1/results/{id}/json` — is now the standard IOC response: a flat `entries` list of (service, indicator) objects with a standard `error` definition ([ADR-0013](docs/adr/0013-standard-ioc-response.md), FR-OUT-07)
 - [ ] Scans and tasks over MCP, so an assistant can submit an indicator. Needs a decision about how it follows the event log ([ADR-0011](docs/adr/0011-scans-are-tasks.md))
 
 ## Removed, and not coming back
@@ -70,7 +70,7 @@ This waits until the team knows MISP well enough to run it. The idea: MISP inges
 - [ ] MISP lookups: add warninglist hits (`/warninglists/checkValue`), sightings, the number of correlating events, and feed-cache search
 - [ ] Incremental MISP API sync: a timestamp cursor instead of re-pulling `last: 30d` every time
 - [ ] Perhaps: forward polled TAXII objects into MISP. Ravn would then write to MISP, so this needs its own ADR
-- [ ] Alternatives: OpenCTI if partners mostly share over TAXII. ClickHouse only for high-volume data such as passive DNS or sensor logs. Redis only as a shared cache
+- [ ] Alternatives: OpenCTI if partners mostly share over TAXII. ClickHouse only for high-volume data such as passive DNS or sensor logs. (Redis is now in use as the shared reply cache — ADR-0014 — not as a queue or broker.)
 
 ## Phase 2: functions
 

@@ -192,6 +192,69 @@ async def test_events_can_be_read_incrementally(runner: Callable[..., TaskRunner
     assert await tasks.events(job.id, after=99, wait=0) == []
 
 
+MD5_A = "a" * 32
+SHA256_B = "b" * 64
+
+
+class _HashFeed(_Stub):
+    """A source whose hash answer carries the file's other hashes."""
+
+    name: ClassVar[str] = "hashfeed"
+    display_name: ClassVar[str] = "HashFeed"
+    ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.MD5, IoCType.SHA256})
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.calls: list[str] = []
+
+    async def lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
+        self.calls.append(ioc.value)
+        return self.finding(
+            ioc,
+            verdict=Verdict.MALICIOUS,
+            facts=[fact("Seen by", "hashfeed")],
+            raw={"md5": MD5_A, "sha256": SHA256_B},
+        )
+
+
+async def test_hash_targets_run_in_series_and_dedupe(
+    settings_factory: Callable[..., Settings], db: Database, http_client: httpx.AsyncClient
+) -> None:
+    """A bulk task holding an MD5 and its SHA256 asks the source once, not twice."""
+    config = settings_factory()
+    functions = LookupSet(
+        lookups={
+            "hash": LookupDef.model_validate(
+                {
+                    "name": "hash",
+                    "description": "hash",
+                    "accepts": ["md5", "sha256"],
+                    "providers": [{"name": "hashfeed"}],
+                }
+            )
+        },
+        scans={},
+    )
+    feed = _HashFeed(config, http_client)
+    engine = Engine(config, functions, {"hashfeed": feed}, ResultStore(db, config.result_retention))
+    store = TaskStore(db, config.result_retention, config.result_retention)
+    publisher = Publisher({"audit": SubscriberDef(name="audit", kind="log")}, http_client)
+    runner = TaskRunner(config, functions, engine, store, publisher)
+
+    job = runner.create_task(f"{MD5_A}, {SHA256_B}", TLP.GREEN)
+    assert [t.lookup for t in job.targets] == ["hash", "hash"]
+    await runner.drain()
+
+    finished = await store.get(job.id)
+    assert finished is not None and finished.state is JobState.FINISHED
+    assert [t.state for t in finished.targets] == [TargetState.FINISHED, TargetState.FINISHED]
+    assert feed.calls == [MD5_A]  # the SHA256 target was served from the MD5 lookup
+    results = [await engine.results.get(t.result_id or "") for t in finished.targets]
+    assert all(r is not None for r in results)
+    sha_result = next(r for r in results if r is not None and r.ioc.value == SHA256_B)
+    assert all(f.cached for f in sha_result.findings)
+
+
 async def test_an_unsupported_indicator_is_reported_not_run(
     runner: Callable[..., TaskRunner],
 ) -> None:

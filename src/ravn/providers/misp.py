@@ -87,8 +87,10 @@ class MISPProvider(BaseProvider):
             TLP.most_restrictive((self._attribute_tlp(a) for a in attributes), self.tlp),
         )
 
-    async def run(self, ioc: IoC, params: Mapping[str, Any]) -> list[Finding]:
-        combined = await self.run_lookup(ioc, params)
+    async def run(
+        self, ioc: IoC, params: Mapping[str, Any], *, use_cache: bool = True
+    ) -> list[Finding]:
+        combined = await self.run_lookup(ioc, params, use_cache=use_cache)
         attributes = combined.raw.get("attributes")
         if combined.status != "ok" or not isinstance(attributes, list):
             return [combined]

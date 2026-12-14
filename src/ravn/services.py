@@ -7,10 +7,11 @@ from datetime import datetime
 from pathlib import Path
 
 import httpx
+from redis.asyncio import Redis
 
 from ravn import USER_AGENT
 from ravn.config import Settings
-from ravn.core.cache import Cache
+from ravn.core.cache import Cache, ReplyCache
 from ravn.core.db import Database
 from ravn.core.engine import Engine
 from ravn.core.jobs import TaskRunner, TaskStore
@@ -36,6 +37,9 @@ class Services:
     db: Database
     http: httpx.AsyncClient
     cache: Cache
+    reply_cache: ReplyCache | None
+    """The persistent reply cache; None when RAVN_REDIS_URL is not set."""
+
     store: IntelStore
     providers: dict[str, BaseProvider]
     lookups: LookupSet
@@ -53,6 +57,8 @@ class Services:
         await self.runner.drain()
         for provider in self.providers.values():
             await provider.aclose()
+        if self.reply_cache is not None:
+            await self.reply_cache.aclose()
         await self.http.aclose()
         self.db.close()
 
@@ -84,12 +90,18 @@ def build_services(settings: Settings, *, database: Path | str | None = None) ->
         headers={"User-Agent": USER_AGENT},
     )
     cache = Cache(db)
+    reply_cache: ReplyCache | None = None
+    if settings.redis_url is not None:
+        reply_cache = ReplyCache(
+            Redis.from_url(settings.redis_url.get_secret_value(), decode_responses=True),
+            prefix=settings.redis_key_prefix,
+        )
     store = IntelStore(db)
     providers = build_providers(settings, http, cache=cache, store=store)
     results = ResultStore(db, settings.result_retention)
     tasks = TaskStore(db, settings.result_retention, settings.result_retention)
     publisher = Publisher(subscribers, http)
-    engine = Engine(settings, functions, providers, results)
+    engine = Engine(settings, functions, providers, results, reply_cache=reply_cache)
     runner = TaskRunner(settings, functions, engine, tasks, publisher)
     feeds = FeedManager(load_feeds(settings.config_dir / "feeds.yaml"), store)
     return Services(
@@ -97,6 +109,7 @@ def build_services(settings: Settings, *, database: Path | str | None = None) ->
         db=db,
         http=http,
         cache=cache,
+        reply_cache=reply_cache,
         store=store,
         providers=providers,
         lookups=functions,

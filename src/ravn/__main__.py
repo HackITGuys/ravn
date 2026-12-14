@@ -84,6 +84,12 @@ def _check(settings: Settings) -> None:
         raise SystemExit(f"configuration error: {exc}") from exc
     if settings.api_token is None:
         print("warning: RAVN_API_TOKEN is not set; the API and the MCP endpoint refuse every call")
+    if settings.redis_url is not None:
+        # No URL printed: it may embed a password (NFR-SEC-01).
+        print(
+            f"reply cache: redis enabled (key prefix {settings.redis_key_prefix!r},"
+            f" ttl {settings.cache_ttl}, error ttl {settings.cache_error_ttl})"
+        )
     print(
         f"ok: {len(functions)} lookup functions, {len(subscribers)} subscribers,"
         f" {len(feeds.feeds)} feeds"
@@ -105,6 +111,16 @@ async def _serve(settings: Settings) -> None:
     services = build_services(settings)
     if settings.api_token is None:
         log.warning("RAVN_API_TOKEN is not set: the API and the MCP endpoint refuse every call")
+    if services.reply_cache is not None:
+        # Connect at startup so a bad RAVN_REDIS_URL is visible immediately; a failed
+        # ping only warns — lookups then degrade to cache misses (FR-ENG-14).
+        if await services.reply_cache.ping():
+            log.notice(
+                "reply cache connected",
+                extra={"key_prefix": settings.redis_key_prefix, "ttl": str(settings.cache_ttl)},
+            )
+        else:
+            log.warning("reply cache is not reachable; running without the persistent reply cache")
     server = uvicorn.Server(
         uvicorn.Config(
             create_app(services),

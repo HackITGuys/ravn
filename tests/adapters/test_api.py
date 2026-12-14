@@ -11,9 +11,11 @@ from typing import Any, ClassVar
 import httpx
 import pytest
 
+from conftest import FakeRedis
 from ravn.__main__ import _check
 from ravn.adapters.api import create_app
 from ravn.config import Settings
+from ravn.core.cache import ReplyCache
 from ravn.core.jobs import JobState
 from ravn.core.lookups import LookupDef, LookupSet
 from ravn.core.models import Finding, IoC, IoCType, Verdict
@@ -107,15 +109,49 @@ async def test_health_and_auth(services: Services) -> None:
 
 
 async def test_run_a_lookup_and_export_it(services: Services) -> None:
-    """FR-IF-03: one indicator in, one result out, exportable by its own id."""
+    """FR-IF-03 / FR-OUT-07: one indicator in, the standard IOC response out, exportable by id."""
     async with _client(create_app(services)) as client:
         response = await client.post("/v1/lookup/ip", json={"value": "8.8.8.8"}, headers=AUTH)
         assert response.status_code == 200
         body = response.json()
         assert body["lookup"] == "ip" and body["kind"] == "lookup" and body["targets"] == 1
-        result = body["results"][0]
+        # The per-indicator headline keeps the aggregate verdict and the query TLP, and no
+        # caller context beyond that (ADR-0008).
+        (result,) = body["results"]
         assert result["verdict"] == "malicious"
-        assert set(result["request"]) == {"lookup", "kind", "query_tlp"}  # no caller context
+        assert set(result) == {
+            "id",
+            "ioc",
+            "query_tlp",
+            "verdict",
+            "tlp",
+            "started_at",
+            "finished_at",
+        }
+        # The entries are the standard list of objects: one per (service, indicator), each
+        # carrying what was looked up and the result that service got. Every declared source
+        # answers, even a disabled one.
+        entries = body["entries"]
+        assert len(entries) == 11
+        by_service = {entry["service"]: entry for entry in entries}
+        entry = by_service["abuseipdb"]
+        assert entry["service_name"] == "Stub"
+        assert entry["lookup"] == "ip" and entry["kind"] == "lookup"
+        assert entry["ioc"] == {"type": "ipv4", "value": "8.8.8.8", "original": "8.8.8.8"}
+        assert entry["result_id"] == result["id"]
+        assert entry["status"] == "ok" and entry["verdict"] == "malicious"
+        assert entry["error"] is None
+        # A source that is not built in this fixture is a standard error entry, not a gap.
+        disabled = by_service["shodan"]
+        assert disabled["status"] == "skipped"
+        assert disabled["error"] == {
+            "code": None,
+            "type": "disabled",
+            "message": "disabled by configuration",
+        }
+        # Retrieving the fetched data returns the same standard structure.
+        fetched = await client.get(f"/v1/results/{result['id']}/json", headers=AUTH)
+        assert fetched.status_code == 200 and fetched.json() == body
         stix = await client.get(f"/v1/results/{result['id']}/stix", headers=AUTH)
         assert stix.status_code == 200 and stix.json()["type"] == "bundle"
         misp = await client.get(f"/v1/results/{result['id']}/misp", headers=AUTH)
@@ -124,6 +160,84 @@ async def test_run_a_lookup_and_export_it(services: Services) -> None:
         assert (
             await client.get(f"/v1/results/{result['id']}/pdf", headers=AUTH)
         ).status_code == 404
+
+
+async def test_no_cache_bypasses_the_reply_cache(services: Services, fake_redis: FakeRedis) -> None:
+    """FR-ENG-14: `no_cache: true` on the function bypasses the reply cache, read and write."""
+    calls: list[str] = []
+
+    class _Counting(BaseProvider):
+        name: ClassVar[str] = "abuseipdb"
+        display_name: ClassVar[str] = "Stub"
+        ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.IPV4})
+
+        async def lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
+            calls.append(ioc.value)
+            return self.finding(ioc, verdict=Verdict.MALICIOUS, facts=[fact("Score", "99")])
+
+    services.engine.providers = {"abuseipdb": _Counting(services.settings, services.http)}
+    services.engine.reply_cache = ReplyCache(fake_redis, prefix="ravn")
+
+    def abuse_entry(response: httpx.Response) -> dict[str, Any]:
+        (entry,) = [e for e in response.json()["entries"] if e["service"] == "abuseipdb"]
+        return entry
+
+    async with _client(create_app(services)) as client:
+        first = await client.post("/v1/lookup/ip", json={"value": "8.8.8.8"}, headers=AUTH)
+        second = await client.post("/v1/lookup/ip", json={"value": "8.8.8.8"}, headers=AUTH)
+        third = await client.post(
+            "/v1/lookup/ip", json={"value": "8.8.8.8", "no_cache": True}, headers=AUTH
+        )
+
+    assert first.status_code == second.status_code == third.status_code == 200
+    assert calls == ["8.8.8.8", "8.8.8.8"]  # the second call was a cache hit, the third not
+    assert not abuse_entry(first)["cached"]
+    assert abuse_entry(second)["cached"]
+    assert not abuse_entry(third)["cached"]
+
+
+async def test_a_failed_source_is_a_standard_error_entry(services: Services) -> None:
+    """FR-OUT-07: a failed lookup is an entry with the standard error {code, type, message}."""
+
+    class _Forbidden(BaseProvider):
+        name: ClassVar[str] = "broken"
+        display_name: ClassVar[str] = "Broken"
+        ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.IPV4})
+
+        async def lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
+            request = httpx.Request("GET", "https://broken.example/")
+            raise httpx.HTTPStatusError(
+                "forbidden", request=request, response=httpx.Response(403, request=request)
+            )
+
+    functions = LookupSet(
+        lookups={
+            "ip": LookupDef.model_validate(
+                {
+                    "name": "ip",
+                    "description": "ip",
+                    "accepts": ["ipv4"],
+                    "providers": [{"name": "broken"}],
+                }
+            )
+        },
+        scans={},
+    )
+    services.lookups = functions
+    services.engine.functions = functions
+    services.runner.functions = functions
+    services.engine.providers = {"broken": _Forbidden(services.settings, services.http)}
+    async with _client(create_app(services)) as client:
+        response = await client.post("/v1/lookup/ip", json={"value": "8.8.8.8"}, headers=AUTH)
+        assert response.status_code == 200
+        (entry,) = response.json()["entries"]
+    assert entry["service"] == "broken" and entry["status"] == "error"
+    assert entry["error"] == {
+        "code": 403,
+        "type": "http",
+        "message": "access denied by the source",
+    }
+    assert entry["data"] == {}
 
 
 async def test_an_unknown_function_is_a_404_and_bad_input_a_422(services: Services) -> None:

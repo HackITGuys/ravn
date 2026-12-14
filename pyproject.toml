@@ -18,6 +18,7 @@ dependencies = [
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.4",
     "pyyaml>=6.0.4",
+    "redis>=5.2",
     "requests>=2.32",
     "shodan>=1.31",
     "stix2>=3.0.1",

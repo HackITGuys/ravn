@@ -36,8 +36,9 @@ from ravn.core.engine import LookupRefusedError
 from ravn.core.ioc import IoCError
 from ravn.core.jobs import Job, JobKind, JobState, TaskEvent
 from ravn.core.lookups import LookupDef, LookupKind, ProviderRef
-from ravn.core.models import IoC, LookupResult
+from ravn.core.models import IoC
 from ravn.core.models import Request as RavnRequest
+from ravn.core.output import LookupResponse, response_of
 from ravn.health import HealthReport, ProviderStatus, build_report, provider_statuses
 from ravn.intel import misp, stix
 from ravn.metrics import REGISTRY
@@ -52,6 +53,9 @@ class LookupInput(BaseModel):
     value: str = Field(min_length=1, max_length=2048)
     """One indicator; `/lookup/ip` also takes a CIDR block or an `a-b` range."""
     tlp: str | None = None
+    no_cache: bool = False
+    """Bypass the caches for this call: nothing is read from them and nothing is written to
+    them, so the sources are asked again (FR-ENG-14)."""
 
 
 class ScanInput(LookupInput):
@@ -59,12 +63,8 @@ class ScanInput(LookupInput):
     """Configured sinks to publish the finished scan task to (docs/configuration.md)."""
 
 
-class LookupOutput(BaseModel):
-    lookup: str
-    kind: LookupKind
-    targets: int
-    """How many indicators were looked up: 1, except for an expanded CIDR or range."""
-    results: list[LookupResult]
+LookupOutput = LookupResponse
+"""The response of `POST /v1/lookup/{function}`: the standard IOC response (ADR-0013)."""
 
 
 class TaskInput(BaseModel):
@@ -159,12 +159,14 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
 
     Auth = Depends(authenticated)
 
-    def build_request(kind: LookupKind, function: str, tlp: str | None) -> RavnRequest:
+    def build_request(
+        kind: LookupKind, function: str, tlp: str | None, no_cache: bool = False
+    ) -> RavnRequest:
         try:
             query_tlp = engine.query_tlp(tlp)
         except ValueError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
-        return RavnRequest(lookup=function, kind=kind, query_tlp=query_tlp)
+        return RavnRequest(lookup=function, kind=kind, query_tlp=query_tlp, use_cache=not no_cache)
 
     def check_subscribers(names: list[str]) -> list[str]:
         unknown = services.publisher.unknown(names)
@@ -295,7 +297,7 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
         found, submits the indicator; it finishes when the submission is accepted.
         """
         definition = definition_or_404("scan", function)
-        request = build_request("scan", definition.name, body.tlp)
+        request = build_request("scan", definition.name, body.tlp, body.no_cache)
         checked = check_subscribers(body.subscribers)
         try:
             prepared = engine.prepare(request, body.value)
@@ -303,10 +305,12 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
             raise _refusal(exc) from exc
         except IoCError as exc:
             raise _invalid(exc) from exc
-        return services.runner.create_scan(definition, prepared.ioc, request.query_tlp, checked)
+        return services.runner.create_scan(
+            definition, prepared.ioc, request.query_tlp, checked, use_cache=request.use_cache
+        )
 
     async def _run(kind: LookupKind, definition: LookupDef, body: LookupInput) -> LookupOutput:
-        request = build_request(kind, definition.name, body.tlp)
+        request = build_request(kind, definition.name, body.tlp, body.no_cache)
         targets = parse_targets(definition, body.value)
         try:
             results = await engine.run_targets(request, targets)
@@ -314,9 +318,7 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
             raise _refusal(exc) from exc
         except IoCError as exc:
             raise _invalid(exc) from exc
-        return LookupOutput(
-            lookup=definition.name, kind=kind, targets=len(results), results=results
-        )
+        return response_of(results)
 
     # --- asynchronous tasks
 
@@ -385,11 +387,14 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
         result = await services.results.get(result_id)
         if result is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "no such result")
+        if fmt == "json":
+            # Retrieving the fetched data: the same standard IOC response the lookup returned.
+            return response_of([result]).model_dump(mode="json")
         if fmt == "stix":
             return stix.export_bundle(result)
         if fmt == "misp":
             return misp.export_event(result)
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "format must be stix or misp")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "format must be json, stix or misp")
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next: Any) -> Response:

@@ -72,8 +72,9 @@ CREATE TABLE IF NOT EXISTS feed_state (
 """
 
 
-_SCHEMA_VERSION = 2
-"""2 renamed `TaskResult.task` to `LookupResult.lookup`, so stored payloads no longer parse."""
+_SCHEMA_VERSION = 3
+"""3 made `Finding.error` an `ErrorInfo` object (code/type/message), so stored cache and
+result payloads no longer parse. 2 renamed `TaskResult.task` to `LookupResult.lookup`."""
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
@@ -81,6 +82,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
     version = int(conn.execute("PRAGMA user_version").fetchone()[0])
     if version < _SCHEMA_VERSION:
         conn.execute("DROP TABLE IF EXISTS results")
+        conn.execute("DROP TABLE IF EXISTS cache")
         conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
 
 

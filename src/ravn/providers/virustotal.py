@@ -21,7 +21,7 @@ from urllib.parse import quote
 
 import vt
 
-from ravn.core.models import Fact, Finding, IoC, IoCType, Verdict
+from ravn.core.models import ErrorType, Fact, Finding, IoC, IoCType, Verdict
 from ravn.core.ratelimit import RateLimit
 from ravn.intel.tlp import TLP
 from ravn.providers.base import BaseProvider, ProviderError, fact
@@ -155,7 +155,9 @@ class VirusTotalProvider(BaseProvider):
             return await self._submit_url(ioc)
         if ioc.type in _FILE_TYPES:
             return await self._submit_file(ioc, params)
-        return self.skipped(ioc, "VirusTotal cannot submit this indicator type")
+        return self.skipped(
+            ioc, "VirusTotal cannot submit this indicator type", type=ErrorType.UNSUPPORTED
+        )
 
     async def _submit_url(self, ioc: IoC) -> Finding:
         analysis: Any = await self._scan(self.sdk.scan_url_async, ioc.value)
@@ -178,7 +180,11 @@ class VirusTotalProvider(BaseProvider):
         # TODO: verify. `path` is Ravn's own name for the sample to upload; the parameter list
         # of a submit lookup belongs to the lookup file schema (tasks/, docs/commands.md).
         if not isinstance(path, str) or not path:
-            return self.skipped(ioc, "file upload needs the sample: no `path` was given")
+            return self.skipped(
+                ioc,
+                "file upload needs the sample: no `path` was given",
+                type=ErrorType.UNSUPPORTED,
+            )
         try:
             sample = await asyncio.to_thread(Path(path).open, "rb")  # never block the loop
         except OSError as exc:

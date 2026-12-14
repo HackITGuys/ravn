@@ -22,18 +22,33 @@ POST /v1/lookup/ip          {"value": "8.8.8.8", "tlp": "green"}
 Authorization: Bearer $RAVN_API_TOKEN
 ```
 
-The response is a `LookupOutput` ([architecture.md §4](architecture.md#4-data-model)):
+The response is the **standard IOC response** ([ADR-0013](adr/0013-standard-ioc-response.md),
+[architecture.md §4 and §16](architecture.md#4-data-model)):
 
 - `lookup`, `kind`: which function answered, and whether it was a lookup or a scan
 - `targets`: how many indicators were looked up — 1, except for a CIDR block or a range
-- `results`: one `LookupResult` per target, each with:
+- `results`: one summary per target, each with:
   - `id`: UUIDv7, the handle for export
-  - `lookup`, `ioc` (`type`, `value`, `original`), `request` (`lookup`, `kind`, `query_tlp`)
-  - `findings`: one per source, plus one per MISP TLP and one per intel feed
-  - `verdict`, `tlp`, `started_at`, `finished_at`
+  - `ioc` (`type`, `value`, `original`), `query_tlp`
+  - the aggregate `verdict` and `tlp`, `started_at`, `finished_at`
+- `entries`: the flat list of objects, **one per (service, indicator)** — one per source, plus
+  one per MISP TLP and one per intel feed. Every entry has the same fields: what was looked up
+  (`service`, `service_name`, `lookup`, `kind`, `ioc`, `result_id`) and the result that service
+  got (`status`, `verdict`, `score`, `facts`, `tags`, `links`, `tlp`, the raw `data` payload,
+  `cached`, `fetched_at`), plus `error` when the lookup failed.
 
-The envelope is always a list, even for one indicator, because `/lookup/ip` can return
-several. A caller that expects one result reads `results[0]`.
+An indicator asked of several sources appears once per source, so `entries` grows with both
+axes: two hashes asked of five sources produce ten entries. Because every entry carries its own
+`service` and `ioc`, entries from different calls can be merged into one list.
+
+**Errors.** An entry whose lookup failed has `error` set to the standard error definition
+`{"code": …, "type": …, "message": …}`: `code` is the HTTP status the source answered with
+(`null` when the failure never reached a source), `type` is one of `http`, `timeout`, `quota`,
+`not_configured`, `disabled`, `opsec`, `unsupported`, `circuit_open`, `unsafe_request`,
+`unreachable`, `parse`, `provider`, `internal`, and `message` is the caller-readable text.
+
+The envelope is always a list under `entries`, even for one indicator, because `/lookup/ip`
+can return several targets. A caller that expects one result reads `results[0]`.
 
 **Errors:**
 
@@ -166,6 +181,23 @@ and every result is returned, TLP:RED included ([ADR-0006](adr/0006-open-access.
 at a glance how far you may share the result.
 [architecture.md §9](architecture.md#9-traffic-light-protocol-tlp) explains TLP in full.
 
+## The `no_cache` field
+
+Every lookup and scan takes an optional `no_cache` field (default `false`). With
+`no_cache: true` the call bypasses the caches entirely — nothing is read from them and
+nothing is written to them — so the sources are asked again:
+
+```text
+POST /v1/lookup/hash          {"value": "d41d8cd98f00b204e9800998ecf8427e", "no_cache": true}
+```
+
+Replies are otherwise cached in Redis when `RAVN_REDIS_URL` is set: one indicator (for
+example one MD5 hash) maps to its cached set of scans, valid replies for `RAVN_CACHE_TTL`
+(72 h by default), failed lookups for `RAVN_CACHE_ERROR_TTL` (5 m). Hash values a source
+reports inside a reply are indexed, so a hash that was only seen in a reply can be answered
+from the cache too. Entries served from the cache carry `cached: true`
+([ADR-0014](adr/0014-redis-reply-cache.md), FR-ENG-14).
+
 ## MCP tools
 
 The same lookups are reachable over MCP, so an assistant can ask them without an HTTP client
@@ -183,41 +215,57 @@ from `lookups/*.yaml` at startup: five tools ship today — `lookup_ip`, `lookup
 `RAVN_LOOKUPS_DIR` becomes a tool on the next start, and `tools/list` is how a client discovers
 the current names.
 
-Each tool takes the two fields `POST /v1/lookup/{function}` takes:
+Each tool takes the fields `POST /v1/lookup/{function}` takes:
 
 | Argument | Meaning |
 |---|---|
 | `value` | The indicator. `lookup_ip` also takes a CIDR block or an `a-b` range and expands it |
 | `tlp` | Optional OPSEC label of the question, as in [The `tlp` field](#the-tlp-field) |
+| `no_cache` | Optional. Bypass the caches for this call, as in [The `no_cache` field](#the-no_cache-field) |
 
-A call runs the same engine as the REST lookup and returns **the raw payload of every source** —
-no standardised facts yet, so that the shape can be committed to once there are callers:
+A call runs the same engine as the REST lookup and returns **the standard IOC response**
+([ADR-0013](adr/0013-standard-ioc-response.md)) — the same `LookupResponse` JSON the REST
+endpoint returns, so an assistant and an HTTP client see exactly the same structure:
 
 ```json
 {
   "lookup": "ip",
+  "kind": "lookup",
   "targets": 1,
   "results": [
-    {
-      "ioc": {"type": "ipv4", "value": "8.8.8.8"},
-      "verdict": "malicious",
-      "tlp": "clear",
-      "sources": [
-        {"provider": "abuseipdb", "name": "AbuseIPDB", "status": "ok", "tlp": "clear",
-         "data": {"ipAddress": "8.8.8.8", "abuseConfidenceScore": 100}},
-        {"provider": "shodan", "name": "Shodan", "status": "skipped", "tlp": "clear",
-         "data": {}, "error": "not configured"}
-      ]
-    }
+    {"id": "019a…", "ioc": {"type": "ipv4", "value": "8.8.8.8", "original": "8.8.8.8"},
+     "query_tlp": "green", "verdict": "malicious", "tlp": "clear",
+     "started_at": "…", "finished_at": "…"}
+  ],
+  "entries": [
+    {"service": "abuseipdb", "service_name": "AbuseIPDB", "lookup": "ip", "kind": "lookup",
+     "ioc": {"type": "ipv4", "value": "8.8.8.8", "original": "8.8.8.8"}, "result_id": "019a…",
+     "status": "ok", "verdict": "malicious", "score": 100, "facts": [], "tags": [],
+     "links": [], "tlp": "clear",
+     "data": {"ipAddress": "8.8.8.8", "abuseConfidenceScore": 100},
+     "error": null, "cached": false, "fetched_at": "…"},
+    {"service": "shodan", "service_name": "Shodan", "lookup": "ip", "kind": "lookup",
+     "ioc": {"type": "ipv4", "value": "8.8.8.8", "original": "8.8.8.8"}, "result_id": "019a…",
+     "status": "skipped", "verdict": "unknown", "score": null, "facts": [], "tags": [],
+     "links": [], "tlp": "clear", "data": {},
+     "error": {"code": null, "type": "not_configured",
+               "message": "not configured: set RAVN_SHODAN_API_KEY"},
+     "cached": false, "fetched_at": "…"}
   ]
 }
 ```
 
-- `targets` and `results` behave as in the REST envelope: a block or a range gives one result per
-  address.
-- `data` is exactly what the source returned, untrusted and unmodified. A row without data says
-  why in `status` and `error`.
-- The `verdict` and `tlp` are the same aggregation the REST API does.
+- `entries` is the flat list of objects, one per (service, indicator): a block or a range gives
+  one result per address, and each of those one entry per source.
+- Every entry has the same fields: `service` and `ioc` mark what the object is about; `status`,
+  `verdict`, `score`, `facts`, `tags`, `links`, `tlp` and `data` are the result that source got;
+  `result_id` traces the stored result.
+- `data` is exactly what the source returned, untrusted and unmodified. An entry whose lookup
+  failed carries the standard error definition in `error` — `{"code", "type", "message"}`, the
+  HTTP status when the source answered with one, else `null`; the `type` values are listed under
+  [Running a lookup](#running-a-lookup).
+- `results` carries the same aggregation the REST API does: one aggregate `verdict` and `tlp` per
+  indicator.
 
 Bad input is a tool error rather than a crash: a private or reserved address, an indicator the
 function does not accept, a block past `RAVN_CIDR_MAX_ADDRESSES` or an unknown `tlp` label comes
@@ -299,16 +347,23 @@ scan produced, and `finished` closes the task.
 /v1/tasks` and `POST /v1/scan/{function}` accept it; a name that is not configured is a 422. A
 sink that cannot be reached is logged and skipped; it never fails the task.
 
-## Export
+## Export and retrieval
 
 ```text
+GET /v1/results/{id}/json
 GET /v1/results/{id}/stix
 GET /v1/results/{id}/misp
 ```
 
-Returns the stored result with that ID as a STIX 2.1 bundle or a MISP event. Results are kept
-for `RAVN_RESULT_RETENTION` (default 24 h), and so are tasks and their events. There is no
-"latest result" route: the ID from the `LookupResult` is the only handle. An unknown ID or
+- `json` returns the stored result as **the standard IOC response**
+  ([ADR-0013](adr/0013-standard-ioc-response.md)) — the same structure the lookup returned, so
+  retrieving the fetched data (this is what bots and subscribers read after a task's
+  `target_finished` event) needs no second shape to learn.
+- `stix` returns it as a STIX 2.1 bundle, `misp` as a MISP event.
+
+Results are kept for `RAVN_RESULT_RETENTION` (default 24 h), and so are tasks and their events.
+There is no "latest result" route: the ID from the lookup result (in the `results` summaries,
+each `entry`'s `result_id`, or a task target's `result_id`) is the only handle. An unknown ID or
 format is a 404.
 
 ## Example

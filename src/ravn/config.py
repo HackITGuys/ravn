@@ -6,6 +6,7 @@ import os
 from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal, get_args
+from urllib.parse import urlsplit
 
 from pydantic import BeforeValidator, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -44,6 +45,22 @@ class Settings(BaseSettings):
     health_check_interval: Duration = timedelta(minutes=5)
     """How often the background reachability check runs; 0 switches it off."""
     health_probe_timeout_seconds: float = Field(default=3.0, gt=0)
+
+    # --- reply cache (Redis, FR-ENG-14)
+    redis_url: SecretStr | None = None
+    """Connection for the persistent reply cache, e.g. redis://localhost:6379/0.
+
+    Secret because the URL may embed a password. Unset: no reply cache; only the
+    per-provider SQLite cache runs."""
+
+    redis_key_prefix: str = "ravn"
+    """Prefix of every key Ravn writes to Redis."""
+
+    cache_ttl: Duration = timedelta(hours=72)
+    """How long a valid reply is cached (FR-ENG-14)."""
+
+    cache_error_ttl: Duration = timedelta(minutes=5)
+    """How long a failed lookup is cached: much less than a valid reply."""
 
     # --- interface (the HTTP API is the only one, ADR-0008)
     api_host: str = "0.0.0.0"
@@ -97,6 +114,15 @@ class Settings(BaseSettings):
     @classmethod
     def _strip_slash(cls, value: str | None) -> str | None:
         return value.rstrip("/") + "/" if value else None
+
+    @field_validator("redis_url")
+    @classmethod
+    def _redis_scheme(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None:
+            scheme = urlsplit(value.get_secret_value()).scheme
+            if scheme not in {"redis", "rediss"}:
+                raise ValueError("RAVN_REDIS_URL must start with redis:// or rediss://")
+        return value
 
     @model_validator(mode="before")
     @classmethod

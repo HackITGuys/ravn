@@ -1,7 +1,7 @@
-"""MCP over Streamable HTTP (FR-IF-09, ADR-0012).
+"""MCP over Streamable HTTP (FR-IF-09, ADR-0012, ADR-0013).
 
-The tools are derived from the lookup set and answer with the raw payload of every source, so
-these tests cover the tool list, the envelope, the failure modes and the transport itself.
+The tools are derived from the lookup set and answer with the standard IOC response, so these
+tests cover the tool list, the envelope, the entries, the failure modes and the transport.
 """
 
 from __future__ import annotations
@@ -14,9 +14,11 @@ import httpx
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
+from conftest import FakeRedis
 from ravn.adapters.api import create_app
 from ravn.adapters.mcp import MCP_PATH, build_mcp
 from ravn.config import Settings
+from ravn.core.cache import ReplyCache
 from ravn.core.lookups import LookupDef, LookupSet
 from ravn.core.models import Finding, IoC, IoCType, Verdict
 from ravn.providers.base import BaseProvider, fact
@@ -118,28 +120,65 @@ async def test_every_lookup_function_is_a_tool_and_no_scan_is(
     assert ip.description == ("Enrich an IP address, a CIDR block or a range. Accepts: ipv4, ipv6.")
     schema = ip.input_schema
     assert schema["required"] == ["value"]
-    assert set(schema["properties"]) == {"value", "tlp"}
+    assert set(schema["properties"]) == {"value", "tlp", "no_cache"}
     assert await built.aclose() is None
 
 
-async def test_a_call_returns_the_raw_payload_of_every_source(services: Services) -> None:
-    """The answer carries `data` as the source sent it, and no standardised facts."""
+async def test_a_call_returns_the_standard_ioc_response(services: Services) -> None:
+    """ADR-0013: `entries` is the flat list of (service, indicator) objects, one per source."""
     result = await build_mcp(services).call_tool("lookup_ip", {"value": "8.8.8.8"})
     payload = json.loads(result.content[0].text)  # type: ignore[union-attr]
-    assert payload["lookup"] == "ip" and payload["targets"] == 1
-    (answer,) = payload["results"]
-    assert answer["ioc"] == {"type": "ipv4", "value": "8.8.8.8"}
-    assert answer["verdict"] == "malicious" and answer["tlp"] == "clear"
-    nothing, answered = answer["sources"]
-    assert answered == {
-        "provider": "abuseipdb",
-        "name": "AbuseIPDB",
-        "status": "ok",
-        "tlp": "clear",
-        "data": {"ipAddress": "8.8.8.8", "abuseConfidenceScore": 100},
+    assert payload["lookup"] == "ip" and payload["kind"] == "lookup" and payload["targets"] == 1
+    (summary,) = payload["results"]
+    assert summary["ioc"] == {"type": "ipv4", "value": "8.8.8.8", "original": "8.8.8.8"}
+    assert summary["verdict"] == "malicious" and summary["tlp"] == "clear"
+    nothing, answered = payload["entries"]
+    # Every entry carries the same base content: what was looked up, and the result.
+    assert set(nothing) == set(answered)
+    assert nothing["service"] == "seen" and nothing["status"] == "not_found"
+    assert nothing["ioc"]["value"] == "8.8.8.8" and nothing["result_id"] == summary["id"]
+    assert nothing["data"] == {} and nothing["error"] is None
+    assert answered["service"] == "abuseipdb" and answered["service_name"] == "AbuseIPDB"
+    assert answered["status"] == "ok" and answered["verdict"] == "malicious"
+    assert answered["data"] == {"ipAddress": "8.8.8.8", "abuseConfidenceScore": 100}
+    assert answered["error"] is None
+
+
+async def test_a_failed_source_is_a_standard_error_object(
+    settings_factory: Callable[..., Settings],
+) -> None:
+    """ADR-0013: a failed lookup is an entry whose `error` is {code, type, message}."""
+    built = build_services(settings_factory(api_token=TOKEN), database=":memory:")
+    functions = _functions()
+    built.lookups, built.engine.functions, built.runner.functions = functions, functions, functions
+
+    class _Forbidden(BaseProvider):
+        name: ClassVar[str] = "abuseipdb"
+        display_name: ClassVar[str] = "AbuseIPDB"
+        ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.IPV4, IoCType.IPV6})
+
+        async def lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
+            request = httpx.Request("GET", "https://api.abuseipdb.com/")
+            raise httpx.HTTPStatusError(
+                "forbidden", request=request, response=httpx.Response(403, request=request)
+            )
+
+    built.engine.providers = {
+        "abuseipdb": _Forbidden(built.settings, built.http),
+        "seen": _NothingProvider(built.settings, built.http),
     }
-    assert nothing["status"] == "not_found" and nothing["data"] == {}
-    assert "facts" not in json.dumps(payload)  # the standardised shape is not sent
+    try:
+        result = await build_mcp(built).call_tool("lookup_ip", {"value": "8.8.8.8"})
+        payload = json.loads(result.content[0].text)  # type: ignore[union-attr]
+        entries = {entry["service"]: entry for entry in payload["entries"]}
+        assert entries["abuseipdb"]["status"] == "error"
+        assert entries["abuseipdb"]["error"] == {
+            "code": 403,
+            "type": "http",
+            "message": "access denied by the source",
+        }
+    finally:
+        await built.aclose()
 
 
 async def test_a_block_expands_into_one_result_per_address(services: Services) -> None:
@@ -149,6 +188,30 @@ async def test_a_block_expands_into_one_result_per_address(services: Services) -
     )
     assert payload["targets"] == 2
     assert [result["ioc"]["value"] for result in payload["results"]] == ["8.8.8.1", "8.8.8.2"]
+    # One entry per (service, indicator): the list grows with both axes.
+    assert len(payload["entries"]) == 4
+    assert {entry["ioc"]["value"] for entry in payload["entries"]} == {"8.8.8.1", "8.8.8.2"}
+
+
+async def test_the_no_cache_argument_bypasses_the_reply_cache(
+    services: Services, fake_redis: FakeRedis
+) -> None:
+    """FR-ENG-14: every lookup tool takes `no_cache` and passes it to the engine."""
+    calls: list[str] = []
+
+    class _Counting(_StubProvider):
+        async def lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
+            calls.append(ioc.value)
+            return await super().lookup(ioc, params)
+
+    services.engine.providers["abuseipdb"] = _Counting(services.settings, services.http)
+    services.engine.reply_cache = ReplyCache(fake_redis, prefix="ravn")
+
+    server = build_mcp(services)
+    await server.call_tool("lookup_ip", {"value": "8.8.8.8"})
+    await server.call_tool("lookup_ip", {"value": "8.8.8.8"})
+    await server.call_tool("lookup_ip", {"value": "8.8.8.8", "no_cache": True})
+    assert calls == ["8.8.8.8", "8.8.8.8"]  # second call cached, the no_cache one not
 
 
 async def test_the_query_tlp_is_passed_to_the_engine(services: Services) -> None:

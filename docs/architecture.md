@@ -28,12 +28,13 @@ HTTP client (bearer token, RAVN_API_TOKEN)          MCP client (same token, /mcp
   (STIX/TAXII/MISP)  │                       │
                      └─ Providers (one module each: lookup() / submit() → Finding{tlp, …})
         │
-  Result TLP label → LookupResult (JSON) → GET /v1/results/{id}/{stix|misp}
+  Result TLP label → LookupResult (JSON) → GET /v1/results/{id}/{json|stix|misp}
         │
   A task repeats this per indicator, records every step in its event log, and can publish
   the finished task to the configured subscribers.
         │
-  An MCP tool call stops at the same LookupResult and returns each source's raw payload (§15).
+  Every answer is shaped once, as the standard IOC response (ADR-0013, §16): a flat
+  `entries` list with one object per (service, indicator). MCP returns it directly (§15).
 ```
 
 ## 2. Runtime model
@@ -63,12 +64,13 @@ src/ravn/
   util.py                durations, secrets, size/depth-limited JSON
   core/
     ioc.py               detect / refang / normalise / validate / defang / extract / targets
-    models.py            IoC, Fact, Finding, LookupResult, Request, Verdict
+    models.py            IoC, Fact, Finding (with ErrorInfo), LookupResult, Request, Verdict
+    output.py            the standard IOC response (ADR-0013): LookupResponse + LookupEntry
     engine.py            runs a lookup or scan: OPSEC → providers → verdict → result TLP
     lookups.py           loads and validates lookups/*.yaml
     jobs.py              asynchronous tasks: planning, execution, event log
     subscribers.py       configured publication sinks (log, spool, webhook)
-    cache.py             TTL cache (SQLite)
+    cache.py             per-provider TTL cache (SQLite) + the Redis reply cache
     ratelimit.py         per-provider limiter, daily quota, circuit breaker
     stores.py            stored results
     db.py                the SQLite database
@@ -134,6 +136,28 @@ class Fact(BaseModel):
     value: str  # either Ravn's own text or data from the source: UNTRUSTED
 
 
+class ErrorType(StrEnum):  # what went wrong, one vocabulary for every source (ADR-0013)
+    HTTP = "http"  # the source answered with an HTTP error status; ErrorInfo.code carries it
+    TIMEOUT = "timeout"
+    QUOTA = "quota"
+    NOT_CONFIGURED = "not_configured"
+    DISABLED = "disabled"
+    OPSEC = "opsec"  # skipped because the query's TLP would disclose the indicator
+    UNSUPPORTED = "unsupported"
+    CIRCUIT_OPEN = "circuit_open"
+    UNSAFE_REQUEST = "unsafe_request"
+    UNREACHABLE = "unreachable"
+    PARSE = "parse"
+    PROVIDER = "provider"  # the provider translated the failure itself (ProviderError)
+    INTERNAL = "internal"
+
+
+class ErrorInfo(BaseModel):  # the standard error definition of an IOC response (ADR-0013)
+    code: int | None = None  # HTTP status when the source answered with one, else null
+    type: ErrorType
+    message: str  # caller-readable text, never internals or secrets
+
+
 class Finding(BaseModel):
     provider: str  # registry name, e.g. "abusech_threatfox"
     provider_name: str  # display name, e.g. "ThreatFox"
@@ -146,7 +170,7 @@ class Finding(BaseModel):
     links: list[str] = []  # https links to the provider's own web UI
     tlp: TLP
     raw: dict[str, Any] = {}  # response data, for JSON/STIX export
-    error: str | None = None  # why the source has no data
+    error: ErrorInfo | None = None  # why the source has no data (ADR-0013)
     cached: bool = False
     fetched_at: datetime
 
@@ -169,13 +193,61 @@ class LookupResult(BaseModel):
     finished_at: datetime
 ```
 
+**The standard IOC response** (`src/ravn/core/output.py`, ADR-0013) is the wire shape of every
+lookup answer — `POST /v1/lookup/{function}`, every MCP tool, and `GET /v1/results/{id}/json`.
+It is one envelope around a flat list of objects, **one object per (service, indicator)**:
+
+```python
+class LookupEntry(BaseModel):  # the object; the same fields on every object
+    service: str  # registry name of the source, e.g. "abuseipdb"
+    service_name: str  # display name, e.g. "AbuseIPDB"
+    lookup: str  # the function that ran, e.g. "hash"
+    kind: Literal["lookup", "scan"]
+    ioc: IoC  # the item that was looked up
+    result_id: str  # the stored LookupResult this entry belongs to
+    status: Literal["ok", "not_found", "error", "timeout", "skipped"]
+    verdict: Verdict  # this service's verdict about the indicator
+    score: int | None
+    facts: list[Fact]
+    tags: list[str]
+    links: list[str]
+    tlp: TLP
+    data: dict[str, Any]  # the source's raw payload, unmodified and untrusted
+    error: ErrorInfo | None  # the standard error definition when the lookup failed
+    cached: bool
+    fetched_at: datetime
+
+
+class ResultSummary(BaseModel):  # the per-indicator headline
+    id: str
+    ioc: IoC
+    query_tlp: TLP
+    verdict: Verdict  # the aggregate over the findings with data
+    tlp: TLP
+    started_at: datetime
+    finished_at: datetime
+
+
+class LookupResponse(BaseModel):  # the envelope
+    lookup: str
+    kind: Literal["lookup", "scan"]
+    targets: int  # how many indicators were looked up (a CIDR block or range expands)
+    results: list[ResultSummary]
+    entries: list[LookupEntry]  # the flat list: one object per (service, indicator)
+```
+
+An indicator asked of five sources appears five times; two hashes asked of the same sources
+appear ten times. Because every entry carries its own `service`, `ioc` and `result_id`, entries
+from different calls can be concatenated into one list without losing meaning — which is what
+MCP clients, LLM agents and bots do with it (§15, §16).
+
 **Notes:**
 
 - **`Request` has no caller context.** The function, its kind and the query TLP are all it holds: there is no platform, guild, channel, user ID or locale ([ADR-0008](adr/0008-remove-chat-interfaces.md)).
 - **`Fact` carries no translation hint.** `translate_value` is gone. `label` is text Ravn writes; `value` is Ravn's own text or data from the source.
 - **`flag(label, value)` returns a `Fact` whose value is `yes` or `no`.** Nothing rewrites or translates it.
-- **Errors carry `message`, not `msgid`.** `LookupRefusedError.message` and `IoCError.message` hold the text handed to the caller.
-- `LookupResult.request` is stored with the result, so an export shows the query TLP it was asked under.
+- **Errors carry `message`, not `msgid`.** `LookupRefusedError.message` and `IoCError.message` hold the text handed to the caller. A `Finding.error` is an `ErrorInfo` (ADR-0013): `code` is the source's HTTP status when it answered with one, `null` otherwise; `type` classifies the failure; `message` is the caller-readable text.
+- `LookupResult.request` is stored with the result, so an export shows the query TLP it was asked under. On the wire the request appears as the summaries' `query_tlp` and the envelope's `kind`.
 
 ## 5. Providers
 
@@ -339,8 +411,10 @@ Ravn keeps everything in one SQLite database (`/data/ravn.sqlite3`, WAL mode):
 | `feed_state` | name, last sync, cursor, object count, last error | Last sync time, `added_after` cursor, counts, last error per feed | Kept |
 
 - **There are no user preferences.** `user_prefs` was dropped with the chat interfaces ([ADR-0008](adr/0008-remove-chat-interfaces.md)).
-- **The results schema is replaced, not migrated.** A database from an older version is detected by `PRAGMA user_version` and its `results` table is dropped and recreated at startup: the payload shape changed when `TaskResult.task` became `LookupResult.lookup`, and results only live 24 h.
+- **The results schema is replaced, not migrated.** A database from an older version is detected by `PRAGMA user_version` and its `results` (and `cache`) tables are dropped and recreated at startup: the payload shape changed when `TaskResult.task` became `LookupResult.lookup` (version 2) and again when `Finding.error` became an `ErrorInfo` object (version 3, ADR-0013). Results and cache rows only live for their retention/TTL anyway.
 - Cache keys never include the caller, so everyone shares the cache. Cached findings keep their TLP label.
+
+**The reply cache lives in Redis, not SQLite** ([ADR-0014](adr/0014-redis-reply-cache.md), FR-ENG-14). When `RAVN_REDIS_URL` is set, the engine caches every *lookup* reply — the whole set of findings one function produced for one indicator — under `<RAVN_REDIS_KEY_PREFIX>:reply:lookup:<function>:<ioc type>:<ioc value>`, with a Redis expiry as TTL: `RAVN_CACHE_TTL` (default 72 h) when a source answered (`ok`/`not_found`), `RAVN_CACHE_ERROR_TTL` (default 5 m) when the lookup failed. Every hash a source reported in the reply is added to the lookup index `<prefix>:idx:<hash type>:<hash value>` (a Redis set of reply keys), so a hash that was only ever seen inside a reply can still be answered from the cache. Scans are never reply-cached (ADR-0010). Redis keys expire on their own, so housekeeping does not touch them; a Redis outage degrades to cache misses, never to failed lookups. A request with `no_cache: true` bypasses the caches for that call.
 
 ## 9. Traffic Light Protocol (TLP)
 
@@ -521,36 +595,48 @@ question the REST API answers, in the protocol assistants speak.
   process, one `RAVN_API_TOKEN`, no second service to deploy or watch.
 - **What it offers.** One tool per loaded **lookup function**, named `lookup_<function>`. The tools
   are built from `lookups/*.yaml` at startup, so an operator's function in `RAVN_LOOKUPS_DIR` is a
-  tool on the next start. Each tool takes `value` and an optional `tlp`, the two fields
-  `POST /v1/lookup/{function}` takes.
+  tool on the next start. Each tool takes `value` and the optional `tlp` and `no_cache` fields,
+  the same fields `POST /v1/lookup/{function}` takes.
 - **How it runs.** A tool call builds a `Request`, parses the indicator through
   `Engine.targets()` and awaits `Engine.run_targets()`. It is the same engine, so it gets the same
   OPSEC check, cache, rate limits, timeouts and providers, and it writes and stores a
   `LookupResult` like any other call (FR-IF-06). A CIDR block or a range expands the same way.
-- **What it returns.** The raw payload of every source, not a standardised shape:
+- **What it returns.** The standard IOC response (ADR-0013, §4): the same `LookupResponse` the
+  REST lookup returns. `entries` is the flat list with one object per (service, indicator), and
+  `results` the per-indicator summaries:
 
   ```json
   {
     "lookup": "ip",
+    "kind": "lookup",
     "targets": 1,
     "results": [
-      {
-        "ioc": {"type": "ipv4", "value": "8.8.8.8"},
-        "verdict": "malicious",
-        "tlp": "clear",
-        "sources": [
-          {"provider": "abuseipdb", "name": "AbuseIPDB", "status": "ok", "tlp": "clear",
-           "data": {"ipAddress": "8.8.8.8", "abuseConfidenceScore": 100}},
-          {"provider": "shodan", "name": "Shodan", "status": "skipped", "tlp": "clear",
-           "data": {}, "error": "not configured"}
-        ]
-      }
+      {"id": "019a…", "ioc": {"type": "ipv4", "value": "8.8.8.8", "original": "8.8.8.8"},
+       "query_tlp": "green", "verdict": "malicious", "tlp": "clear",
+       "started_at": "…", "finished_at": "…"}
+    ],
+    "entries": [
+      {"service": "abuseipdb", "service_name": "AbuseIPDB", "lookup": "ip", "kind": "lookup",
+       "ioc": {"type": "ipv4", "value": "8.8.8.8", "original": "8.8.8.8"}, "result_id": "019a…",
+       "status": "ok", "verdict": "malicious", "score": 100, "facts": [], "tags": [],
+       "links": [], "tlp": "clear",
+       "data": {"ipAddress": "8.8.8.8", "abuseConfidenceScore": 100},
+       "error": null, "cached": false, "fetched_at": "…"},
+      {"service": "shodan", "service_name": "Shodan", "lookup": "ip", "kind": "lookup",
+       "ioc": {"type": "ipv4", "value": "8.8.8.8", "original": "8.8.8.8"}, "result_id": "019a…",
+       "status": "skipped", "verdict": "unknown", "score": null, "facts": [], "tags": [],
+       "links": [], "tlp": "clear", "data": {},
+       "error": {"code": null, "type": "not_configured",
+                 "message": "not configured: set RAVN_SHODAN_API_KEY"},
+       "cached": false, "fetched_at": "…"}
     ]
   }
   ```
 
-  `data` is what the source sent, unmodified and untrusted (§12); a row without data says why in
-  `status` and `error`. Standardising this is a later change, so no tool name moves with it.
+  Every entry has the same fields. `data` is what the source sent, unmodified and untrusted
+  (§12); an entry whose lookup failed carries the standard error definition in `error` —
+  `code` is the source's HTTP status when it answered with one (`null` otherwise), `type` one
+  `ErrorType`, `message` the caller-readable text.
 - **Errors are tool errors.** An invalid indicator, a private address, a block past
   `RAVN_CIDR_MAX_ADDRESSES` or an unknown `tlp` comes back as a tool error carrying the text the
   REST API would put in its 422.
@@ -562,3 +648,21 @@ question the REST API answers, in the protocol assistants speak.
   `localhost`, and Ravn binds `RAVN_API_HOST` behind a proxy. The token is the boundary (§7).
 - **Nothing about it is in the OpenAPI schema.** An MCP client discovers the tools through
   `tools/list`, which is `GET /v1/lookups` for the lookup family.
+
+## 16. The standard IOC response
+
+[ADR-0013](adr/0013-standard-ioc-response.md) fixes one JSON structure for every answer about an
+indicator (FR-OUT-07). The three surfaces that produce one are:
+
+| Surface | Produces |
+|---|---|
+| `POST /v1/lookup/{function}` | The `LookupResponse` for the call, in the 200 body |
+| `lookup_<function>` (MCP tool) | The same `LookupResponse` as the tool's JSON result |
+| `GET /v1/results/{id}/json` | The same `LookupResponse` rebuilt from the stored result |
+
+All three are built by one function, `ravn.core.output.response_of()`, so a lookup answer and the
+retrieval of its stored data are byte-for-byte the same structure. `entries` is the flat list of
+(service, indicator) objects; a consumer that only needs the per-source answers iterates it
+directly, and one that needs the headline reads `results` (aggregate verdict, TLP, result id).
+Scans answer with a task (ADR-0011); their results are read the same way through
+`GET /v1/results/{id}/json` once the task's `target_finished` event carries the `result_id`.

@@ -226,6 +226,10 @@ async def test_auth_error_is_reported_without_secrets(
     respx.route().mock(return_value=httpx.Response(401, json={"error": f"bad key {KEY}"}))
     finding = await make_provider(cls, **settings).run_lookup(ioc, {})
     assert finding.status == "error"
+    # The standard error definition (ADR-0013): HTTP code, type and message.
+    assert finding.error is not None
+    assert finding.error.code == 401 and finding.error.type == "http"
+    assert "authentication failed" in finding.error.message
     assert KEY not in finding.model_dump_json()
 
 
@@ -237,6 +241,8 @@ async def test_server_errors_are_retried_then_reported(
     route = respx.route().mock(return_value=httpx.Response(503))
     finding = await make_provider(cls, **settings).run_lookup(ioc, {})
     assert finding.status == "error"
+    assert finding.error is not None and finding.error.code == 503
+    assert finding.error.type == "http"
     assert route.call_count >= 3  # first try + 2 retries
 
 
@@ -248,6 +254,8 @@ async def test_timeouts(
     respx.route().mock(side_effect=httpx.ConnectTimeout("timed out"))
     finding = await make_provider(cls, **settings).run_lookup(ioc, {})
     assert finding.status == "timeout"
+    assert finding.error is not None
+    assert finding.error.type == "timeout" and finding.error.code is None
 
 
 @pytest.mark.parametrize(("cls", "ioc", "settings"), HTTP_CASES, ids=_IDS)
@@ -498,7 +506,7 @@ async def test_urlscan_submit(make_provider: MakeProvider, fixture_json: Fixture
     # Search works without a key, but a scan does not: the message names the variable.
     blocked = (await make_provider(URLscanProvider).run_submit(URL, {}))[0]
     assert blocked.status == "error"
-    assert blocked.error is not None and "RAVN_URLSCAN_API_KEY" in blocked.error
+    assert blocked.error is not None and "RAVN_URLSCAN_API_KEY" in blocked.error.message
 
     # A scan takes a URL; search is what accepts a domain.
     not_a_url = (await make_provider(URLscanProvider, urlscan_api_key=KEY).run_submit(DOMAIN, {}))[
@@ -548,7 +556,7 @@ async def test_virustotal_upload_needs_the_flag(
     provider._sdk = client  # type: ignore[attr-defined]
     finding = (await provider.run_submit(SHA, {}))[0]
     assert finding.status == "skipped"
-    assert finding.error is not None and "RAVN_VIRUSTOTAL_ALLOW_UPLOAD" in finding.error
+    assert finding.error is not None and "RAVN_VIRUSTOTAL_ALLOW_UPLOAD" in finding.error.message
     assert client.files == []  # the sample never left the machine
 
     allowed = make_provider(

@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from ravn.config import Settings
+from ravn.core.cache import Cache
 from ravn.core.db import Database
 from ravn.core.engine import Engine, LookupRefusedError, aggregate_verdict, result_tlp
 from ravn.core.lookups import LookupDef, LookupSet, VerdictConfig
@@ -319,3 +320,103 @@ async def test_lookup_results_are_addressed_by_their_own_id(
     assert stored is not None and stored.id == result.id and stored.lookup == "ip"
     assert await engine.results.get("0190-does-not-exist") is None
     assert isinstance(result, LookupResult)
+
+
+MD5_A = "a" * 32
+SHA1_C = "c" * 40
+SHA256_B = "b" * 64
+
+
+class _HashStub(BaseProvider):
+    """A source whose hash answer carries every hash of the file it answered about."""
+
+    name: ClassVar[str] = "hashstub"
+    display_name: ClassVar[str] = "HashStub"
+    ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.MD5, IoCType.SHA1, IoCType.SHA256})
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.calls: list[str] = []
+
+    async def lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
+        self.calls.append(ioc.value)
+        return self.finding(
+            ioc,
+            verdict=Verdict.MALICIOUS,
+            facts=[fact("Seen by", "hashstub")],
+            raw={"md5": MD5_A, "sha1": SHA1_C, "sha256": SHA256_B},
+        )
+
+
+def _hash_function() -> LookupDef:
+    return LookupDef.model_validate(
+        {
+            "name": "hash",
+            "description": "test hash function",
+            "accepts": ["md5", "sha1", "sha256"],
+            "providers": [{"name": "hashstub"}],
+        }
+    )
+
+
+def _hash_engine(config: Settings, db: Database, stub: _HashStub) -> Engine:
+    return Engine(
+        config,
+        lookup_set(_hash_function()),
+        {"hashstub": stub},
+        ResultStore(db, config.result_retention),
+    )
+
+
+async def test_run_targets_removes_duplicate_input_items(
+    make_engine: Callable[..., Engine],
+) -> None:
+    """The same indicator twice in one request is looked up once."""
+    engine = make_engine([function("ip", ["p"])], [fake_provider("p")])
+    other = IoC(type=IoCType.IPV4, value="1.1.1.1", original="1.1.1.1")
+    results = await engine.run_targets(request("ip"), [IOC, other, IOC])
+    assert [r.ioc.value for r in results] == ["8.8.8.8", "1.1.1.1"]
+
+
+async def test_a_sibling_hash_is_answered_from_the_first_lookup(
+    settings_factory: Callable[..., Settings], db: Database
+) -> None:
+    """The MD5 lookup reveals the SHA256 of the same file: the SHA256 target costs no call."""
+    config = settings_factory()
+    stub = _HashStub(config, httpx.AsyncClient())
+    engine = _hash_engine(config, db, stub)
+    md5 = IoC(type=IoCType.MD5, value=MD5_A, original=MD5_A)
+    sha = IoC(type=IoCType.SHA256, value=SHA256_B, original=SHA256_B)
+
+    results = await engine.run_targets(request("hash"), [md5, sha, md5])
+
+    assert len(results) == 2  # the duplicate MD5 input item was removed
+    assert stub.calls == [MD5_A]  # only the MD5 was asked of the source
+    aliased = results[1]
+    assert aliased.ioc.value == SHA256_B
+    assert aliased.verdict is Verdict.MALICIOUS
+    assert all(f.cached and f.ioc.value == SHA256_B for f in aliased.findings)
+    for result in results:  # both results are stored and exportable
+        assert (await engine.results.get(result.id)) is not None
+
+
+async def test_sibling_hashes_seed_the_provider_cache(
+    settings_factory: Callable[..., Settings], db: Database
+) -> None:
+    """A later lookup of the SHA256 — even by a fresh engine — is a cache hit, not an API call."""
+    config = settings_factory()
+    cache = Cache(db)
+    stub = _HashStub(config, httpx.AsyncClient(), cache=cache)
+    engine = _hash_engine(config, db, stub)
+    await engine.run(request("hash"), MD5_A)
+    assert stub.calls == [MD5_A]
+
+    sha = IoC(type=IoCType.SHA256, value=SHA256_B, original=SHA256_B)
+    cached = await cache.get(Cache.key("hashstub", sha, {}))
+    assert cached is not None and cached.ioc.value == SHA256_B
+
+    fresh = _hash_engine(config, db, stub)  # no in-memory aliases
+    result = await fresh.run(request("hash"), SHA256_B)
+    assert stub.calls == [MD5_A]  # no new provider call was made
+    assert all(f.cached for f in result.findings)
+    assert result.findings[0].ioc.value == SHA256_B

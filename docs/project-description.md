@@ -24,7 +24,7 @@ There is one process and one entrypoint (`ravn`, or `ravn --check` to validate c
 5. Caching, per-source rate limiting, a circuit breaker, and partial-result reporting.
 6. One normalised response schema: findings per source, verdict, TLP, and links back to the vendor's own UI.
 7. Machine-readable output only: no rendering, no chat formatting, and vendor data is never translated.
-8. MCP over Streamable HTTP at `/mcp`, behind the same token, with one tool per lookup function. A tool call runs the engine and returns each source's raw payload; scans and tasks are not tools (ADR-0012).
+8. MCP over Streamable HTTP at `/mcp`, behind the same token, with one tool per lookup function. A tool call runs the engine and returns the standard IOC response — the same shape as the REST lookup and the stored-result retrieval; scans and tasks are not tools (ADR-0012, ADR-0013).
 
 **Removed (ADR-0008)**
 
@@ -63,7 +63,7 @@ The pieces that make that predictable:
 |---|---|
 | Lookup definitions | YAML in `lookups/`. A function names its providers and the indicator types it accepts. Adding a function that combines existing sources needs no Python |
 | Failure isolation | A source that returns 401/403, 404, 429, 5xx, a timeout or malformed JSON becomes a `Finding` carrying its error. The request still answers 200 |
-| Caching | Each provider declares a TTL (15 min–24 h depending on how fast the source's data changes). Cache keys never contain a caller identity |
+| Caching | Each provider declares a TTL (15 min–24 h depending on how fast the source's data changes), cached in SQLite. Whole replies are cached persistently in Redis when `RAVN_REDIS_URL` is set: one indicator (e.g. one MD5 hash) maps to its cached set of scans for 72 h, failed lookups for 5 m, and hashes seen in a reply are indexed to it. Cache keys never contain a caller identity |
 | Rate limits | One limiter per provider, set to the vendor's documented quota. `Retry-After` is honoured on 429. Five consecutive failures open a circuit for 60 s |
 | Credentials | A provider without its credential is disabled, never called, and reported as "not configured: set RAVN_<NAME>" rather than as an error. Sources that answer without a key (urlscan search, NVD, EPSS, CISA KEV, the local store) stay on at a lower quota |
 | Clients | The vendor's own SDK where one is official and cheap to import (VirusTotal, ipinfo, Shodan, OTX), a thin `httpx` client everywhere else. Both sit behind the same provider interface ([ADR-0003](adr/0003-sdk-policy.md)) |
@@ -213,7 +213,7 @@ The list gives IDs such as `2024-Feb` and each one's `CvrfUrl`. Use this when yo
 | GET | `/v1/tasks/{id}/events` | Replay the event log from `?after=` and wait up to `?wait=` seconds for a new event |
 | GET | `/providers` | The provider inventory: state, reason, indicator types, TLP, rate limits, daily quota left, circuit breaker and last call (bearer token) |
 | GET | `/health` | Program status and a lean reachability summary per provider endpoint (last check, status, round trip). No provider configuration |
-| GET | `/v1/results/{id}/{fmt}` | Export a stored result as `stix` or `misp` |
+| GET | `/v1/results/{id}/{fmt}` | Retrieve a stored result: `json` as the standard IOC response (ADR-0013), `stix` or `misp` as an export |
 | GET | `/healthz`, `/readyz` | Liveness; readiness also checks the database |
 | GET | `/metrics` | Prometheus, when `RAVN_METRICS_ENABLED=true` |
 | GET | `/openapi.json` | The schema, generated from the FastAPI app |
@@ -248,47 +248,58 @@ curl -s https://ravn.example.internal/v1/lookup/ip\
   "results": [
     {
       "id": "019bf2c4-6a1f-7c31-9a8e-2d51b0e7c4aa",
-      "lookup": "ip",
       "ioc": {"type": "ipv4", "value": "8.8.8.8", "original": "8.8.8.8"},
-      "request": {"lookup": "ip", "kind": "lookup", "query_tlp": "green"},
+      "query_tlp": "green",
       "verdict": "harmless",
       "tlp": "clear",
-      "findings": [
-        {
-          "provider": "abuseipdb",
-          "provider_name": "AbuseIPDB",
-          "status": "ok",
-          "verdict": "harmless",
-          "score": 0,
-          "facts": [{"label": "Abuse reports", "value": "0 in the last 90 days"}],
-          "tags": [],
-          "links": ["https://www.abuseipdb.com/check/8.8.8.8"],
-          "tlp": "clear",
-          "cached": false,
-          "fetched_at": "2026-12-11T18:05:43Z"
-        },
-        {
-          "provider": "shodan",
-          "provider_name": "Shodan",
-          "status": "error",
-          "verdict": "unknown",
-          "facts": [],
-          "tags": [],
-          "links": [],
-          "tlp": "clear",
-          "error": "429 rate limited, retry after 30 s",
-          "cached": false,
-          "fetched_at": "2026-12-11T18:05:44Z"
-        }
-      ],
       "started_at": "2026-12-11T18:05:43Z",
       "finished_at": "2026-12-11T18:05:45Z"
+    }
+  ],
+  "entries": [
+    {
+      "service": "abuseipdb",
+      "service_name": "AbuseIPDB",
+      "lookup": "ip",
+      "kind": "lookup",
+      "ioc": {"type": "ipv4", "value": "8.8.8.8", "original": "8.8.8.8"},
+      "result_id": "019bf2c4-6a1f-7c31-9a8e-2d51b0e7c4aa",
+      "status": "ok",
+      "verdict": "harmless",
+      "score": 0,
+      "facts": [{"label": "Abuse reports", "value": "0 in the last 90 days"}],
+      "tags": [],
+      "links": ["https://www.abuseipdb.com/check/8.8.8.8"],
+      "tlp": "clear",
+      "data": {"ipAddress": "8.8.8.8", "abuseConfidenceScore": 0},
+      "error": null,
+      "cached": false,
+      "fetched_at": "2026-12-11T18:05:43Z"
+    },
+    {
+      "service": "shodan",
+      "service_name": "Shodan",
+      "lookup": "ip",
+      "kind": "lookup",
+      "ioc": {"type": "ipv4", "value": "8.8.8.8", "original": "8.8.8.8"},
+      "result_id": "019bf2c4-6a1f-7c31-9a8e-2d51b0e7c4aa",
+      "status": "error",
+      "verdict": "unknown",
+      "score": null,
+      "facts": [],
+      "tags": [],
+      "links": [],
+      "tlp": "clear",
+      "data": {},
+      "error": {"code": 429, "type": "http", "message": "rate limited by the source"},
+      "cached": false,
+      "fetched_at": "2026-12-11T18:05:44Z"
     }
   ]
 }
 ```
 
-The envelope is the same shape whether one indicator or a hundred were looked up, so `/lookup/ip` with a CIDR block returns one entry in `results` per address and says how many in `targets`. `status` is one of `ok`, `not_found`, `error`, `timeout` or `skipped`. `raw` (the trimmed vendor payload) and each finding's own copy of its `ioc` are present in the model but omitted above for brevity. TLP labels are lower case in JSON (`clear`, `green`), and the display label is `TLP:CLEAR` and so on. `request` carries only `lookup`, `kind` and `query_tlp`: there is no caller context to record ([ADR-0008](adr/0008-remove-chat-interfaces.md)).
+The envelope is the standard IOC response ([ADR-0013](adr/0013-standard-ioc-response.md)), the same shape whether one indicator or a hundred were looked up and the same shape MCP tools return: `results` carries one summary per indicator and says how many in `targets`; `entries` is the flat list with one object per (service, indicator). Every entry has the same fields. `status` is one of `ok`, `not_found`, `error`, `timeout` or `skipped`. On failure, `error` is the standard definition `{"code", "type", "message"}`: the HTTP status the source answered with (`null` when it never answered), the error `type`, and the caller-readable `message`. `data` is the trimmed vendor payload, untrusted. TLP labels are lower case in JSON (`clear`, `green`), and the display label is `TLP:CLEAR` and so on. `query_tlp` records the OPSEC label of the question: there is no caller context to record ([ADR-0008](adr/0008-remove-chat-interfaces.md)).
 
 A task answers with an id instead of an answer:
 

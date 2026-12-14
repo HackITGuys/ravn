@@ -155,7 +155,7 @@ async def test_a_refused_request_names_the_vendor_code(make_provider: MakeProvid
     )
     finding = await make_provider(URLqueryProvider, urlquery_api_key=KEY).run_lookup(URL, {})
     assert finding.status == "error"
-    assert finding.error is not None and "BAD_REQUEST" in finding.error
+    assert finding.error is not None and "BAD_REQUEST" in finding.error.message
 
 
 @respx.mock
@@ -172,7 +172,8 @@ async def test_the_key_is_required(make_provider: MakeProvider) -> None:
     assert provider.is_configured() is False
     finding = await provider.run_lookup(URL, {})
     assert finding.status == "skipped"
-    assert finding.error is not None and "RAVN_URLQUERY_API_KEY" in finding.error
+    assert finding.error is not None and "RAVN_URLQUERY_API_KEY" in finding.error.message
+    assert finding.error.type == "not_configured"
 
 
 async def test_only_urls_are_asked_about(make_provider: MakeProvider) -> None:

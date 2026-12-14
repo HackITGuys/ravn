@@ -15,7 +15,9 @@ Each significant decision gets a short record covering its context, the decision
 | [0009](0009-endpoint-families.md) | Three endpoint families: lookups, scans and tasks | Accepted, amended by 0011 |
 | [0010](0010-async-tasks-and-subscribers.md) | Asynchronous tasks with an event log and configured subscribers | Accepted, amended by 0011 |
 | [0011](0011-scans-are-tasks.md) | A scan is a task, and every task and target carries a UUIDv4 | Accepted |
-| [0012](0012-mcp-streamable-http.md) | MCP over Streamable HTTP: one tool per lookup function | Accepted |
+| [0012](0012-mcp-streamable-http.md) | MCP over Streamable HTTP: one tool per lookup function | Accepted, amended by 0013 |
+| [0013](0013-standard-ioc-response.md) | The standard IOC response: one envelope, a flat list of (service, indicator) objects with a standard error definition | Accepted |
+| [0014](0014-redis-reply-cache.md) | A persistent reply cache in Redis, keyed by indicator, with a hash lookup index and a `no_cache` override | Accepted |
 
 Template for new ADRs:
 

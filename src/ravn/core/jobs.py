@@ -31,7 +31,7 @@ from ravn.core.db import Database
 from ravn.core.engine import Engine, LookupRefusedError
 from ravn.core.ioc import IoCError, extract_iocs
 from ravn.core.lookups import LookupDef, LookupSet
-from ravn.core.models import IoC, Request
+from ravn.core.models import HASH_TYPES, IoC, Request
 from ravn.core.subscribers import Publisher
 from ravn.intel.tlp import TLP
 from ravn.logging import get_logger
@@ -100,6 +100,8 @@ class Job(BaseModel):
     """Indicators dropped because of RAVN_TASK_MAX_IOCS."""
     subscribers: list[str] = []
     error: str | None = None
+    use_cache: bool = True
+    """False when the request set `no_cache`: the lookups of this task bypass the caches."""
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -260,6 +262,7 @@ class TaskRunner:
         ioc: IoC,
         query_tlp: TLP,
         subscribers: Sequence[str] = (),
+        use_cache: bool = True,
     ) -> Job:
         """Start a scan task for one indicator (ADR-0011).
 
@@ -282,6 +285,7 @@ class TaskRunner:
                 query_tlp=query_tlp,
                 targets=[target],
                 subscribers=list(subscribers),
+                use_cache=use_cache,
             )
         )
 
@@ -333,7 +337,12 @@ class TaskRunner:
                     "value": running.value,
                 },
             )
-            request = Request(lookup=running.lookup, kind=job.request_kind, query_tlp=job.query_tlp)
+            request = Request(
+                lookup=running.lookup,
+                kind=job.request_kind,
+                query_tlp=job.query_tlp,
+                use_cache=job.use_cache,
+            )
             async with semaphore:
                 try:
                     result = await self.engine.run(request, running.value)
@@ -343,8 +352,24 @@ class TaskRunner:
                     return
             await self._settle(job, running, TargetState.FINISHED, result_id=result.id)
 
+        # Hash targets run in series: looking up one hash of a file reveals its sibling
+        # hashes, and the engine then answers those from the same result (a cache hit)
+        # instead of spending new provider API calls on them.
+        hash_values = {t.value for t in HASH_TYPES}
+        hash_indexes = [
+            index
+            for index, target in enumerate(job.targets)
+            if target.lookup is not None and target.ioc_type in hash_values
+        ]
+        other_indexes = [
+            index for index in range(len(job.targets)) if index not in set(hash_indexes)
+        ]
+
         try:
-            await asyncio.gather(*(run_one(index) for index in range(len(job.targets))))
+            for index in hash_indexes:
+                await run_one(index)
+            if other_indexes:
+                await asyncio.gather(*(run_one(index) for index in other_indexes))
         except Exception:
             log.exception("task failed", extra={"task_id": job.id})
             job = job.model_copy(

@@ -12,11 +12,25 @@ import time
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 
 from ravn.config import Settings
+from ravn.core.cache import Cache, ReplyCache
+from ravn.core.hashes import related_hashes
 from ravn.core.ioc import parse_ioc, parse_ip_targets
 from ravn.core.lookups import LookupDef, LookupSet, ProviderRef, VerdictConfig
-from ravn.core.models import IP_TYPES, Finding, IoC, LookupResult, Request, Verdict
+from ravn.core.models import (
+    HASH_TYPES,
+    IP_TYPES,
+    ErrorInfo,
+    ErrorType,
+    Finding,
+    IoC,
+    IoCType,
+    LookupResult,
+    Request,
+    Verdict,
+)
 from ravn.core.stores import ResultStore
 from ravn.intel.tlp import TLP
 from ravn.logging import get_logger
@@ -87,11 +101,17 @@ class Engine:
         functions: LookupSet,
         providers: Mapping[str, BaseProvider],
         results: ResultStore,
+        reply_cache: ReplyCache | None = None,
     ) -> None:
         self.settings = settings
         self.functions = functions
         self.providers = dict(providers)
         self.results = results
+        self.reply_cache = reply_cache
+        """The persistent reply cache (Redis, ADR-0014); None when RAVN_REDIS_URL is unset."""
+
+        self._hash_aliases: dict[tuple[IoCType, str], LookupResult] = {}
+        """Sibling hashes of files already looked up in this process, mapped to their result."""
 
     def query_tlp(self, requested: str | None) -> TLP:
         """The TLP of a question: the requested label, else RAVN_DEFAULT_QUERY_TLP."""
@@ -145,35 +165,58 @@ class Engine:
         return await self.execute(self.prepare(request, raw_value))
 
     async def run_targets(self, request: Request, targets: Sequence[IoC]) -> list[LookupResult]:
-        """One result per pre-parsed target, e.g. every address in a CIDR block (FR-IOC-06)."""
+        """One result per distinct target, e.g. every address in a CIDR block (FR-IOC-06).
+
+        Duplicate input items are removed before any work starts. Targets run in series, so
+        when a hash lookup reveals the file's sibling hashes, a later target that is one of
+        them is answered from the same result instead of costing new provider calls.
+        """
         definition = self.definition(request)
         refs = self.lookup_refs(definition)
-        prepared = [
-            Prepared(definition=definition, refs=refs, ioc=ioc, request=request) for ioc in targets
-        ]
-        return [await self.execute(item) for item in prepared]
+        results: list[LookupResult] = []
+        seen: set[tuple[IoCType, str]] = set()
+        for ioc in targets:
+            if (ioc.type, ioc.value) in seen:
+                continue
+            seen.add((ioc.type, ioc.value))
+            prepared = Prepared(definition=definition, refs=refs, ioc=ioc, request=request)
+            results.append(await self.execute(prepared))
+        return results
 
     async def execute(self, prepared: Prepared) -> LookupResult:
         definition, ioc, request = prepared.definition, prepared.ioc, prepared.request
         started, clock = utcnow(), time.monotonic()
-        findings = await self._fan_out(definition, prepared.refs, ioc, request, submit=False)
+        cache_key = self._reply_key(definition, ioc, request)
+        cached = await self._cached_findings(cache_key, ioc) if cache_key is not None else None
+        if cached is None and ioc.type in HASH_TYPES:
+            alias = self._hash_aliases.get((ioc.type, ioc.value))
+            if alias is not None and (alias.ioc.type, alias.ioc.value) != (ioc.type, ioc.value):
+                # Another hash of the same file was already looked up: reuse its findings.
+                cached = alias.findings
+        if cached is not None:
+            findings = [f.model_copy(update={"ioc": ioc, "cached": True}) for f in cached]
+            result = self._build_result(definition, ioc, request, findings, started)
+            await self.results.save(result)
+            log.info(
+                "lookup served from the cache",
+                extra={"result_id": result.id, "ioc": ioc.value},
+            )
+            return result
+
+        findings = await self._fan_out(
+            definition, prepared.refs, ioc, request, submit=False, use_cache=request.use_cache
+        )
         # A scan only submits when no source already had an answer (ADR-0010).
         if definition.kind == "scan" and not any(f.status == "ok" for f in findings):
             findings = [
                 *findings,
                 *await self._fan_out(definition, definition.submit, ioc, request, submit=True),
             ]
-        result = LookupResult(
-            id=str(uuid.uuid7()),
-            lookup=definition.name,
-            ioc=ioc,
-            request=request,
-            findings=findings,
-            verdict=aggregate_verdict(findings, definition.verdict),
-            tlp=result_tlp(findings),
-            started_at=started,
-            finished_at=utcnow(),
-        )
+        if cache_key is not None:
+            await self._store_reply(cache_key, findings)
+        result = self._build_result(definition, ioc, request, findings, started)
+        if ioc.type in HASH_TYPES:
+            await self._register_hash_aliases(result, prepared.refs)
         await self.results.save(result)
         LOOKUP_RUNS.labels(lookup=definition.name, verdict=result.verdict.value).inc()
         LOOKUP_DURATION.labels(lookup=definition.name).observe(time.monotonic() - clock)
@@ -190,6 +233,77 @@ class Engine:
         log.info("lookup indicator", extra={"result_id": result.id, "ioc": ioc.value})
         return result
 
+    def _build_result(
+        self,
+        definition: LookupDef,
+        ioc: IoC,
+        request: Request,
+        findings: list[Finding],
+        started: datetime,
+    ) -> LookupResult:
+        return LookupResult(
+            id=str(uuid.uuid7()),
+            lookup=definition.name,
+            ioc=ioc,
+            request=request,
+            findings=findings,
+            verdict=aggregate_verdict(findings, definition.verdict),
+            tlp=result_tlp(findings),
+            started_at=started,
+            finished_at=utcnow(),
+        )
+
+    def _reply_key(self, definition: LookupDef, ioc: IoC, request: Request) -> str | None:
+        """The Redis key this reply is cached under, or None when it is not cached.
+
+        Only lookups are cached: a scan may submit, and submitting must always go out
+        (ADR-0010). A call with `use_cache=False` (`no_cache` on the API) bypasses the
+        reply cache entirely — nothing is read from it and nothing is written to it.
+        """
+        if self.reply_cache is None or not request.use_cache or definition.kind != "lookup":
+            return None
+        return self.reply_cache.reply_key("lookup", definition.name, ioc)
+
+    async def _cached_findings(self, cache_key: str, ioc: IoC) -> list[Finding] | None:
+        """The reply from the Redis cache: its own key first, then the hash lookup index."""
+        if self.reply_cache is None:
+            return None
+        findings = await self.reply_cache.get_reply(cache_key)
+        if findings is None and ioc.type in HASH_TYPES:
+            findings = await self.reply_cache.indexed_replies(ioc) or None
+        return findings
+
+    async def _store_reply(self, cache_key: str, findings: list[Finding]) -> None:
+        """Cache one reply: long when a source answered, much less when the lookup failed.
+
+        Every hash a source reported in the reply is added to the cache's lookup index,
+        so a later hash lookup can be answered from this reply (FR-ENG-14).
+        """
+        if self.reply_cache is None:
+            return
+        valid = any(f.status in ("ok", "not_found") for f in findings)
+        ttl = self.settings.cache_ttl if valid else self.settings.cache_error_ttl
+        await self.reply_cache.set_reply(cache_key, findings, ttl, related_hashes(findings))
+
+    async def _register_hash_aliases(
+        self, result: LookupResult, refs: Sequence[ProviderRef]
+    ) -> None:
+        """Remember the sibling hashes of a looked-up file and seed each provider's cache
+        with them, so a later lookup of any of those hashes is a cache hit, not an API call."""
+        params = {ref.name: ref.params for ref in refs}
+        for sibling in related_hashes(result.findings):
+            if (sibling.type, sibling.value) == (result.ioc.type, result.ioc.value):
+                continue
+            self._hash_aliases.setdefault((sibling.type, sibling.value), result)
+            for finding in result.findings:
+                provider = self.providers.get(finding.provider)
+                if provider is None or provider.cache is None:
+                    continue
+                key = Cache.key(provider.name, sibling, params.get(provider.name, {}))
+                await provider.cache.set(
+                    key, finding.model_copy(update={"ioc": sibling}), provider.ttl
+                )
+
     async def _fan_out(
         self,
         definition: LookupDef,
@@ -198,6 +312,7 @@ class Engine:
         request: Request,
         *,
         submit: bool,
+        use_cache: bool = True,
     ) -> list[Finding]:
         """Ask every provider of the pass in parallel, keeping the file's order (FR-ENG-02/03)."""
         slots: list[list[Finding] | tuple[BaseProvider, asyncio.Task[list[Finding]]]] = []
@@ -214,10 +329,24 @@ class Engine:
                     slots.append([provider.skipped(ioc, provider.unconfigured_reason())])
                 continue
             if provider.discloses_query and request.query_tlp >= SUBMIT_BLOCKED_FROM:
-                slots.append([provider.skipped(ioc, "skipped because of the query's TLP")])
+                slots.append(
+                    [
+                        provider.skipped(
+                            ioc, "skipped because of the query's TLP", type=ErrorType.OPSEC
+                        )
+                    ]
+                )
                 continue
-            run = provider.run_submit if submit else provider.run
-            slots.append((provider, asyncio.create_task(run(ioc, ref.params))))
+            if submit:
+                # Submitting is never cached and ignores use_cache (ADR-0010).
+                slots.append((provider, asyncio.create_task(provider.run_submit(ioc, ref.params))))
+            else:
+                slots.append(
+                    (
+                        provider,
+                        asyncio.create_task(provider.run(ioc, ref.params, use_cache=use_cache)),
+                    )
+                )
 
         running = [slot[1] for slot in slots if isinstance(slot, tuple)]
         if running:
@@ -238,7 +367,7 @@ class Engine:
                     extra={"provider": provider.name},
                     exc_info=job.exception(),
                 )
-                findings.append(provider.error(ioc, "internal error"))
+                findings.append(provider.error(ioc, "internal error", type=ErrorType.INTERNAL))
             else:
                 findings.extend(job.result())
         return findings
@@ -255,7 +384,7 @@ def _disabled(name: str, ioc: IoC) -> Finding:
         provider_name=name,
         ioc=ioc,
         status="skipped",
-        error="disabled by configuration",
+        error=ErrorInfo(type=ErrorType.DISABLED, message="disabled by configuration"),
         tlp=TLP.CLEAR,
         fetched_at=utcnow(),
     )

@@ -158,7 +158,7 @@ async def test_http_200_error_text_becomes_an_error(make_provider: MakeProvider)
     )
     finding = await make_provider(WhoisProvider, c99_api_key=KEY).run_lookup(DOMAIN, {})
     assert finding.status == "error" and finding.error is not None
-    assert "api key" in finding.error
+    assert finding.error.type == "provider" and "api key" in finding.error.message
 
 
 @respx.mock

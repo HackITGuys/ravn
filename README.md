@@ -47,17 +47,18 @@ Ravn has one surface with two front ends: the HTTP API and an MCP endpoint ([ADR
   - `POST /v1/scan/{function}` starts a scan task over the same lookup and may then submit the indicator for a new scan; it answers `202` with a UUIDv4 and the task appears in `GET /v1/tasks`.
   - `POST /v1/tasks` takes a block of text, answers `202` with a UUIDv4 at once and enriches every indicator in it (up to `RAVN_TASK_MAX_IOCS`) in the background. Every task and every indicator inside it carries its own UUIDv4.
   - `GET /v1/tasks?state=open|all|queued|running|finished|failed` lists tasks, `GET /v1/tasks/{id}` returns one with per-indicator state, and `GET /v1/tasks/{id}/events?after=&wait=` replays its event log.
-  - `GET /v1/results/{id}/{fmt}` returns a stored result as STIX or MISP.
+  - `GET /v1/results/{id}/{fmt}` retrieves a stored result: `json` as the standard IOC response, `stix` or `misp` as an export.
   - Bearer token on every `/v1` call ([ADR-0006](docs/adr/0006-open-access.md)).
 - **IoC handling:**
   - Recognises and refangs IPv4/IPv6 addresses, domains, URLs, MD5/SHA1/SHA256/SHA512 hashes, email addresses, CVE IDs, Microsoft KB numbers, ASNs, Bitcoin addresses and ATT&CK IDs.
   - Rejects private and reserved addresses.
   - `/lookup/ip` also takes a CIDR block or an `a-b` range and expands it to at most `RAVN_CIDR_MAX_ADDRESSES` addresses (default 16).
-- **MCP, on the same app:** `/mcp` speaks MCP over Streamable HTTP behind the same bearer token, with one tool per lookup function (`lookup_ip`, `lookup_domain`, `lookup_url`, `lookup_hash`, `lookup_vulnerability`). A tool call runs the same engine and returns each source's raw payload ([ADR-0012](docs/adr/0012-mcp-streamable-http.md)).
+- **MCP, on the same app:** `/mcp` speaks MCP over Streamable HTTP behind the same bearer token, with one tool per lookup function (`lookup_ip`, `lookup_domain`, `lookup_url`, `lookup_hash`, `lookup_vulnerability`). A tool call runs the same engine and returns the standard IOC response ([ADR-0012](docs/adr/0012-mcp-streamable-http.md), [ADR-0013](docs/adr/0013-standard-ioc-response.md)).
+- **One standard IOC response everywhere** (lookup, MCP tool, stored-result retrieval): a flat `entries` list with one object per (service, indicator), each carrying what was looked up, the result that service got, and — on failure — a standard `error` of `{code, type, message}` ([ADR-0013](docs/adr/0013-standard-ioc-response.md)).
 - **Enrichment:**
   - Sources are queried in parallel, each with its own timeout.
-  - You get a summary verdict, one entry per source and links to the provider's own web UI.
-  - If a source fails, the answer is partial and says which sources failed.
+  - You get a summary verdict per indicator, one entry per source, and links to the provider's own web UI.
+  - If a source fails, the answer is partial and its entry says why, with the HTTP code when there was one.
 - **Threat-intel formats:**
   - STIX 2.1 import and export.
   - TAXII 2.1 feed polling.
@@ -103,7 +104,7 @@ docker run -d --name ravn \
   ghcr.io/hackitguys/ravn:latest
 ```
 
-- `/data` holds the SQLite cache, the intel store and log files.
+- `/data` holds the SQLite cache, the intel store and log files. Set `RAVN_REDIS_URL` to also cache whole lookup replies persistently in your Redis (one indicator, e.g. one MD5 hash, maps to its cached set of scans; valid replies 72 h, failed lookups 5 m — [ADR-0014](docs/adr/0014-redis-reply-cache.md)).
 - `/config` holds `feeds.yaml` (TAXII/MISP feeds) and `subscribers.yaml` (sinks a finished task may be published to). Examples are in [config/](config/).
 - Port 8080 serves the API, the health endpoints and the MCP endpoint at `/mcp`. All provider and feed traffic is outbound.
 
