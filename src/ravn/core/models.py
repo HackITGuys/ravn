@@ -143,6 +143,21 @@ class Finding(BaseModel):
     fetched_at: datetime
 
 
+class Origin(BaseModel):
+    """Where a bot asked the question from, so a response subscriber can answer inline there
+    (ADR-0020): the platform, the channel, and the thread and/or message to reply to."""
+
+    platform: Literal["slack", "mattermost", "teams", "discord"]
+    channel_id: str = Field(min_length=1, max_length=128)
+    """The channel (Slack/Mattermost/Discord) or conversation (Teams) the question came from."""
+
+    message_id: str | None = Field(default=None, max_length=128)
+    """The message to reply to, when the question was a message."""
+
+    thread_id: str | None = Field(default=None, max_length=128)
+    """The thread the question was asked in, when the platform separates threads."""
+
+
 class Request(BaseModel):
     """One enrichment question. There is one caller shape now: the HTTP API."""
 

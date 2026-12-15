@@ -449,3 +449,220 @@ async def test_mqtt_one_server_down_still_reaches_the_other_and_counts_as_failed
     failed = await make_publisher(subscriber, http_client).publish(PAYLOAD, ["mqtt"])
     assert calls == ["down.example.com", "up.example.com"]
     assert failed == ["mqtt"]
+
+
+# --- response subscribers (app bots, ADR-0020) ------------------------------------------
+
+APP_SECRETS = {
+    "RAVN_TEST_SLACK_BOT_TOKEN": "xoxb-slack-token",
+    "RAVN_TEST_MATTERMOST_BOT_TOKEN": "mm-bot-token",
+    "RAVN_TEST_MATTERMOST_SERVER": "https://mm.example.com",
+    "RAVN_TEST_TEAMS_SERVICE_URL": "https://smba.trafficmanager.net/apis",
+    "RAVN_TEST_TEAMS_BOT_TOKEN": "teams-bot-token",
+}
+
+ORIGIN_PAYLOAD: dict[str, Any] = {
+    **PAYLOAD,
+    "origin": {
+        "platform": "teams",
+        "channel_id": "19:conversation@thread.tacv2",
+        "message_id": "1370000000000",
+        "thread_id": "1369999999999",
+    },
+}
+
+
+def test_app_subscribers_load_and_validate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name, value in {**SECRETS, **APP_SECRETS}.items():
+        monkeypatch.setenv(name, value)
+    path = tmp_path / "subscribers.yaml"
+    path.write_text(
+        "subscribers:\n"
+        "  - {name: slackbot, kind: slack_app, token_env: RAVN_TEST_SLACK_BOT_TOKEN}\n"
+        "  - {name: mmbot, kind: mattermost_app, token_env: RAVN_TEST_MATTERMOST_BOT_TOKEN,"
+        " server: 'https://mm.example.com'}\n"
+        "  - {name: teamsbot, kind: teams_app, url_env: RAVN_TEST_TEAMS_SERVICE_URL,"
+        " token_env: RAVN_TEST_TEAMS_BOT_TOKEN, channel_id: '19:default@thread.tacv2'}\n",
+        encoding="utf-8",
+    )
+    subscribers = load_subscribers(path)
+    assert validate_subscribers(subscribers) == []
+    assert "RAVN_TEST_SLACK_BOT_TOKEN" in subscriber_secret_names(subscribers)
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("  - {name: b, kind: slack_app}\n", "needs a token_env"),
+        ("  - {name: b, kind: slack_app, token_env: RAVN_TEST_MISSING}\n", "is not set"),
+        (
+            "  - {name: b, kind: mattermost_app, token_env: RAVN_TEST_MATTERMOST_BOT_TOKEN}\n",
+            "a mattermost_app needs a server",
+        ),
+        (
+            "  - {name: b, kind: mattermost_app, token_env: RAVN_TEST_MATTERMOST_BOT_TOKEN,"
+            " server: 'http://mm.example.com'}\n",
+            "must start with https://",
+        ),
+        (
+            "  - {name: b, kind: teams_app, token_env: RAVN_TEST_TEAMS_BOT_TOKEN}\n",
+            "a teams_app needs a url_env",
+        ),
+        (
+            "  - {name: b, kind: teams_app, url_env: RAVN_TEST_TEAMS_SERVICE_URL,"
+            " token_env: RAVN_TEST_TEAMS_BOT_TOKEN, path: /x}\n",
+            "does not take path",
+        ),
+    ],
+)
+def test_invalid_app_subscribers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    content: str,
+    expected: str,
+) -> None:
+    for name, value in {**SECRETS, **APP_SECRETS}.items():
+        monkeypatch.setenv(name, value)
+    path = tmp_path / "subscribers.yaml"
+    path.write_text("subscribers:\n" + content, encoding="utf-8")
+    problems = validate_subscribers(load_subscribers(path))
+    assert any(expected in problem for problem in problems), problems
+
+
+@respx.mock
+async def test_slack_app_replies_in_the_origin_thread_with_raw_data(
+    http_client: httpx.AsyncClient,
+) -> None:
+    route = respx.post("https://slack.com/api/chat.postMessage").mock(
+        return_value=httpx.Response(200, json={"ok": True})
+    )
+    payload = {
+        **PAYLOAD,
+        "origin": {"platform": "slack", "channel_id": "C0123ABC", "message_id": "1700.5"},
+    }
+    subscriber = SubscriberDef(
+        name="slackbot", kind="slack_app", token_env="RAVN_TEST_SLACK_BOT_TOKEN"
+    )
+    publisher = Publisher({"slackbot": subscriber}, http_client, secrets={**SECRETS, **APP_SECRETS})
+    assert await publisher.publish(payload, ["slackbot"]) == []
+    request = route.calls.last.request
+    assert request.headers["Authorization"] == "Bearer xoxb-slack-token"
+    body = json.loads(request.content)
+    assert body["channel"] == "C0123ABC"
+    assert body["thread_ts"] == "1700.5"  # answered inline, as a reply
+    assert json.loads(body["text"])["id"] == PAYLOAD["id"]  # raw data, not a rendering
+
+
+@respx.mock
+async def test_slack_app_without_origin_posts_to_the_configured_channel(
+    http_client: httpx.AsyncClient,
+) -> None:
+    route = respx.post("https://slack.com/api/chat.postMessage").mock(
+        return_value=httpx.Response(200, json={"ok": True})
+    )
+    subscriber = SubscriberDef(
+        name="slackbot",
+        kind="slack_app",
+        token_env="RAVN_TEST_SLACK_BOT_TOKEN",
+        channel_id="CDEFAULT",
+    )
+    publisher = Publisher({"slackbot": subscriber}, http_client, secrets={**SECRETS, **APP_SECRETS})
+    # An origin for another platform does not redirect the answer.
+    assert await publisher.publish(ORIGIN_PAYLOAD, ["slackbot"]) == []
+    body = json.loads(route.calls.last.request.content)
+    assert body["channel"] == "CDEFAULT" and "thread_ts" not in body
+
+
+@respx.mock
+async def test_mattermost_app_replies_with_root_id(http_client: httpx.AsyncClient) -> None:
+    route = respx.post("https://mm.example.com/api/v4/posts").mock(
+        return_value=httpx.Response(200, json={"id": "post1"})
+    )
+    payload = {
+        **PAYLOAD,
+        "origin": {"platform": "mattermost", "channel_id": "chan1", "message_id": "root9"},
+    }
+    subscriber = SubscriberDef(
+        name="mmbot",
+        kind="mattermost_app",
+        token_env="RAVN_TEST_MATTERMOST_BOT_TOKEN",
+        server="https://mm.example.com",
+    )
+    publisher = Publisher({"mmbot": subscriber}, http_client, secrets={**SECRETS, **APP_SECRETS})
+    assert await publisher.publish(payload, ["mmbot"]) == []
+    request = route.calls.last.request
+    assert request.headers["Authorization"] == "Bearer mm-bot-token"
+    body = json.loads(request.content)
+    assert body["channel_id"] == "chan1" and body["root_id"] == "root9"
+    assert json.loads(body["message"])["state"] == "finished"
+
+
+@respx.mock
+async def test_teams_app_answers_inline_as_a_reply_to_the_message(
+    http_client: httpx.AsyncClient,
+) -> None:
+    """ADR-0020: the Teams app bot posts to .../activities/{message_id}, so the answer shows
+    as a response to the message the question came from."""
+    route = respx.post(
+        "https://smba.trafficmanager.net/apis/v3/conversations/19:conversation@thread.tacv2"
+        "/activities/1370000000000"
+    ).mock(return_value=httpx.Response(200, json={"id": "act1"}))
+    subscriber = SubscriberDef(
+        name="teamsbot",
+        kind="teams_app",
+        url_env="RAVN_TEST_TEAMS_SERVICE_URL",
+        token_env="RAVN_TEST_TEAMS_BOT_TOKEN",
+    )
+    publisher = Publisher({"teamsbot": subscriber}, http_client, secrets={**SECRETS, **APP_SECRETS})
+    assert await publisher.publish(ORIGIN_PAYLOAD, ["teamsbot"]) == []
+    request = route.calls.last.request
+    assert request.headers["Authorization"] == "Bearer teams-bot-token"
+    body = json.loads(request.content)
+    assert body["type"] == "message"
+    assert json.loads(body["text"])["id"] == PAYLOAD["id"]  # raw data for now
+
+
+@respx.mock
+async def test_teams_app_without_origin_posts_to_the_configured_conversation(
+    http_client: httpx.AsyncClient,
+) -> None:
+    route = respx.post(
+        "https://smba.trafficmanager.net/apis/v3/conversations/19:default@thread.tacv2/activities"
+    ).mock(return_value=httpx.Response(200, json={"id": "act2"}))
+    subscriber = SubscriberDef(
+        name="teamsbot",
+        kind="teams_app",
+        url_env="RAVN_TEST_TEAMS_SERVICE_URL",
+        token_env="RAVN_TEST_TEAMS_BOT_TOKEN",
+        channel_id="19:default@thread.tacv2",
+    )
+    publisher = Publisher({"teamsbot": subscriber}, http_client, secrets={**SECRETS, **APP_SECRETS})
+    assert await publisher.publish(PAYLOAD, ["teamsbot"]) == []  # no origin in the payload
+    assert route.called
+
+
+@respx.mock
+async def test_discord_app_replies_inline_when_the_task_has_a_discord_origin(
+    http_client: httpx.AsyncClient,
+) -> None:
+    route = respx.post("https://discord.com/api/v10/channels/999888777666555444/messages").mock(
+        return_value=httpx.Response(200, json={"id": "1"})
+    )
+    payload = {
+        **PAYLOAD,
+        "origin": {"platform": "discord", "channel_id": "999888777666555444", "message_id": "42"},
+    }
+    subscriber = SubscriberDef(
+        name="bot",
+        kind="discord_app",
+        token_env="RAVN_TEST_BOT_TOKEN",
+        channel_id="123456789012345678",
+    )
+    publisher = Publisher({"bot": subscriber}, http_client, secrets=SECRETS)
+    assert await publisher.publish(payload, ["bot"]) == []
+    request = route.calls.last.request
+    assert request.headers["Authorization"] == "Bot bot-token-123"
+    body = json.loads(request.content)
+    # Inline reply via message_reference, not the configured channel.
+    assert body["message_reference"] == {"message_id": "42"}
+    assert json.loads(body["content"])["id"] == PAYLOAD["id"]  # raw data

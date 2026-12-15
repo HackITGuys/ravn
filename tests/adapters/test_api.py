@@ -619,3 +619,49 @@ async def test_every_v1_route_refuses_a_wrong_token_the_same_way(services: Servi
             )
             assert response.status_code == 401, (method, path)
             assert response.headers.get("www-authenticate") == "Bearer"
+
+
+async def test_a_task_and_a_scan_carry_the_origin(services: Services) -> None:
+    """ADR-0020: `origin` registers where a bot asked from (channel, thread, message); the
+    finished task is published with it, so a response subscriber can answer inline."""
+    functions = _scan_functions()
+    services.lookups = functions
+    services.engine.functions = functions
+    services.runner.functions = functions
+    services.engine.providers = {
+        "known": _NotSeen(services.settings, services.http),
+        "scanner": _ScannerStub(services.settings, services.http),
+    }
+    app = create_app(services)
+    async with _client(app) as client:
+        origin = {
+            "platform": "teams",
+            "channel_id": "19:conversation@thread.tacv2",
+            "message_id": "1370000000000",
+            "thread_id": "1369999999999",
+        }
+        started = await client.post(
+            "/v1/tasks", json={"text": "8.8.8.8", "origin": origin}, headers=AUTH
+        )
+        assert started.status_code == 202
+        assert started.json()["origin"] == {**origin}
+
+        scanned = await client.post(
+            "/v1/scan/url",
+            json={"value": "https://example.com/login", "origin": origin},
+            headers=AUTH,
+        )
+        assert scanned.status_code == 202
+        assert scanned.json()["origin"]["platform"] == "teams"
+        assert scanned.json()["origin"]["channel_id"] == origin["channel_id"]
+
+        await services.runner.drain()
+        finished = (await client.get(f"/v1/tasks/{started.json()['id']}", headers=AUTH)).json()
+        assert finished["origin"]["message_id"] == "1370000000000"
+
+        bad = await client.post(
+            "/v1/tasks",
+            json={"text": "8.8.8.8", "origin": {"platform": "myspace", "channel_id": "x"}},
+            headers=AUTH,
+        )
+        assert bad.status_code == 422

@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -42,6 +42,11 @@ log = get_logger(__name__)
 
 SUBMIT_BLOCKED_FROM = TLP.AMBER
 """Queries at this TLP or higher never reach submit sources or `discloses_query` sources."""
+
+OnFinding = Callable[[Finding], Awaitable[None]]
+"""Streaming hook (ADR-0019): called with each finding as its provider answers, in
+completion order, before the `LookupResult` is assembled. Callers that do not stream
+pass nothing and the engine behaves exactly as before."""
 
 
 class LookupRefusedError(Exception):
@@ -164,12 +169,17 @@ class Engine:
     async def run(self, request: Request, raw_value: str) -> LookupResult:
         return await self.execute(self.prepare(request, raw_value))
 
-    async def run_targets(self, request: Request, targets: Sequence[IoC]) -> list[LookupResult]:
+    async def run_targets(
+        self, request: Request, targets: Sequence[IoC], *, on_finding: OnFinding | None = None
+    ) -> list[LookupResult]:
         """One result per distinct target, e.g. every address in a CIDR block (FR-IOC-06).
 
         Duplicate input items are removed before any work starts. Targets run in series, so
         when a hash lookup reveals the file's sibling hashes, a later target that is one of
         them is answered from the same result instead of costing new provider calls.
+
+        `on_finding` (ADR-0019) is awaited with every finding the moment its provider answers,
+        including cached and skipped ones, so a caller can stream answers as they arrive.
         """
         definition = self.definition(request)
         refs = self.lookup_refs(definition)
@@ -180,10 +190,12 @@ class Engine:
                 continue
             seen.add((ioc.type, ioc.value))
             prepared = Prepared(definition=definition, refs=refs, ioc=ioc, request=request)
-            results.append(await self.execute(prepared))
+            results.append(await self.execute(prepared, on_finding=on_finding))
         return results
 
-    async def execute(self, prepared: Prepared) -> LookupResult:
+    async def execute(
+        self, prepared: Prepared, *, on_finding: OnFinding | None = None
+    ) -> LookupResult:
         definition, ioc, request = prepared.definition, prepared.ioc, prepared.request
         started, clock = utcnow(), time.monotonic()
         cache_key = self._reply_key(definition, ioc, request)
@@ -195,6 +207,9 @@ class Engine:
                 cached = alias.findings
         if cached is not None:
             findings = [f.model_copy(update={"ioc": ioc, "cached": True}) for f in cached]
+            if on_finding is not None:
+                for finding in findings:
+                    await on_finding(finding)
             result = self._build_result(definition, ioc, request, findings, started)
             await self.results.save(result)
             log.info(
@@ -204,13 +219,21 @@ class Engine:
             return result
 
         findings = await self._fan_out(
-            definition, prepared.refs, ioc, request, submit=False, use_cache=request.use_cache
+            definition,
+            prepared.refs,
+            ioc,
+            request,
+            submit=False,
+            use_cache=request.use_cache,
+            on_finding=on_finding,
         )
         # A scan only submits when no source already had an answer (ADR-0010).
         if definition.kind == "scan" and not any(f.status == "ok" for f in findings):
             findings = [
                 *findings,
-                *await self._fan_out(definition, definition.submit, ioc, request, submit=True),
+                *await self._fan_out(
+                    definition, definition.submit, ioc, request, submit=True, on_finding=on_finding
+                ),
             ]
         if cache_key is not None:
             await self._store_reply(cache_key, findings)
@@ -313,8 +336,13 @@ class Engine:
         *,
         submit: bool,
         use_cache: bool = True,
+        on_finding: OnFinding | None = None,
     ) -> list[Finding]:
-        """Ask every provider of the pass in parallel, keeping the file's order (FR-ENG-02/03)."""
+        """Ask every provider of the pass in parallel, keeping the file's order (FR-ENG-02/03).
+
+        With `on_finding` set, each finding is also awaited on the hook the moment its task
+        completes (ADR-0019), so a caller can stream answers in completion order; the returned
+        list keeps the file's order either way."""
         slots: list[list[Finding] | tuple[BaseProvider, asyncio.Task[list[Finding]]]] = []
         for ref in refs:
             provider = self.providers.get(ref.name)
@@ -349,28 +377,77 @@ class Engine:
                 )
 
         running = [slot[1] for slot in slots if isinstance(slot, tuple)]
+        drained: dict[asyncio.Task[list[Finding]], list[Finding]] = {}
         if running:
             timeout = definition.timeout_seconds or self.settings.lookup_timeout_seconds
-            await asyncio.wait(running, timeout=timeout)
+            if on_finding is None:
+                await asyncio.wait(running, timeout=timeout)
+            else:
+                by_task = {slot[1]: slot[0] for slot in slots if isinstance(slot, tuple)}
+                await self._drain(by_task, timeout, ioc, drained, on_finding)
         findings: list[Finding] = []
         for slot in slots:
             if isinstance(slot, list):
                 findings.extend(slot)
+                if on_finding is not None:
+                    for finding in slot:
+                        await on_finding(finding)
                 continue
             provider, job = slot
-            if not job.done():
-                job.cancel()
-                findings.append(provider.timeout_finding(ioc))
-            elif job.exception() is not None:
-                log.error(
-                    "provider raised",
-                    extra={"provider": provider.name},
-                    exc_info=job.exception(),
-                )
-                findings.append(provider.error(ioc, "internal error", type=ErrorType.INTERNAL))
-            else:
-                findings.extend(job.result())
+            if on_finding is not None and job in drained:
+                # Already emitted by _drain as it completed.
+                findings.extend(drained[job])
+                continue
+            group = self._settle_task(provider, job, ioc)
+            findings.extend(group)
+            if on_finding is not None:
+                for finding in group:
+                    await on_finding(finding)
         return findings
+
+    async def _drain(
+        self,
+        by_task: Mapping[asyncio.Task[list[Finding]], BaseProvider],
+        timeout_seconds: float,
+        ioc: IoC,
+        drained: dict[asyncio.Task[list[Finding]], list[Finding]],
+        on_finding: OnFinding,
+    ) -> None:
+        """Await the provider tasks inside the overall timeout, emitting each finding on
+        `on_finding` as soon as its task completes (ADR-0019). Tasks still pending when the
+        timeout expires are left for `_settle_task`, which marks them as timeouts."""
+        pending = set(by_task)
+        deadline = time.monotonic() + timeout_seconds
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            done, pending = await asyncio.wait(
+                pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in done:
+                provider = by_task[task]
+                group = self._settle_task(provider, task, ioc)
+                drained[task] = group
+                for finding in group:
+                    await on_finding(finding)
+
+    @staticmethod
+    def _settle_task(
+        provider: BaseProvider, job: asyncio.Task[list[Finding]], ioc: IoC
+    ) -> list[Finding]:
+        """The findings of one finished (or expired) provider task, whatever happened."""
+        if not job.done():
+            job.cancel()
+            return [provider.timeout_finding(ioc)]
+        if job.exception() is not None:
+            log.error(
+                "provider raised",
+                extra={"provider": provider.name},
+                exc_info=job.exception(),
+            )
+            return [provider.error(ioc, "internal error", type=ErrorType.INTERNAL)]
+        return job.result()
 
     @staticmethod
     def _refuse(message: str, reason: str, **params: str) -> LookupRefusedError:

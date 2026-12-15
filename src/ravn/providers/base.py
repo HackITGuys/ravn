@@ -142,6 +142,13 @@ class BaseProvider(ABC):
     ioc_types: ClassVar[frozenset[IoCType]]
     default_tlp: ClassVar[TLP] = TLP.CLEAR
     discloses_query: ClassVar[bool] = False
+    about: ClassVar[str] = ""
+    """One line for LLM agents (ADR-0019): what this source looks up, e.g. "checks file
+    hashes against the MalwareBazaar malware sample database". Empty falls back to a generic
+    line built from `display_name` in `core/agent.py`."""
+    score_meaning: ClassVar[str] = ""
+    """What this source's `score` means. Empty falls back to the generic 0-100
+    abuse-confidence text in `core/agent.py`."""
     rate_limit: ClassVar[RateLimit] = RateLimit()
     cache_ttl: ClassVar[timedelta] = timedelta(hours=1)
     timeout_seconds: ClassVar[float | None] = None

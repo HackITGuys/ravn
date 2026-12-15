@@ -22,6 +22,7 @@ Fill in every field below before writing code. Take values from the vendor's doc
 | IoC types | Which of: ipv4, ipv6, domain, url, md5, sha1, sha256, sha512, email, cve, asn, btc, attack, text |
 | Mode | Lookup only, or also submit (scan, upload, report, add)? Submit → a separate `submit()` method and a `kind: scan` lookup file |
 | `discloses_query` | Does the source make what we ask **public**? Examples: public scans, public "recent searches" lists |
+| `about` / `score_meaning` | One line for LLM agents: what this source looks up, and what its `score` means (shown in the MCP agent dataset, ADR-0019) |
 | Auth | None, API key (header name), token, basic auth, or account approval needed? |
 | Cost | Free, free tier, or paid. Note any tiers (they become a `RAVN_<NAME>_TIER` setting) |
 | Rate limit | Per second, minute and day. Monthly credits |
@@ -100,7 +101,7 @@ uv run ravn check-config
 ## Done when
 
 - [ ] The `docs/providers.md` row is complete, with any `TODO: verify` left visible, and the client licence is recorded.
-- [ ] The module follows the template, with `base_urls`, `rate_limit`, `cache_ttl`, `default_tlp` and `discloses_query` set.
+- [ ] The module follows the template, with `base_urls`, `rate_limit`, `cache_ttl`, `default_tlp`, `discloses_query` and `about`/`score_meaning` set.
 - [ ] The settings are `SecretStr` and listed in `env.example` and `docs/configuration.md`.
 - [ ] The fixtures are sanitised, and the tests cover ok, not found, 401, 429, 5xx, timeout, malformed and not configured.
 - [ ] The strings are extracted, and the tasks and `docs/commands.md` are updated.

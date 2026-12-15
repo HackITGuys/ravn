@@ -48,6 +48,8 @@ class AbuseIPDBProvider(BaseProvider):
 
     name: ClassVar[str] = "abuseipdb"
     display_name: ClassVar[str] = "AbuseIPDB"
+    about: ClassVar[str] = "looks the IP up in the AbuseIPDB abuse-report database"
+    score_meaning: ClassVar[str] = "score is the abuse confidence percentage, 0-100"
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.IPV4, IoCType.IPV6})
     default_tlp: ClassVar[TLP] = TLP.CLEAR
     rate_limit: ClassVar[RateLimit] = RateLimit(per_day=1_000)

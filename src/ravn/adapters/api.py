@@ -37,7 +37,7 @@ from ravn.core.events import TaskEvent
 from ravn.core.ioc import IoCError
 from ravn.core.jobs import Job, JobKind, JobState
 from ravn.core.lookups import LookupDef, LookupKind, ProviderRef
-from ravn.core.models import IoC
+from ravn.core.models import IoC, Origin
 from ravn.core.models import Request as RavnRequest
 from ravn.core.output import LookupResponse, response_of
 from ravn.health import HealthReport, ProviderStatus, build_report, provider_statuses
@@ -63,6 +63,9 @@ class ScanInput(LookupInput):
     subscribers: list[str] = []
     """Configured sinks to publish the finished scan task to (docs/configuration.md)."""
 
+    origin: Origin | None = None
+    """Where a bot asked from, so a response subscriber can answer inline there (ADR-0020)."""
+
 
 LookupOutput = LookupResponse
 """The response of `POST /v1/lookup/{function}`: the standard IOC response (ADR-0013)."""
@@ -74,6 +77,9 @@ class TaskInput(BaseModel):
     tlp: str | None = None
     subscribers: list[str] = []
     """Configured sinks to publish the finished task to (docs/configuration.md)."""
+
+    origin: Origin | None = None
+    """Where a bot asked from, so a response subscriber can answer inline there (ADR-0020)."""
 
 
 class JobSummary(BaseModel):
@@ -307,7 +313,12 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
         except IoCError as exc:
             raise _invalid(exc) from exc
         return services.runner.create_scan(
-            definition, prepared.ioc, request.query_tlp, checked, use_cache=request.use_cache
+            definition,
+            prepared.ioc,
+            request.query_tlp,
+            checked,
+            use_cache=request.use_cache,
+            origin=body.origin,
         )
 
     async def _run(kind: LookupKind, definition: LookupDef, body: LookupInput) -> LookupOutput:
@@ -331,7 +342,7 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
             query_tlp = engine.query_tlp(body.tlp)
         except ValueError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
-        return services.runner.create_task(body.text, query_tlp, checked)
+        return services.runner.create_task(body.text, query_tlp, checked, origin=body.origin)
 
     @app.get("/v1/tasks", dependencies=[Auth])
     async def list_tasks(state: Annotated[JobFilter, Query()] = "open") -> list[JobSummary]:

@@ -66,6 +66,8 @@ src/ravn/
     ioc.py               detect / refang / normalise / validate / defang / extract / targets
     models.py            IoC, Fact, Finding (with ErrorInfo), LookupResult, Request, Verdict
     output.py            the standard IOC response (ADR-0013): LookupResponse + LookupEntry
+    agent.py             the agent dataset for the MCP tools: deduplicated entries with a
+                         per-source context block (ADR-0019)
     engine.py            runs a lookup or scan: OPSEC → providers → verdict → result TLP
     events.py            the task event log: one Redis list per task, SQLite fallback (ADR-0015)
     hashes.py            sibling hashes of a file found in a reply, for deduplication
@@ -247,7 +249,7 @@ MCP clients, LLM agents and bots do with it (§15, §16).
 
 **Notes:**
 
-- **`Request` has no caller context.** The function, its kind and the query TLP are all it holds: there is no platform, guild, channel, user ID or locale ([ADR-0008](adr/0008-remove-chat-interfaces.md)).
+- **`Request` has no caller context.** The function, its kind and the query TLP are all it holds: there is no platform, guild, channel, user ID or locale ([ADR-0008](adr/0008-remove-chat-interfaces.md)). A *task* may additionally carry an `origin` (platform, channel, thread, message id) so a response subscriber can answer inline where the question came from ([ADR-0020](adr/0020-response-subscribers-with-origin.md)); the origin is a coordinate, never a fetch target.
 - **`Fact` carries no translation hint.** `translate_value` is gone. `label` is text Ravn writes; `value` is Ravn's own text or data from the source.
 - **`flag(label, value)` returns a `Fact` whose value is `yes` or `no`.** Nothing rewrites or translates it.
 - **Errors carry `message`, not `msgid`.** `LookupRefusedError.message` and `IoCError.message` hold the text handed to the caller. A `Finding.error` is an `ErrorInfo` (ADR-0013): `code` is the source's HTTP status when it answered with one, `null` otherwise; `type` classifies the failure; `message` is the caller-readable text.
@@ -263,6 +265,8 @@ class ExampleProvider(BaseProvider):
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.IPV4})
     default_tlp: ClassVar[TLP] = TLP.CLEAR
     discloses_query: ClassVar[bool] = False  # True if the source publishes what is queried
+    about: ClassVar[str] = ""  # one line for LLM agents: what this source looks up (ADR-0019)
+    score_meaning: ClassVar[str] = ""  # what this source's `score` means (ADR-0019)
     rate_limit: ClassVar[RateLimit] = RateLimit(per_minute=60)
     cache_ttl: ClassVar[timedelta] = timedelta(hours=6)
     base_urls: ClassVar[tuple[str, ...]] = ("https://api.example.com/",)
@@ -370,7 +374,10 @@ reads the definition the loader produced and runs nothing, so it stays free of l
    event, so a poller sees progress rather than a final state.
 4. **Finish.** The task becomes `finished` (or `failed`, with a message that names no internal
    detail), the closing event is appended, and the task document is published to the
-   subscribers the request named.
+   subscribers the request named. The document includes the request's `origin` when there is
+   one, and the app-bot subscriber kinds (`slack_app`, `mattermost_app`, `teams_app`,
+   `discord_app`) answer inline at that origin — a reply to the message the question came from —
+   with the raw task JSON as the payload for now (ADR-0020).
 
 `POST /v1/scan/{function}` creates the same kind of task, with `kind: scan` and one target
 ([ADR-0011](adr/0011-scans-are-tasks.md)). The engine runs the lookup pass and, when no source
@@ -621,9 +628,25 @@ question the REST API answers, in the protocol assistants speak.
   `Engine.targets()` and awaits `Engine.run_targets()`. It is the same engine, so it gets the same
   OPSEC check, cache, rate limits, timeouts and providers, and it writes and stores a
   `LookupResult` like any other call (FR-IF-06). A CIDR block or a range expands the same way.
-- **What it returns.** The standard IOC response (ADR-0013, §4): the same `LookupResponse` the
-  REST lookup returns. `entries` is the flat list with one object per (service, indicator), and
-  `results` the per-indicator summaries:
+- **What it returns.** The **agent dataset** (ADR-0019): the standard response's envelope —
+  `lookup`, `kind`, `targets`, per-target `results` summaries — whose `entries` are
+  `AgentEntry` objects (`core/agent.py`): the standard entry fields (ADR-0013, §4), but with
+  duplicated values removed (`facts` by label+value, `tags`, `links`) and one added `context`
+  block per entry — the provider's `about` line (what its lookup does), the shared
+  `verdict_meaning` (malicious > suspicious > harmless > unknown, and how the aggregate verdict
+  is computed) and the provider's `score_meaning` (what its 0–100 score means). Composing
+  answers from that data is the model's job; Ravn supplies data and reading instructions only.
+  The REST lookup keeps returning the standard `LookupResponse` (ADR-0013); only `/mcp` answers
+  with the dataset.
+- **How it reports progress.** While the sources answer, each finding is streamed to the caller
+  as a `notifications/progress` message carrying one `AgentEvent` (the entry without `result_id`,
+  which is minted when the result is stored). The engine exposes this through
+  `Engine.run_targets(..., on_finding=...)`, awaited per finding in completion order inside the
+  same overall timeout; the MCP adapter turns each finding into an event and reports it through
+  the SDK's `Context.report_progress`. A client that sent no progress token gets no
+  notifications and the same final result. MCP answers are cached and stored like any lookup but
+  are **never published to a subscriber** — only tasks publish (ADR-0010) — and
+  `no_cache: true` bypasses the caches for that call (FR-ENG-14). The entry shape:
 
   ```json
   {
@@ -653,7 +676,8 @@ question the REST API answers, in the protocol assistants speak.
   }
   ```
 
-  Every entry has the same fields. `data` is what the source sent, unmodified and untrusted
+  Every entry has the same fields plus `context` (`about`, `verdict_meaning`, `score_meaning`,
+  ADR-0019). `data` is what the source sent, unmodified and untrusted
   (§12); an entry whose lookup failed carries the standard error definition in `error` —
   `code` is the source's HTTP status when it answered with one (`null` otherwise), `type` one
   `ErrorType`, `message` the caller-readable text.

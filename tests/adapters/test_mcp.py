@@ -39,13 +39,16 @@ class _StubProvider(BaseProvider):
     name: ClassVar[str] = "abuseipdb"
     display_name: ClassVar[str] = "AbuseIPDB"
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.IPV4, IoCType.IPV6})
+    about: ClassVar[str] = "looks the IP up in the AbuseIPDB abuse-report database"
+    score_meaning: ClassVar[str] = "score is the abuse confidence percentage, 0-100"
 
     async def lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
         return self.finding(
             ioc,
             verdict=Verdict.MALICIOUS,
             score=100,
-            facts=[fact("Reports", "1254")],
+            facts=[fact("Reports", "1254"), fact("Reports", "1254")],  # duplicate on purpose
+            tags=["ssh", "ssh"],
             raw={"ipAddress": ioc.value, "abuseConfidenceScore": 100},
         )
 
@@ -120,10 +123,17 @@ async def test_every_lookup_function_is_a_tool_and_no_scan_is(
         "lookup_vulnerability",
     }
     ip = tools["lookup_ip"]
-    assert ip.description == ("Enrich an IP address, a CIDR block or a range. Accepts: ipv4, ipv6.")
+    assert ip.description.startswith(
+        "Enrich an IP address, a CIDR block or a range. Accepts: ipv4, ipv6."
+    )
+    assert "progress notification" in ip.description  # ADR-0019: the tool streams
     schema = ip.input_schema
     assert schema["required"] == ["value"]
-    assert set(schema["properties"]) == {"value", "tlp", "no_cache"}
+    assert set(schema["properties"]) == {
+        "value",
+        "tlp",
+        "no_cache",
+    }  # ctx is injected, not an argument
     assert await built.aclose() is None
 
 
@@ -287,3 +297,124 @@ async def test_the_endpoint_speaks_streamable_http_behind_the_token(services: Se
         answer = _answer(called)["result"]
         assert answer["isError"] is False
         assert json.loads(answer["content"][0]["text"])["lookup"] == "ip"
+
+
+async def test_the_tool_streams_each_source_as_a_progress_notification(
+    services: Services, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-0019: while the sources answer, each finding is streamed as a progress message."""
+    from mcp.server.mcpserver import Context
+
+    reports: list[tuple[float, float | None, str]] = []
+
+    async def fake_report(
+        self: Any, progress: float, total: float | None = None, message: str | None = None
+    ) -> None:
+        reports.append((progress, total, message or ""))
+
+    monkeypatch.setattr(Context, "report_progress", fake_report)
+
+    result = await build_mcp(services).call_tool("lookup_ip", {"value": "8.8.8.8"})
+    payload = json.loads(result.content[0].text)  # type: ignore[union-attr]
+    assert len(reports) == len(payload["entries"]) == 2
+    assert [progress for progress, _, _ in reports] == [1.0, 2.0]
+    assert all(total == 2 for _, total, _ in reports)
+    streamed = [json.loads(message) for _, _, message in reports]
+    assert {event["service"] for event in streamed} == {"seen", "abuseipdb"}
+    # A streamed event is the entry without result_id, with its context block.
+    assert all("result_id" not in event and "context" in event for event in streamed)
+
+
+async def test_the_tool_result_is_the_agent_dataset_with_context(services: Services) -> None:
+    """ADR-0019: the final result is the filtered dataset — deduplicated, with context."""
+    result = await build_mcp(services).call_tool("lookup_ip", {"value": "8.8.8.8"})
+    payload = json.loads(result.content[0].text)  # type: ignore[union-attr]
+    entries = {entry["service"]: entry for entry in payload["entries"]}
+    answered = entries["abuseipdb"]
+    assert answered["result_id"] == payload["results"][0]["id"]
+    assert answered["facts"] == [{"label": "Reports", "value": "1254"}]  # deduplicated
+    assert answered["tags"] == ["ssh"]
+    context = answered["context"]
+    assert context["about"] == "looks the IP up in the AbuseIPDB abuse-report database"
+    assert context["score_meaning"] == "score is the abuse confidence percentage, 0-100"
+    assert "malicious > suspicious > harmless > unknown" in context["verdict_meaning"]
+    # A source without its own `about` gets the generic fallback.
+    assert entries["seen"]["context"]["about"] == "Seen lookup"
+
+
+async def test_an_mcp_answer_is_cached_but_never_published_to_subscribers(
+    services: Services, fake_redis: FakeRedis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-0019 + FR-ENG-14: a tool answer is reply-cached, and never notified to a feed —
+    only tasks publish (ADR-0010). `no_cache` skips both directions."""
+    published: list[Any] = []
+    original = services.publisher.publish
+
+    async def spy(payload: dict[str, Any], names: Any) -> list[str]:
+        published.append((payload, names))
+        return await original(payload, names)
+
+    monkeypatch.setattr(services.publisher, "publish", spy)
+
+    server = build_mcp(services)
+    await server.call_tool("lookup_ip", {"value": "8.8.8.8"})
+    assert published == []  # the MCP answer never reaches a subscriber feed
+    assert "ravn:reply:lookup:ip:ipv4:8.8.8.8" in fake_redis.lists  # but it is cached
+
+    await server.call_tool("lookup_ip", {"value": "1.1.1.1", "no_cache": True})
+    assert "ravn:reply:lookup:ip:ipv4:1.1.1.1" not in fake_redis.lists  # no_cache writes nothing
+    assert published == []
+
+
+async def test_progress_notifications_stream_over_the_wire(services: Services) -> None:
+    """ADR-0019 over real Streamable HTTP: with a progressToken, each source's answer arrives as
+    a `notifications/progress` SSE event before the final tool result."""
+    app = create_app(services)
+    transport = httpx.ASGITransport(app=app)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=transport, base_url="http://ravn") as client,
+    ):
+        opened = await client.post(
+            MCP_PATH,
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": INITIALIZE},
+            headers=MCP_HEADERS,
+        )
+        headers = {**MCP_HEADERS, "mcp-session-id": opened.headers["mcp-session-id"]}
+        await client.post(
+            MCP_PATH,
+            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+            headers=headers,
+        )
+        called = await client.post(
+            MCP_PATH,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "lookup_ip",
+                    "arguments": {"value": "8.8.8.8"},
+                    "_meta": {"progressToken": "tok-1"},
+                },
+            },
+            headers=headers,
+        )
+        messages = [
+            json.loads(line.removeprefix("data:").strip())
+            for line in called.text.splitlines()
+            if line.startswith("data:")
+        ]
+        progress = [
+            message for message in messages if message.get("method") == "notifications/progress"
+        ]
+        assert progress, messages
+        assert all(message["params"]["progressToken"] == "tok-1" for message in progress)
+        streamed = [json.loads(message["params"]["message"]) for message in progress]
+        assert {event["service"] for event in streamed} == {"seen", "abuseipdb"}
+        assert all("context" in event and "result_id" not in event for event in streamed)
+        # the final answer comes after the streamed events
+        result = next(message for message in messages if message.get("id") == 2)["result"]
+        assert result["isError"] is False
+        payload = json.loads(result["content"][0]["text"])
+        assert payload["entries"][0]["context"]["about"]

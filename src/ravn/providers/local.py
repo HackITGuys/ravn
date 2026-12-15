@@ -49,6 +49,7 @@ class _StoreProvider(BaseProvider):
 class LocalIntelProvider(_StoreProvider):
     name: ClassVar[str] = "local_intel"
     display_name: ClassVar[str] = "Local intel"
+    about: ClassVar[str] = "checks the indicator in the local intel store (feeds and imports)"
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset(IoCType) - {IoCType.TEXT, IoCType.ATTACK}
     default_tlp: ClassVar[TLP] = TLP.AMBER
 
@@ -106,6 +107,9 @@ class LocalIntelProvider(_StoreProvider):
 class AttackProvider(_StoreProvider):
     name: ClassVar[str] = "attack"
     display_name: ClassVar[str] = "MITRE ATT&CK"
+    about: ClassVar[str] = (
+        "answers MITRE ATT&CK IDs from the local ATT&CK knowledge base, loaded from its TAXII feed"
+    )
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.ATTACK, IoCType.TEXT})
     default_tlp: ClassVar[TLP] = TLP.CLEAR
 

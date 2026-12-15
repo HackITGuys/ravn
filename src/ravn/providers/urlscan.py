@@ -53,6 +53,7 @@ def _query(ioc: IoC) -> str:
 class URLscanProvider(BaseProvider):
     name: ClassVar[str] = "urlscan"
     display_name: ClassVar[str] = "urlscan.io"
+    about: ClassVar[str] = "returns existing urlscan.io scan reports for the URL"
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset(
         {IoCType.URL, IoCType.DOMAIN, IoCType.IPV4, IoCType.IPV6}
     )

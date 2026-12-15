@@ -48,6 +48,9 @@ _UI_SECTIONS = {
 class OTXProvider(BaseProvider):
     name: ClassVar[str] = "otx"
     display_name: ClassVar[str] = "OTX"
+    about: ClassVar[str] = (
+        "looks the indicator up in AlienVault OTX pulses, community-submitted threat reports"
+    )
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset(_INDICATORS)
     default_tlp: ClassVar[TLP] = TLP.CLEAR
     rate_limit: ClassVar[RateLimit] = RateLimit(per_minute=60)

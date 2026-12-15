@@ -31,6 +31,7 @@ _IPINFO_UNAUTHENTICATED = frozenset({401, 403})
 class IPinfoProvider(BaseProvider):
     name: ClassVar[str] = "ipinfo"
     display_name: ClassVar[str] = "ipinfo"
+    about: ClassVar[str] = "returns geolocation, ASN and organisation for the IP via ipinfo"
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.IPV4, IoCType.IPV6})
     default_tlp: ClassVar[TLP] = TLP.CLEAR
     rate_limit: ClassVar[RateLimit] = RateLimit(per_second=10)

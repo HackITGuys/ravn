@@ -29,6 +29,7 @@ MAX_ATTRIBUTES = 50
 class MISPProvider(BaseProvider):
     name: ClassVar[str] = "misp"
     display_name: ClassVar[str] = "MISP"
+    about: ClassVar[str] = "searches our MISP instance attributes for the indicator"
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset(IoCType) - {IoCType.TEXT, IoCType.ATTACK}
     default_tlp: ClassVar[TLP] = TLP.AMBER
     rate_limit: ClassVar[RateLimit] = RateLimit(per_second=5)

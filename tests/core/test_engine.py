@@ -579,3 +579,70 @@ async def test_cache_keys_are_derived_from_the_indicator_not_the_caller(
     assert Cache.key("hashstub", md5, {}) != Cache.key("hashstub", md5, {"x": 1})
     other = IoC(type=IoCType.MD5, value="d" * 32, original="d" * 32)
     assert Cache.key("hashstub", md5, {}) != Cache.key("hashstub", other, {})
+
+
+async def test_on_finding_streams_findings_in_completion_order(
+    make_engine: Callable[..., Engine],
+) -> None:
+    """ADR-0019: `on_finding` fires as each provider answers; the result keeps file order."""
+    providers = [
+        fake_provider("slow", delay=0.2, verdict=Verdict.MALICIOUS),
+        fake_provider("fast", verdict=Verdict.HARMLESS),
+    ]
+    engine = make_engine([function("ip", ["slow", "fast"])], providers, lookup_timeout_seconds=2)
+    seen: list[str] = []
+
+    async def on_finding(finding: Finding) -> None:
+        seen.append(finding.provider)
+
+    results = await engine.run_targets(request("ip"), [IOC], on_finding=on_finding)
+    assert seen == ["fast", "slow"]  # streamed in completion order
+    assert [f.provider for f in results[0].findings] == ["slow", "fast"]  # file order kept
+
+
+async def test_on_finding_streams_errors_timeouts_and_skips(
+    make_engine: Callable[..., Engine],
+) -> None:
+    """ADR-0019: every finding is streamed, including the ones that never reached a source."""
+    providers = [
+        fake_provider("broken", raises=RuntimeError("boom")),
+        fake_provider("slow", delay=5),
+    ]
+    engine = make_engine(
+        [function("ip", ["broken", "slow", "missing"])],
+        providers,
+        lookup_timeout_seconds=0.2,
+    )
+    seen: list[tuple[str, str]] = []
+
+    async def on_finding(finding: Finding) -> None:
+        seen.append((finding.provider, finding.status))
+
+    await engine.run_targets(request("ip"), [IOC], on_finding=on_finding)
+    assert ("broken", "error") in seen
+    assert ("slow", "timeout") in seen
+    assert ("missing", "skipped") in seen
+    assert len(seen) == 3
+
+
+async def test_on_finding_streams_cached_answers_too(
+    settings_factory: Callable[..., Settings], db: Database, fake_redis: FakeRedis
+) -> None:
+    """ADR-0019 + FR-ENG-14: a reply served from the cache is streamed like a fresh one."""
+    config = settings_factory()
+    provider = fake_provider("p", verdict=Verdict.MALICIOUS)(config, httpx.AsyncClient())
+    engine = Engine(
+        config,
+        lookup_set(function("ip", ["p"])),
+        {"p": provider},
+        ResultStore(db, config.result_retention),
+        reply_cache=ReplyCache(fake_redis),
+    )
+    seen: list[tuple[str, bool]] = []
+
+    async def on_finding(finding: Finding) -> None:
+        seen.append((finding.provider, finding.cached))
+
+    await engine.run_targets(request("ip"), [IOC], on_finding=on_finding)
+    await engine.run_targets(request("ip"), [IOC], on_finding=on_finding)
+    assert seen == [("p", False), ("p", True)]

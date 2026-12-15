@@ -60,10 +60,30 @@ subscribers:
 
   # --- A Discord app/bot: the token is the API key, the channel id is configured here.
   # --- Ravn posts to the fixed https://discord.com/api/v10 base, never to a chosen host.
+  # --- When the task carries a Discord origin with a message_id, the bot replies to that
+  # --- message inline (message_reference) with the raw task JSON instead (ADR-0020).
   # - name: discord-app
   #   kind: discord_app
   #   token_env: RAVN_ALERT_DISCORD_BOT_TOKEN
   #   channel_id: "123456789012345678"
+
+  # --- Response subscribers (ADR-0020): app bots that answer inline where the question
+  # --- came from. The request names the origin; see docs/configuration.md#response-kinds.
+  # --- The payload is the raw task document as JSON for now; formatting comes later.
+  # - name: slack-app
+  #   kind: slack_app
+  #   token_env: RAVN_ALERT_SLACK_BOT_TOKEN      # xoxb-… bot token; fixed https://slack.com/api base
+  #   channel_id: C0123ABCDEF                    # optional fallback when the task has no Slack origin
+  # - name: mattermost-app
+  #   kind: mattermost_app
+  #   token_env: RAVN_ALERT_MATTERMOST_BOT_TOKEN
+  #   server: https://mattermost.example.com    # the self-hosted Mattermost, https only
+  #   channel_id: abcdef0123456789               # optional fallback channel
+  # - name: teams-app
+  #   kind: teams_app                            # Teams app bot via the Bot Framework: replies inline
+  #   url_env: RAVN_ALERT_TEAMS_SERVICE_URL      # service URL, e.g. https://smba.trafficmanager.net/apis
+  #   token_env: RAVN_ALERT_TEAMS_BOT_TOKEN
+  #   channel_id: "19:…@thread.tacv2"           # optional fallback conversation id
 
   # --- MQTT: publish to one topic on every server listed. Credentials per server, from env.
   # --- tls is on by default (port 8883); set tls: false only for a local broker on 1883.

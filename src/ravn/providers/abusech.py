@@ -46,6 +46,9 @@ class _AbuseCH(BaseProvider):
 class URLhausProvider(_AbuseCH):
     name: ClassVar[str] = "abusech_urlhaus"
     display_name: ClassVar[str] = "URLhaus"
+    about: ClassVar[str] = (
+        "looks the URL, domain or IP up in URLhaus, the abuse.ch malware URL database"
+    )
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.URL, IoCType.DOMAIN, IoCType.IPV4})
     base_urls: ClassVar[tuple[str, ...]] = (URLHAUS_URL,)
 
@@ -98,6 +101,9 @@ class URLhausProvider(_AbuseCH):
 class ThreatFoxProvider(_AbuseCH):
     name: ClassVar[str] = "abusech_threatfox"
     display_name: ClassVar[str] = "ThreatFox"
+    about: ClassVar[str] = (
+        "looks the indicator up in ThreatFox, abuse.ch IOC database (malware, C2 servers)"
+    )
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset(
         {IoCType.IPV4, IoCType.DOMAIN, IoCType.URL} | HASH_TYPES
     )
@@ -150,6 +156,9 @@ def _same_ioc(listed: str, value: str) -> bool:
 class MalwareBazaarProvider(_AbuseCH):
     name: ClassVar[str] = "abusech_malwarebazaar"
     display_name: ClassVar[str] = "MalwareBazaar"
+    about: ClassVar[str] = (
+        "looks the file hash up in MalwareBazaar (abuse.ch malware sample database)"
+    )
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.MD5, IoCType.SHA1, IoCType.SHA256})
     base_urls: ClassVar[tuple[str, ...]] = (MALWAREBAZAAR_URL,)
 
@@ -192,6 +201,7 @@ class YARAifyProvider(_AbuseCH):
 
     name: ClassVar[str] = "abusech_yaraify"
     display_name: ClassVar[str] = "YARAify"
+    about: ClassVar[str] = "matches the file hash against YARAify YARA rules (abuse.ch)"
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.MD5, IoCType.SHA1, IoCType.SHA256})
     base_urls: ClassVar[tuple[str, ...]] = (YARAIFY_URL,)
 

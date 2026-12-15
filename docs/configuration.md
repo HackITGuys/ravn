@@ -307,3 +307,33 @@ text rendering by default and the full task document with `format: json`.
 password_env}` — the credentials are env var names too. Example for every kind:
 [config/subscribers.example.yaml](../config/subscribers.example.yaml), example variable names in
 [env.example](../env.example).
+
+### Response kinds (ADR-0020)
+
+The app-bot kinds answer a task **inline where it was asked from**. `POST /v1/tasks` and
+`POST /v1/scan/{function}` take an optional `origin` in the body:
+
+```yaml
+{"text": "8.8.8.8", "subscribers": ["teamsbot"],
+ "origin": {"platform": "teams", "channel_id": "19:…@thread.tacv2", "message_id": "1370…", "thread_id": "1369…"}}
+```
+
+The origin is stored on the task and published with the task document. When the finished task's
+origin matches the kind's platform, the answer is a reply to that message — Slack `thread_ts`,
+Mattermost `root_id`, Teams Bot Framework `replyToId` (`…/activities/{message_id}`), Discord
+`message_reference` — so it shows up as a response to the question, also for a scan task that
+has completed. Without a matching origin, the kinds post to their configured `channel_id`.
+The payload is the **raw task document as JSON** (sanitised, capped at 1900 chars), not a
+rendering; formatting it per platform is a later change.
+
+| `kind` | What it does | Keys |
+|---|---|---|
+| `slack_app` | POST `chat.postMessage` to the fixed `https://slack.com/api` base as a bot, with `thread_ts` from the origin when there is one | `token_env` (required, the bot token), `channel_id` (fallback channel) |
+| `mattermost_app` | POST `{server}/api/v4/posts` as a bot, with `root_id` from the origin when there is one | `token_env` (required), `server` (required, `https://`, the self-hosted Mattermost), `channel_id` (fallback) |
+| `teams_app` | POST a Bot Framework `message` activity to the `url_env` service URL: `…/v3/conversations/{channel_id}/activities/{message_id}` replies inline to the origin's message; `…/activities` posts to the conversation | `url_env` (required, the service URL, e.g. `https://smba.trafficmanager.net/apis`), `token_env` (required), `channel_id` (fallback conversation id) |
+| `discord_app` | With a Discord `origin` + `message_id`: reply inline via `message_reference` (raw data). Without: the rendered alert to the configured channel, as in ADR-0018 | `token_env` (required), `channel_id` (required, a snowflake) |
+
+The bots never talk to a caller-supplied host: Slack and Discord use fixed API bases, Mattermost
+and Teams use the operator-configured `server` / `url_env` (NFR-SEC-02). The bot front end itself is
+an external program: it calls `POST /v1/tasks` (or `/v1/scan/{function}`) with its own
+`origin`, and Ravn answers inline when the task finishes.

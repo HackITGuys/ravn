@@ -61,6 +61,7 @@ def _message(text: str) -> str:
 class ShodanProvider(BaseProvider):
     name: ClassVar[str] = "shodan"
     display_name: ClassVar[str] = "Shodan"
+    about: ClassVar[str] = "returns ports, services and CVEs for the IP from the Shodan scan DB"
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.IPV4})
     default_tlp: ClassVar[TLP] = TLP.CLEAR
     rate_limit: ClassVar[RateLimit] = RateLimit(per_second=1)

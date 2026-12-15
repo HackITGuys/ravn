@@ -184,6 +184,9 @@ class SubdomainProvider(_C99):
 
     name: ClassVar[str] = "c99_subdomains"
     display_name: ClassVar[str] = "c99 Subdomain Finder"
+    about: ClassVar[str] = (
+        "lists subdomains of the domain via the c99.nl Subdomain Finder (credit-metered)"
+    )
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.DOMAIN})
     cache_ttl: ClassVar[timedelta] = timedelta(hours=24)
     timeout_seconds: ClassVar[float] = 45.0
@@ -209,6 +212,7 @@ class IPReputationProvider(_C99):
 
     name: ClassVar[str] = "c99_ip_reputation"
     display_name: ClassVar[str] = "c99 IP Reputation"
+    about: ClassVar[str] = "checks the IP reputation via c99.nl (credit-metered)"
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.IPV4, IoCType.IPV6})
     cache_ttl: ClassVar[timedelta] = timedelta(hours=6)
     endpoint: ClassVar[str] = "ipreputation"
@@ -248,6 +252,9 @@ class PhoneProvider(_C99):
 
     name: ClassVar[str] = "c99_phone"
     display_name: ClassVar[str] = "c99 Phone Lookup"
+    about: ClassVar[str] = (
+        "validates the phone number and reports its country and carrier via c99.nl"
+    )
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.PHONE})
     default_tlp: ClassVar[TLP] = TLP.AMBER  # personal data
     cache_ttl: ClassVar[timedelta] = timedelta(days=7)
@@ -275,6 +282,7 @@ class WAFProvider(_C99):
 
     name: ClassVar[str] = "c99_waf"
     display_name: ClassVar[str] = "c99 WAF Detector"
+    about: ClassVar[str] = "detects whether the URL is behind a web application firewall via c99.nl"
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.URL})
     cache_ttl: ClassVar[timedelta] = timedelta(hours=24)
     timeout_seconds: ClassVar[float] = 30.0
@@ -306,6 +314,7 @@ class HostToIPProvider(_C99):
 
     name: ClassVar[str] = "c99_host2ip"
     display_name: ClassVar[str] = "c99 Host to IP"
+    about: ClassVar[str] = "resolves the domain to its IP addresses via c99.nl"
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.DOMAIN})
     cache_ttl: ClassVar[timedelta] = timedelta(hours=1)
     endpoint: ClassVar[str] = "host2ip"
@@ -330,6 +339,7 @@ class IPToDomainsProvider(_C99):
 
     name: ClassVar[str] = "c99_ip2domains"
     display_name: ClassVar[str] = "c99 IP to Domains"
+    about: ClassVar[str] = "lists the domains hosted on the IP via c99.nl"
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.IPV4, IoCType.IPV6})
     cache_ttl: ClassVar[timedelta] = timedelta(hours=24)
     timeout_seconds: ClassVar[float] = 30.0
@@ -355,6 +365,7 @@ class WhoisProvider(_C99):
 
     name: ClassVar[str] = "c99_whois"
     display_name: ClassVar[str] = "c99 WHOIS"
+    about: ClassVar[str] = "returns WHOIS registration data for the domain via c99.nl"
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.DOMAIN})
     cache_ttl: ClassVar[timedelta] = timedelta(hours=24)
     endpoint: ClassVar[str] = "whois"
@@ -401,6 +412,7 @@ class TorCheckerProvider(_C99):
 
     name: ClassVar[str] = "c99_tor"
     display_name: ClassVar[str] = "c99 Tor Checker"
+    about: ClassVar[str] = "checks whether the IP is a known Tor exit node via c99.nl"
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.IPV4})
     cache_ttl: ClassVar[timedelta] = timedelta(hours=1)
     endpoint: ClassVar[str] = "torchecker"

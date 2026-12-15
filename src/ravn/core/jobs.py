@@ -32,7 +32,7 @@ from ravn.core.engine import Engine, LookupRefusedError
 from ravn.core.events import EventKind, EventLog, EventStore, SqliteEventLog, TaskEvent
 from ravn.core.ioc import IoCError, extract_iocs
 from ravn.core.lookups import LookupDef, LookupSet
-from ravn.core.models import HASH_TYPES, IoC, Request
+from ravn.core.models import HASH_TYPES, IoC, Origin, Request
 from ravn.core.subscribers import Publisher
 from ravn.intel.tlp import TLP
 from ravn.logging import get_logger
@@ -105,6 +105,10 @@ class Job(BaseModel):
     error: str | None = None
     use_cache: bool = True
     """False when the request set `no_cache`: the lookups of this task bypass the caches."""
+
+    origin: Origin | None = None
+    """Where a bot asked from (channel, thread, message), so a response subscriber can answer
+    inline there when the task finishes (ADR-0020). Null for plain API calls."""
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -206,7 +210,13 @@ class TaskRunner:
 
     # --- creating one
 
-    def create_task(self, text: str, query_tlp: TLP, subscribers: Sequence[str] = ()) -> Job:
+    def create_task(
+        self,
+        text: str,
+        query_tlp: TLP,
+        subscribers: Sequence[str] = (),
+        origin: Origin | None = None,
+    ) -> Job:
         """Plan a bulk task and start it. Returns at once with the id (FR-ENG-07)."""
         iocs, skipped = extract_iocs(text, self.settings.task_max_iocs)
         targets: list[Target] = []
@@ -234,6 +244,7 @@ class TaskRunner:
                 targets=targets,
                 skipped=skipped,
                 subscribers=list(subscribers),
+                origin=origin,
             )
         )
 
@@ -244,6 +255,7 @@ class TaskRunner:
         query_tlp: TLP,
         subscribers: Sequence[str] = (),
         use_cache: bool = True,
+        origin: Origin | None = None,
     ) -> Job:
         """Start a scan task for one indicator (ADR-0011).
 
@@ -267,6 +279,7 @@ class TaskRunner:
                 targets=[target],
                 subscribers=list(subscribers),
                 use_cache=use_cache,
+                origin=origin,
             )
         )
 

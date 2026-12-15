@@ -66,6 +66,8 @@ def _message(code: str) -> str:
 class VirusTotalProvider(BaseProvider):
     name: ClassVar[str] = "virustotal"
     display_name: ClassVar[str] = "VirusTotal"
+    about: ClassVar[str] = "looks the indicator up in the VirusTotal analysis database"
+    score_meaning: ClassVar[str] = "score = % of engines flagging it as malicious"
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset(_COLLECTIONS)
     default_tlp: ClassVar[TLP] = TLP.GREEN  # terms of service restrict redistribution
     rate_limit: ClassVar[RateLimit] = RateLimit(per_minute=4, per_day=500)  # public API

@@ -48,6 +48,9 @@ class MqttServer(BaseModel):
 DISCORD_API_BASE = "https://discord.com/api/v10"
 """The one host the `discord_app` kind talks to; the channel id comes from configuration."""
 
+SLACK_API_BASE = "https://slack.com/api"
+"""The one host the `slack_app` kind talks to; the channel comes from the origin or config."""
+
 ALERT_TEXT_MAX = 1900
 """Cap for the rendered alert text. Discord refuses message content over 2000 chars, so every
 chat sink shares this cap and no alert is cut off at the platform."""
@@ -155,6 +158,55 @@ def discord_app_url(channel_id: str) -> str:
 
 def discord_app_headers(token: str) -> dict[str, str]:
     return {"Authorization": f"Bot {token}"}
+
+
+def discord_app_reply_body(content: str, message_id: str) -> dict[str, Any]:
+    """A bot message that answers `message_id` inline, via Discord's message reference."""
+    return {"content": content, "message_reference": {"message_id": message_id}}
+
+
+def bearer_headers(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def slack_app_url() -> str:
+    """The fixed Slack Web API host the `slack_app` kind posts to (NFR-SEC-02)."""
+    return f"{SLACK_API_BASE}/chat.postMessage"
+
+
+def slack_app_body(channel: str, text: str, *, thread_ts: str | None = None) -> dict[str, Any]:
+    """A `chat.postMessage` body; `thread_ts` makes the answer a reply inside that thread."""
+    body: dict[str, Any] = {"channel": channel, "text": text}
+    if thread_ts:
+        body["thread_ts"] = thread_ts
+    return body
+
+
+def mattermost_app_url(server: str) -> str:
+    """The posts endpoint of the configured Mattermost server (self-hosted, https only)."""
+    return f"{server}/api/v4/posts"
+
+
+def mattermost_app_body(
+    channel_id: str, message: str, *, root_id: str | None = None
+) -> dict[str, Any]:
+    """A post body; `root_id` makes the answer a reply to that message."""
+    body: dict[str, Any] = {"channel_id": channel_id, "message": message}
+    if root_id:
+        body["root_id"] = root_id
+    return body
+
+
+def teams_app_url(service_url: str, conversation_id: str, reply_to_id: str | None = None) -> str:
+    """The Bot Framework activity endpoint: posting to `…/activities/{reply_to_id}` answers
+    that activity inline in the conversation (a Teams "app bot" reply, ADR-0020)."""
+    base = f"{service_url.rstrip('/')}/v3/conversations/{conversation_id}/activities"
+    return f"{base}/{reply_to_id}" if reply_to_id else base
+
+
+def teams_app_body(text: str) -> dict[str, Any]:
+    """A Bot Framework `message` activity carrying the raw data as its text."""
+    return {"type": "message", "text": text}
 
 
 def ntfy_headers(

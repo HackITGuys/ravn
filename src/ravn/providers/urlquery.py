@@ -201,6 +201,7 @@ class URLqueryProvider(BaseProvider):
 
     name: ClassVar[str] = "urlquery"
     display_name: ClassVar[str] = "urlquery.net"
+    about: ClassVar[str] = "returns the existing urlquery.net report for the URL"
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.URL})
     default_tlp: ClassVar[TLP] = TLP.GREEN
     discloses_query: ClassVar[bool] = False  # a search only reads reports; it submits nothing

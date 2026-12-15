@@ -31,6 +31,7 @@ DESCRIPTION_LENGTH = 300
 class NVDProvider(BaseProvider):
     name: ClassVar[str] = "nvd"
     display_name: ClassVar[str] = "NVD"
+    about: ClassVar[str] = "returns the CVE record from NVD: description, CVSS, products"
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.CVE})
     default_tlp: ClassVar[TLP] = TLP.CLEAR
     cache_ttl: ClassVar[timedelta] = timedelta(hours=12)
@@ -112,6 +113,9 @@ class VulnCheckProvider(BaseProvider):
 
     name: ClassVar[str] = "vulncheck"
     display_name: ClassVar[str] = "VulnCheck KEV"
+    about: ClassVar[str] = (
+        "checks the CVE against VulnCheck KEV, a catalog of known exploited vulnerabilities"
+    )
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.CVE})
     default_tlp: ClassVar[TLP] = TLP.GREEN
     rate_limit: ClassVar[RateLimit] = RateLimit(per_minute=60)
@@ -154,6 +158,8 @@ class VulnCheckProvider(BaseProvider):
 class EPSSProvider(BaseProvider):
     name: ClassVar[str] = "epss"
     display_name: ClassVar[str] = "FIRST EPSS"
+    about: ClassVar[str] = "returns the CVE EPSS exploitation probability (next 30 days)"
+    score_meaning: ClassVar[str] = "score is the EPSS exploitation probability scaled to 0-100"
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.CVE})
     default_tlp: ClassVar[TLP] = TLP.CLEAR
     rate_limit: ClassVar[RateLimit] = RateLimit(per_minute=60)
@@ -185,6 +191,7 @@ class EPSSProvider(BaseProvider):
 class CISAKEVProvider(DatasetProvider):
     name: ClassVar[str] = "cisa_kev"
     display_name: ClassVar[str] = "CISA KEV"
+    about: ClassVar[str] = "checks the CVE against the CISA Known Exploited Vulnerabilities catalog"
     ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.CVE})
     default_tlp: ClassVar[TLP] = TLP.CLEAR
     refresh_interval: ClassVar[timedelta] = timedelta(hours=12)

@@ -228,9 +228,27 @@ Each tool takes the fields `POST /v1/lookup/{function}` takes:
 | `tlp` | Optional OPSEC label of the question, as in [The `tlp` field](#the-tlp-field) |
 | `no_cache` | Optional. Bypass the caches for this call, as in [The `no_cache` field](#the-no_cache-field) |
 
-A call runs the same engine as the REST lookup and returns **the standard IOC response**
-([ADR-0013](adr/0013-standard-ioc-response.md)) — the same `LookupResponse` JSON the REST
-endpoint returns, so an assistant and an HTTP client see exactly the same structure:
+A call runs the same engine as the REST lookup — same input parsing, CIDR expansion, OPSEC check,
+caches, providers and stored result — but two things differ from the REST answer
+([ADR-0019](adr/0019-mcp-streaming-agent-dataset.md)):
+
+- **While the sources answer, each one is streamed** as a `notifications/progress` notification
+  whose message is that source's entry (without `result_id`, which only exists once the result
+  is stored). An agent reading the stream sees each source's answer the moment it arrives; a
+  client that sent no progress token gets no notifications and the same final result.
+- **The tool's result is the agent dataset**: the standard envelope (`lookup`, `kind`,
+  `targets`, `results`) whose `entries` are deduplicated (facts by label+value, tags, links) and
+  carry a `context` block per entry — the source's `about` line (what it looked up), the
+  verdict severity meaning (`malicious > suspicious > harmless > unknown`, plus how the
+  aggregate verdict is computed) and the source's `score_meaning` (what its 0–100 score
+  means, e.g. AbuseIPDB's abuse confidence percentage). Writing the answer to the user from this
+  data is the model's job.
+
+A tool answer is cached and stored like any lookup, but it is never sent to a subscriber feed —
+only tasks publish ([ADR-0010](adr/0010-async-tasks-and-subscribers.md)) — and
+`no_cache: true` skips the caches for that call entirely.
+
+The entry shape (every entry carries `context` in addition to these fields):
 
 ```json
 {
@@ -264,13 +282,16 @@ endpoint returns, so an assistant and an HTTP client see exactly the same struct
   one result per address, and each of those one entry per source.
 - Every entry has the same fields: `service` and `ioc` mark what the object is about; `status`,
   `verdict`, `score`, `facts`, `tags`, `links`, `tlp` and `data` are the result that source got;
-  `result_id` traces the stored result.
+  `result_id` traces the stored result; `context` explains what the source looked up and what its
+  `verdict` and `score` mean (ADR-0019).
 - `data` is exactly what the source returned, untrusted and unmodified. An entry whose lookup
   failed carries the standard error definition in `error` — `{"code", "type", "message"}`, the
   HTTP status when the source answered with one, else `null`; the `type` values are listed under
   [Running a lookup](#running-a-lookup).
 - `results` carries the same aggregation the REST API does: one aggregate `verdict` and `tlp` per
-  indicator.
+  indicator. The REST `POST /v1/lookup/{function}` keeps returning the standard IOC response
+  without `context` ([ADR-0013](adr/0013-standard-ioc-response.md)); only the MCP tools return
+  the dataset.
 
 Bad input is a tool error rather than a crash: a private or reserved address, an indicator the
 function does not accept, a block past `RAVN_CIDR_MAX_ADDRESSES` or an unknown `tlp` label comes
@@ -357,6 +378,24 @@ generic webhook and the alerting kinds (Mattermost, Slack, Discord, Teams, a Dis
 NTFY; [ADR-0018](adr/0018-alerting-subscribers.md)). Both `POST
 /v1/tasks` and `POST /v1/scan/{function}` accept it; a name that is not configured is a 422. A
 sink that cannot be reached is logged and skipped; it never fails the task.
+
+Both endpoints also take an optional `origin` — where a bot asked from — which is stored on the
+task and published with it ([ADR-0020](adr/0020-response-subscribers-with-origin.md)):
+
+```text
+POST /v1/tasks
+{"text": "8.8.8.8", "subscribers": ["teamsbot"],
+ "origin": {"platform": "teams", "channel_id": "19:…@thread.tacv2",
+             "message_id": "1370…", "thread_id": "1369…"}}
+```
+
+The response kinds `slack_app`, `mattermost_app`, `teams_app` and `discord_app` post as bots; when
+the task's origin matches their platform they answer **inline as a reply to the origin's
+message** (Slack `thread_ts`, Mattermost `root_id`, Teams Bot Framework
+`…/activities/{message_id}`, Discord `message_reference`), so the answer shows up next to the
+question — including for a finished scan task. Without a matching origin they post to their
+configured `channel_id`. The payload is the raw task document as JSON for now; formatting is a
+later change. Lookups (REST or MCP) are never published to any subscriber.
 
 ## Export and retrieval
 

@@ -11,8 +11,17 @@ must not fetch user-supplied addresses (NFR-SEC-02). The kinds are:
                 POST a rendered text alert to the platform's incoming webhook. The webhook
                 URL embeds the token, so it is always read from the environment variable
                 named in `url_env`, never stored in this file (NFR-SEC-01)
+- `slack_app` / `mattermost_app` / `teams_app`
+                POST the raw task document as a bot (ADR-0020). When the task carries an
+                `origin` for that platform, the answer is a reply to the origin's message
+                (`thread_ts` / `root_id` / Bot Framework `replyToId`); otherwise it goes to
+                the configured `channel_id`. `slack_app` talks to the fixed Slack API base,
+                `mattermost_app` to the configured `server`, `teams_app` to the Bot Framework
+                service URL in `url_env`; the bot token is in `token_env`
 - `discord_app` POST to the fixed Discord API base as a bot (`token_env` holds the bot
-                token) to the configured `channel_id`
+                token) to the configured `channel_id`; when the task carries a Discord
+                `origin` with a `message_id`, it replies to that message inline instead
+                (a `message_reference`, ADR-0020)
 - `mqtt`        publish to a `topic` on every server in `servers` (paho-mqtt, one-shot)
 - `ntfy`        POST to a topic on an NTFY server, with a bearer token (`token_env`), with
                 a username/password (`username_env`/`password_env`, Basic auth), or without
@@ -36,6 +45,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ravn.core import alerts
 from ravn.core.alerts import MqttServer
+from ravn.core.models import Origin
 from ravn.logging import get_logger
 from ravn.util import read_secret, utcnow
 
@@ -59,6 +69,9 @@ SubscriberKind = Literal[
     "discord",
     "teams",
     "discord_app",
+    "slack_app",
+    "mattermost_app",
+    "teams_app",
     "mqtt",
     "ntfy",
 ]
@@ -94,6 +107,9 @@ _KIND_FIELDS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "discord": (frozenset({"url_env"}), frozenset({"username"})),
     "teams": (frozenset({"url_env"}), frozenset({"theme_color", "title"})),
     "discord_app": (frozenset({"token_env", "channel_id"}), frozenset()),
+    "slack_app": (frozenset({"token_env"}), frozenset({"channel_id"})),
+    "mattermost_app": (frozenset({"token_env", "server"}), frozenset({"channel_id"})),
+    "teams_app": (frozenset({"url_env", "token_env"}), frozenset({"channel_id"})),
     "mqtt": (frozenset({"topic", "servers"}), frozenset({"qos", "retain", "format"})),
     "ntfy": (
         frozenset({"server", "topic"}),
@@ -101,6 +117,14 @@ _KIND_FIELDS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     ),
 }
 _CHAT_WEBHOOK_KINDS = ("mattermost", "slack", "discord", "teams")
+
+_APP_KINDS: dict[str, str] = {
+    """App-bot kinds mapped to the platform an `origin` names (ADR-0020)."""
+    "slack_app": "slack",
+    "mattermost_app": "mattermost",
+    "teams_app": "teams",
+    "discord_app": "discord",
+}
 
 
 class SubscriberDef(BaseModel):
@@ -113,8 +137,9 @@ class SubscriberDef(BaseModel):
 
     url_env: str | None = None
     """The environment variable (or /run/secrets file) holding the destination URL.
-    `webhook` and the chat webhook kinds; required for the chat kinds, whose webhook URLs
-    embed the token and so must never sit in this file."""
+    `webhook`, the chat webhook kinds and `teams_app` (the Bot Framework service URL);
+    required for the chat webhook kinds and `teams_app`, whose URLs embed the token and so
+    must never sit in this file."""
 
     path: Path | None = None
     """`spool` only: file the JSON lines are appended to."""
@@ -132,13 +157,16 @@ class SubscriberDef(BaseModel):
     """`teams`/`ntfy`: alert title. Default names the task and its state."""
 
     token_env: str | None = None
-    """`discord_app`: the bot token; `ntfy`: an access token sent as Bearer."""
+    """`*_app` kinds: the bot token; `ntfy`: an access token sent as Bearer."""
 
     channel_id: str | None = None
-    """`discord_app`: the channel the bot posts to, a snowflake id."""
+    """`discord_app` (required, a snowflake) and the `*_app` kinds (optional fallback): the
+    channel the bot posts to when the task has no `origin` for its platform, or the
+    conversation id for `teams_app`."""
 
     server: str | None = None
-    """`ntfy`: base URL of the NTFY server, https only."""
+    """`ntfy`: base URL of the NTFY server, https only. `mattermost_app`: the self-hosted
+    Mattermost base URL, https only."""
 
     topic: str | None = None
     """`mqtt`/`ntfy`: the topic to publish to."""
@@ -273,13 +301,18 @@ def validate_subscribers(
                 problems.append(
                     f"{where}: the URL in {subscriber.url_env} must start with https://"
                 )
-        if subscriber.kind == "discord_app":
-            if subscriber.channel_id and not re.match(CHANNEL_ID_PATTERN, subscriber.channel_id):
-                problems.append(f"{where}: channel_id must be a Discord snowflake (17-20 digits)")
-            if subscriber.token_env and secret_lookup(subscriber.token_env) is None:
-                problems.append(
-                    f"{where}: environment variable {subscriber.token_env} (token_env) is not set"
-                )
+        if subscriber.token_env and secret_lookup(subscriber.token_env) is None:
+            problems.append(
+                f"{where}: environment variable {subscriber.token_env} (token_env) is not set"
+            )
+        if (
+            subscriber.kind == "discord_app"
+            and subscriber.channel_id
+            and not re.match(CHANNEL_ID_PATTERN, subscriber.channel_id)
+        ):
+            problems.append(f"{where}: channel_id must be a Discord snowflake (17-20 digits)")
+        if subscriber.server and not subscriber.server.startswith("https://"):
+            problems.append(f"{where}: the server must start with https://")
         if (
             subscriber.kind == "teams"
             and subscriber.theme_color
@@ -299,8 +332,6 @@ def validate_subscribers(
                             f"{where}: environment variable {env_name} (server {field}) is not set"
                         )
         if subscriber.kind == "ntfy":
-            if subscriber.server and not subscriber.server.startswith("https://"):
-                problems.append(f"{where}: the ntfy server must start with https://")
             if subscriber.topic and not re.match(NTFY_TOPIC_PATTERN, subscriber.topic):
                 problems.append(f"{where}: topic must be letters, digits, - _ . (max 64 chars)")
             if subscriber.priority and subscriber.priority not in NTFY_PRIORITIES:
@@ -414,6 +445,12 @@ class Publisher:
                 await self._chat(subscriber, payload)
             case "discord_app":
                 await self._discord_app(subscriber, payload)
+            case "slack_app":
+                await self._slack_app(subscriber, payload)
+            case "mattermost_app":
+                await self._mattermost_app(subscriber, payload)
+            case "teams_app":
+                await self._teams_app(subscriber, payload)
             case "mqtt":
                 await self._mqtt(subscriber, payload)
             case "ntfy":
@@ -447,15 +484,99 @@ class Publisher:
         await alerts.post_json(self._http, url, body, timeout_seconds=self._timeout)
 
     async def _discord_app(self, subscriber: SubscriberDef, payload: dict[str, Any]) -> None:
-        """Post as a Discord bot to one configured channel, via the fixed API base."""
-        if subscriber.channel_id is None or subscriber.token_env is None:
-            raise ValueError(f"subscriber {subscriber.name!r} needs a channel_id and a token_env")
+        """Post as a Discord bot via the fixed API base: inline as a reply when the task
+        carries a Discord `origin` with a `message_id` (raw data, ADR-0020), else the rendered
+        alert to the configured channel (ADR-0018)."""
+        if subscriber.token_env is None:
+            raise ValueError(f"subscriber {subscriber.name!r} needs a token_env")
+        token = self._secret(subscriber.token_env)
+        origin = _origin_of(payload)
+        if origin is not None and origin.platform == "discord" and origin.message_id:
+            await alerts.post_json(
+                self._http,
+                alerts.discord_app_url(origin.channel_id),
+                alerts.discord_app_reply_body(_raw_data(payload), origin.message_id),
+                timeout_seconds=self._timeout,
+                headers=alerts.discord_app_headers(token),
+            )
+            return
+        if subscriber.channel_id is None:
+            raise ValueError(f"subscriber {subscriber.name!r} needs a channel_id")
         await alerts.post_json(
             self._http,
             alerts.discord_app_url(subscriber.channel_id),
             {"content": alerts.render_alert(payload)},
             timeout_seconds=self._timeout,
-            headers=alerts.discord_app_headers(self._secret(subscriber.token_env)),
+            headers=alerts.discord_app_headers(token),
+        )
+
+    async def _slack_app(self, subscriber: SubscriberDef, payload: dict[str, Any]) -> None:
+        """Post as a Slack bot to the fixed API base: a thread reply when the task carries a
+        Slack `origin`, else the raw data to the configured channel (ADR-0020)."""
+        if subscriber.token_env is None:
+            raise ValueError(f"subscriber {subscriber.name!r} needs a token_env")
+        origin = _origin_of(payload)
+        channel: str | None
+        thread: str | None
+        if origin is not None and origin.platform == "slack":
+            channel, thread = origin.channel_id, origin.thread_id or origin.message_id
+        else:
+            channel, thread = subscriber.channel_id, None
+        if not channel:
+            raise ValueError(f"subscriber {subscriber.name!r} has no channel to post to")
+        await alerts.post_json(
+            self._http,
+            alerts.slack_app_url(),
+            alerts.slack_app_body(channel, _raw_data(payload), thread_ts=thread),
+            timeout_seconds=self._timeout,
+            headers=alerts.bearer_headers(self._secret(subscriber.token_env)),
+        )
+
+    async def _mattermost_app(self, subscriber: SubscriberDef, payload: dict[str, Any]) -> None:
+        """Post as a Mattermost bot to the configured server: a reply (`root_id`) when the
+        task carries a Mattermost `origin`, else the raw data to the configured channel."""
+        if subscriber.token_env is None or subscriber.server is None:
+            raise ValueError(f"subscriber {subscriber.name!r} needs a token_env and a server")
+        origin = _origin_of(payload)
+        channel: str | None
+        root: str | None
+        if origin is not None and origin.platform == "mattermost":
+            channel, root = origin.channel_id, origin.message_id or origin.thread_id
+        else:
+            channel, root = subscriber.channel_id, None
+        if not channel:
+            raise ValueError(f"subscriber {subscriber.name!r} has no channel to post to")
+        await alerts.post_json(
+            self._http,
+            alerts.mattermost_app_url(subscriber.server),
+            alerts.mattermost_app_body(channel, _raw_data(payload), root_id=root),
+            timeout_seconds=self._timeout,
+            headers=alerts.bearer_headers(self._secret(subscriber.token_env)),
+        )
+
+    async def _teams_app(self, subscriber: SubscriberDef, payload: dict[str, Any]) -> None:
+        """Post as a Teams app bot through the Bot Framework service URL in `url_env`:
+        when the task carries a Teams `origin`, the activity is posted to
+        `…/activities/{message_id}` so Teams shows it as an inline reply to the message the
+        question came from; without an origin it goes to the configured conversation."""
+        if subscriber.token_env is None:
+            raise ValueError(f"subscriber {subscriber.name!r} needs a token_env")
+        service_url = self._webhook_url(subscriber)
+        origin = _origin_of(payload)
+        conversation: str | None
+        reply_to: str | None
+        if origin is not None and origin.platform == "teams":
+            conversation, reply_to = origin.channel_id, origin.message_id or origin.thread_id
+        else:
+            conversation, reply_to = subscriber.channel_id, None
+        if not conversation:
+            raise ValueError(f"subscriber {subscriber.name!r} has no conversation to post to")
+        await alerts.post_json(
+            self._http,
+            alerts.teams_app_url(service_url, conversation, reply_to),
+            alerts.teams_app_body(_raw_data(payload)),
+            timeout_seconds=self._timeout,
+            headers=alerts.bearer_headers(self._secret(subscriber.token_env)),
         )
 
     async def _mqtt(self, subscriber: SubscriberDef, payload: dict[str, Any]) -> None:
@@ -506,6 +627,23 @@ class Publisher:
             timeout=self._timeout,
         )
         response.raise_for_status()
+
+
+def _origin_of(payload: Mapping[str, Any]) -> Origin | None:
+    """The task document's `origin`, when it carries a valid one (ADR-0020)."""
+    raw = payload.get("origin")
+    if not isinstance(raw, Mapping):
+        return None
+    try:
+        return Origin.model_validate(dict(raw))
+    except ValueError:
+        return None
+
+
+def _raw_data(payload: Mapping[str, Any]) -> str:
+    """The raw task document as the response text: unformatted JSON for now, sanitised and
+    capped like any other chat text (ADR-0020); formatting is a later change."""
+    return alerts.truncate(alerts.sanitize(alerts.task_document(payload)), alerts.ALERT_TEXT_MAX)
 
 
 def _append_line(path: Path, line: str) -> None:
