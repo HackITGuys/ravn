@@ -285,7 +285,7 @@ Withdrawn as a group: there is no text renderer and no translation layer ([ADR-0
 
 | NFR-MAINT-01 | Pinned toolchain | Python version in `.python-version` (3.14). `uv.lock` committed. All installs use `uv sync --frozen` |
 
-| NFR-MAINT-02 | Wheels only | Third-party dependencies install without building from source (`--no-build`). The Docker build fails otherwise |
+| NFR-MAINT-02 | Wheels only | Third-party dependencies install as pre-built wheels. The single exception is `shodan`, which PyPI publishes as an sdist only (exception recorded in [ADR-0003](adr/0003-sdk-policy.md)); it is built from source in the Docker image build |
 
 | NFR-MAINT-03 | Quality gates | `ruff check`, `ruff format --check`, `mypy --strict` and `pytest` pass in CI |
 

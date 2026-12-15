@@ -12,9 +12,11 @@ ENV UV_COMPILE_BYTECODE=1 \
     UV_PROJECT_ENVIRONMENT=/app/.venv
 WORKDIR /src
 
-# 1. Third-party dependencies, wheels only (NFR-MAINT-02): fails if anything needs a build.
+# 1. Third-party dependencies (NFR-MAINT-02): wheels wherever they exist. The only
+# sdist-only package in the lock is `shodan` (ADR-0003 records it as the exception), so it is
+# built from source here; every other dependency installs as a pre-built wheel.
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project --no-build
+RUN uv sync --frozen --no-dev --no-install-project
 
 # 2. Ravn itself.
 COPY README.md LICENSE ./
