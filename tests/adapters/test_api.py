@@ -565,3 +565,57 @@ def test_check_rejects_a_broken_subscriber_file(tmp_path: Path) -> None:
     with pytest.raises(SystemExit) as exit_info:
         _check(settings)
     assert "https://" in str(exit_info.value)
+
+
+async def test_request_body_edges_are_422_not_500(services: Services) -> None:
+    """FR-IF-03: a malformed body is a 422 with a reason, never a crash or a 500."""
+    async with _client(create_app(services)) as client:
+        post = client.post
+        assert (await post("/v1/lookup/ip", json={}, headers=AUTH)).status_code == 422
+        assert (await post("/v1/lookup/ip", json={"value": 123}, headers=AUTH)).status_code == 422
+        assert (await post("/v1/lookup/ip", json={"value": ""}, headers=AUTH)).status_code == 422
+        assert (
+            await post("/v1/lookup/ip", json={"value": "x" * 2049}, headers=AUTH)
+        ).status_code == 422
+        assert (
+            await post("/v1/lookup/ip", json={"value": "8.8.8.8", "tlp": 5}, headers=AUTH)
+        ).status_code == 422
+        assert (
+            await post(
+                "/v1/lookup/ip", json={"value": "8.8.8.8", "no_cache": "yes please"}, headers=AUTH
+            )
+        ).status_code == 422
+        assert (await post("/v1/tasks", json={}, headers=AUTH)).status_code == 422
+        assert (await post("/v1/tasks", json={"text": ""}, headers=AUTH)).status_code == 422
+        assert (
+            await post("/v1/tasks", json={"text": "x" * 20_001}, headers=AUTH)
+        ).status_code == 422
+        assert (await client.get("/v1/tasks?state=bogus", headers=AUTH)).status_code == 422
+        assert (await client.get("/v1/tasks/abc/events?after=-1", headers=AUTH)).status_code == 422
+        # The schema is served without a token; everything under /v1 still needs one.
+        assert (await client.get("/openapi.json")).status_code == 200
+        assert "/v1/lookup/{function}" in (await client.get("/openapi.json")).json()["paths"]
+
+
+async def test_every_v1_route_refuses_a_wrong_token_the_same_way(services: Services) -> None:
+    """FR-ACC-08: the token is compared in constant time; one rule for every /v1 route."""
+    async with _client(create_app(services)) as client:
+        wrong = {"Authorization": "Bearer " + TOKEN[:-1] + ("x" if TOKEN[-1] != "x" else "y")}
+        for method, path in [
+            ("GET", "/v1/lookups"),
+            ("GET", "/v1/lookup/ip"),
+            ("POST", "/v1/lookup/ip"),
+            ("GET", "/v1/scan/url"),
+            ("POST", "/v1/scan/url"),
+            ("GET", "/v1/tasks"),
+            ("POST", "/v1/tasks"),
+            ("GET", "/v1/tasks/abc"),
+            ("GET", "/v1/tasks/abc/events"),
+            ("GET", "/v1/results/abc/json"),
+            ("GET", "/providers"),
+        ]:
+            response = await client.request(
+                method, path, headers=wrong, json={"value": "8.8.8.8", "text": "8.8.8.8"}
+            )
+            assert response.status_code == 401, (method, path)
+            assert response.headers.get("www-authenticate") == "Bearer"

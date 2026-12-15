@@ -13,10 +13,10 @@ The FastAPI service is the product ([ADR-0007](docs/adr/0007-api-first-scope.md)
 
 - [ X ] One endpoint per function: `/v1/lookup/{function}` for a report, `/v1/scan/{function}` for a report and, when nothing is known, a submission ([ADR-0009](docs/adr/0009-endpoint-families.md))
 - [ X ] Asynchronous tasks: `POST /v1/tasks` takes a block of text, answers `202` with a UUIDv4 and is polled (FR-ENG-11, FR-ENG-07, [ADR-0010](docs/adr/0010-async-tasks-and-subscribers.md))
-- [ X ] Subscribers: a finished task is published once to the `log`, `spool` and `webhook` sinks in `config/subscribers.yaml` (FR-ENG-12, ADR-0010)
+- [ X ] Subscribers: a finished task is published once to the `log`, `spool` and `webhook` sinks in `config/subscribers.yaml`, and to the alerting kinds of ADR-0018 (chat webhooks, a Discord app, MQTT, NTFY) (FR-ENG-12, FR-ENG-15, ADR-0010, ADR-0018)
 - [ X ] Scans are tasks: `POST /v1/scan/{function}` answers `202`, is listed in `GET /v1/tasks` and is published when it finishes ([ADR-0011](docs/adr/0011-scans-are-tasks.md))
 - [ X ] UUIDv4 identity: every task and every target has one, and an event refers to a target by `target_id` (FR-ENG-13, ADR-0011)
-- [ X ] MCP over Streamable HTTP at `/mcp`: one tool per lookup function, built from `lookups/*.yaml`, returning each source's raw payload (FR-IF-09, [ADR-0012](docs/adr/0012-mcp-streamable-http.md))
+- [ X ] MCP over Streamable HTTP at `/mcp`: one tool per lookup function, built from `lookups/*.yaml`, returning the standard IOC response (FR-IF-09, [ADR-0012](docs/adr/0012-mcp-streamable-http.md), [ADR-0013](docs/adr/0013-standard-ioc-response.md))
 - [ X ] `kb` indicator type, accepted by `/v1/lookup/vulnerability`. No source answers it yet, so the second half of this item waits for MSRC below
 - [ ] Microsoft MSRC provider: CVE detail, affected products and KBs, and lookup by KB number
 - [ ] Decide where the OpenAPI schema is published as a versioned contract
@@ -39,7 +39,7 @@ Gone on purpose, with the ADR that did it. Do not re-add them.
 - [ ] Scan tasks finish on submission ([ADR-0011](docs/adr/0011-scans-are-tasks.md)). Poll urlscan.io and VirusTotal for the finished report and append it to the task, so a caller can wait for the verdict and not only for the scan id
 - [ ] MISP: add events and sightings through a scan function (FR-INT-05). MISP is a source today; this is a function of its own with a `submit` block, plus a provider that writes
 - [ ] MISP↔STIX conversion with misp-stix (FR-INT-07, [ADR-0005](docs/adr/0005-misp-over-rest.md))
-- [ ] Subscribers cover `log`, `spool` and `webhook`. Decide whether a queue sink (NATS or Redis) earns its place before a partner asks
+- [ ] Decide whether a queue sink (NATS or Redis) earns its place as a subscriber kind before a partner asks. `log`, `spool`, `webhook` and the alerting kinds of ADR-0018 are implemented
 - [ ] Have I Been Pwned provider (paid key, TLP AMBER for personal data). Catalogued in [providers.md](docs/providers.md) only
 - [ ] CriminalIP provider. Catalogued in [providers.md](docs/providers.md) only
 - [ ] `c99_phone` and `c99_waf` are implemented and listed by `GET /providers`, but no function asks them. Give them a function or delete them
@@ -52,6 +52,7 @@ Gone on purpose, with the ADR that did it. Do not re-add them.
 - [ ] YARAify response shape
 - [ ] OTX encoding of URL values
 - [ ] Quotas and links marked TODO in [docs/providers.md](docs/providers.md)
+- [ ] c99 response shapes: the parsers in `src/ravn/providers/c99.py` are deliberately tolerant and have not been checked against a live key
 
 ## Intel ingest and search
 

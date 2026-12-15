@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import timedelta
+from typing import Any
 
 import httpx
 import pytest
@@ -356,3 +357,138 @@ async def test_store_lookup_expiry_and_objects(store: IntelStore) -> None:
     await store.set_feed_state("attack", cursor=None, object_count=1, error="boom")
     state = await store.feed_state("attack")
     assert state is not None and state.cursor == "c1" and state.last_error == "boom"
+
+
+# --- edge cases: label parsing, pattern corners, bundle limits, MISP details ------------
+
+
+@pytest.mark.parametrize(
+    "label",
+    ["", "tlp:", "tlp", "amber strict", "AMBER STRICT", "tlp:amber+strict+", "🟥", "greenish"],
+)
+def test_tlp_parse_rejects_unknown_labels(label: str) -> None:
+    """FR-TLP-01: only the five 2.0 labels and the 1.0 aliases parse; anything else fails."""
+    with pytest.raises(ValueError, match="unknown TLP label"):
+        TLP.parse(label)
+
+
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [
+        ("CLEAR", TLP.CLEAR),
+        ("tlp:clear", TLP.CLEAR),
+        ("White", TLP.CLEAR),  # TLP 1.0 WHITE reads as CLEAR (FR-TLP-01)
+        ("TLP:WHITE", TLP.CLEAR),
+        ("green", TLP.GREEN),
+        ("tlp:amber", TLP.AMBER),
+        ("AMBER+STRICT", TLP.AMBER_STRICT),
+        ("amber-strict", TLP.AMBER_STRICT),
+        ("red", TLP.RED),
+    ],
+)
+def test_tlp_parse_accepts_every_alias(label: str, expected: TLP) -> None:
+    assert TLP.parse(label) is expected
+    assert expected.label == f"TLP:{expected.value.upper()}"
+
+
+def test_most_restrictive_marking_wins_over_all_labels() -> None:
+    """FR-TLP-02: with several markings, the most restrictive one applies."""
+    assert TLP.most_restrictive([TLP.CLEAR, TLP.RED, TLP.GREEN], TLP.CLEAR) is TLP.RED
+    assert TLP.most_restrictive([TLP.AMBER], TLP.RED) is TLP.AMBER
+    assert TLP.most_restrictive([], TLP.AMBER_STRICT) is TLP.AMBER_STRICT
+
+
+def test_stix_tlp2_marking_ids_round_trip() -> None:
+    """FR-TLP-06: every TLP 2.0 marking-definition id maps back to its label."""
+    for tlp in TLP:
+        marking = stix.stix_tlp2_marking(tlp)
+        assert tlp_from_stix_marking(marking) is tlp
+        assert tlp_from_stix_marking_ref(marking["id"]) is tlp
+        assert stix_marking_id(tlp, version=2) == marking["id"]
+    # TLP 1.0 ids (from the stix2 library) map WHITE -> CLEAR.
+    assert tlp_from_stix_marking_ref(stix2.TLP_WHITE.id) is TLP.CLEAR
+    unknown = "marking-definition--00000000-0000-0000-0000-000000000000"
+    assert tlp_from_stix_marking_ref(unknown) is None
+
+
+@pytest.mark.parametrize(
+    ("pattern", "expected"),
+    [
+        ("", None),  # no comparison at all
+        ("[email-addr:value = 'User@Example.COM']", [(IoCType.EMAIL, "user@example.com")]),
+        ("[ipv6-addr:value = '2001:4860:4860::8888']", [(IoCType.IPV6, "2001:4860:4860::8888")]),
+        (
+            "[file:hashes.'SHA-512' = '" + "c" * 128 + "']",
+            [(IoCType.SHA512, "c" * 128)],
+        ),
+        ("[file:hashes.'SHA-256' = 'not-a-hash']", None),  # unnormalisable value
+        ("[file:hashes.'SHA-256' = '" + "a" * 64 + "'] AND [file:name = 'x']", None),
+        (
+            "[url:value = 'http://evil.example/?a=1&b=2'] OR [url:value = 'ftp://e.example/f']",
+            [(IoCType.URL, "http://evil.example/?a=1&b=2"), (IoCType.URL, "ftp://e.example/f")],
+        ),
+        ("[domain-name:value = 'evil.example' IN ('a', 'b')]", None),  # IN is complex
+    ],
+)
+def test_parse_pattern_corners(pattern: str, expected: list[tuple[IoCType, str]] | None) -> None:
+    """FR-INT-01: simple equality patterns match; operators, CIDRs and junk do not."""
+    assert stix.parse_pattern(pattern) == expected
+
+
+def test_parse_objects_limits_are_inclusive() -> None:
+    """FR-INT-08: exactly max_objects is fine; one more is rejected."""
+    objects = [
+        {
+            "type": "indicator",
+            "id": f"indicator--{i}",
+            "pattern": "[domain-name:value = 'a.example']",
+        }
+        for i in range(3)
+    ]
+    parsed = stix.parse_objects(objects, feed="f", default_tlp=TLP.GREEN, max_objects=3)
+    assert len(parsed.indicators) == 3
+    with pytest.raises(stix.StixError, match="limit"):
+        stix.parse_objects([*objects, objects[0]], feed="f", default_tlp=TLP.GREEN, max_objects=3)
+
+
+@pytest.mark.parametrize(
+    "objects",
+    [
+        [{"id": "no-type"}],  # every object needs a type
+        ["just-a-string"],
+    ],
+)
+def test_parse_objects_rejects_objects_without_a_type(objects: list[Any]) -> None:
+    with pytest.raises(stix.StixError, match="type"):
+        stix.parse_objects(objects, feed="f", default_tlp=TLP.GREEN, max_objects=10)
+
+
+def test_deprecated_and_revoked_objects_are_skipped() -> None:
+    objects = [
+        {
+            "type": "indicator",
+            "id": "indicator--x",
+            "pattern": "[domain-name:value = 'a.example']",
+            "x_mitre_deprecated": True,
+        },
+        {
+            "type": "indicator",
+            "id": "indicator--y",
+            "pattern": "[domain-name:value = 'b.example']",
+            "revoked": True,
+        },
+    ]
+    parsed = stix.parse_objects(objects, feed="f", default_tlp=TLP.GREEN, max_objects=10)
+    assert parsed.indicators == [] and parsed.objects == []
+
+
+def test_misp_export_uses_the_result_tlp_tag_and_defaults_for_untagged_events() -> None:
+    """FR-TLP-06 / FR-INT-05: MISP exports carry tlp:* tags; untagged imports take the default."""
+    result = _result(IoC(type=IoCType.DOMAIN, value="evil.example", original="x"))
+    event = misp.export_event(result)
+    assert {"name": "tlp:green"} in event["Event"]["Tag"]
+    untagged = {"Event": {"info": "x", "Attribute": [{"type": "domain", "value": "a.example"}]}}
+    indicators = misp.event_indicators(untagged, feed="f", default_tlp=TLP.AMBER)
+    assert [(i.value, i.tlp) for i in indicators] == [("a.example", TLP.AMBER)]
+    assert misp.tlp_from_misp_tags(["tlp:amber+strict"]) is TLP.AMBER_STRICT
+    assert misp.misp_tag(TLP.RED) == "tlp:red"

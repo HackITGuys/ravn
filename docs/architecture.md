@@ -23,7 +23,7 @@ HTTP client (bearer token, RAVN_API_TOKEN)          MCP client (same token, /mcp
   OPSEC check (query TLP) ── NOTICE log line
         │
   Lookup engine (lookups/*.yaml: IoC types → providers, verdict strategy)
-        │  asyncio.gather, one timeout per provider
+        │  asyncio.wait with the function's overall timeout; one timeout per provider call
   Local intel store ─┬─ Provider registry ── TTL cache ── rate limiter ── circuit breaker
   (STIX/TAXII/MISP)  │                       │
                      └─ Providers (one module each: lookup() / submit() → Finding{tlp, …})
@@ -39,11 +39,11 @@ HTTP client (bearer token, RAVN_API_TOKEN)          MCP client (same token, /mcp
 
 ## 2. Runtime model
 
-- **One process, one asyncio event loop.** The console script `ravn` (→ `src/ravn/__main__.py:main`) starts four jobs:
+- **One process, one asyncio event loop.** The console script `ravn` (→ `src/ravn/__main__.py:main`) starts these jobs:
   - **uvicorn**, serving the FastAPI app on `RAVN_API_HOST` / `RAVN_API_PORT`. The MCP endpoint is a route on that same app (§15), so it shares the process, the port and the token
   - the **feed poller** (`feeds.run_forever`)
-  - **housekeeping**, which every hour purges expired cache rows and expired results
-  - the **reachability check** (`health.run_forever`), which every `RAVN_HEALTH_CHECK_INTERVAL` probes every provider endpoint and feeds `GET /health` (§14)
+  - **housekeeping**, which every hour purges expired cache rows, results and tasks
+  - the **reachability check** (`health.run_forever`), which every `RAVN_HEALTH_CHECK_INTERVAL` probes every provider endpoint and feeds `GET /health` (§14). Skipped when `RAVN_HEALTH_CHECK_INTERVAL=0`
 - **`python -m ravn` is equivalent.** There are no subcommands: `run`, `lookup`, `feeds sync`, `check-config` and `i18n` are gone ([ADR-0008](adr/0008-remove-chat-interfaces.md)).
 - **`ravn --check`** validates the environment, the lookup files, `subscribers.yaml` and `feeds.yaml`, prints a one-line summary and exits; it exits non-zero on a configuration error. This is what CI runs.
 - **The API is the component whose death matters.** If uvicorn stops, Ravn logs CRITICAL and cancels the other jobs.
@@ -67,9 +67,12 @@ src/ravn/
     models.py            IoC, Fact, Finding (with ErrorInfo), LookupResult, Request, Verdict
     output.py            the standard IOC response (ADR-0013): LookupResponse + LookupEntry
     engine.py            runs a lookup or scan: OPSEC → providers → verdict → result TLP
+    events.py            the task event log: one Redis list per task, SQLite fallback (ADR-0015)
+    hashes.py            sibling hashes of a file found in a reply, for deduplication
     lookups.py           loads and validates lookups/*.yaml
     jobs.py              asynchronous tasks: planning, execution, event log
-    subscribers.py       configured publication sinks (log, spool, webhook)
+    subscribers.py       configured publication sinks (log, spool, webhook, alerting kinds)
+    alerts.py            alert payloads/delivery: chat webhooks, Discord app, MQTT, NTFY
     cache.py             per-provider TTL cache (SQLite) + the Redis reply cache
     ratelimit.py         per-provider limiter, daily quota, circuit breaker
     stores.py            stored results
@@ -111,6 +114,7 @@ class IoCType(StrEnum):
     SHA512 = "sha512"
     EMAIL = "email"
     CVE = "cve"
+    KB = "kb"  # a Microsoft Knowledge Base article number, e.g. KB5034441
     ASN = "asn"
     BTC = "btc"
     ATTACK = "attack"
@@ -338,7 +342,7 @@ reads the definition the loader produced and runs nothing, so it stays free of l
    runs. There is no access check (§7).
 3. **Apply query OPSEC.** If `query_tlp` is AMBER or higher, a scan is refused (403), and
    providers with `discloses_query: true` are skipped (§9.2, item 3).
-4. **Fan out.** Run every configured provider through `asyncio.gather`. Each call goes through
+4. **Fan out.** Run every configured provider concurrently (`asyncio.wait`, bounded by the function's overall timeout). Each call goes through
    the cache, then the circuit breaker, then the rate limiter, then the provider, and has its
    own timeout. The function also has an overall timeout.
 5. **Scan only when nothing was found.** A scan runs its lookup function's providers first; if
@@ -361,7 +365,7 @@ reads the definition the loader produced and runs nothing, so it stays free of l
    with the reason; indicators past the cap are counted as `skipped`.
 2. **Persist and schedule.** The task is stored as `queued`, an event is appended, and the job
    runs as an asyncio task.
-3. **Run.** Up to three lookups at a time. Each target moves `pending` → `running` → one of
+3. **Run.** Up to three lookups at a time — hash targets one after another first, so the sibling hashes of one file share one result. Each target moves `pending` → `running` → one of
    `finished`, `unsupported`, `failed`, and each transition updates the task row and appends an
    event, so a poller sees progress rather than a final state.
 4. **Finish.** The task becomes `finished` (or `failed`, with a message that names no internal
@@ -495,9 +499,9 @@ The marking-definition object IDs are constants in `intel/tlp.py`. They come fro
   - Discovers the server, its API roots and collections.
   - Polls each configured collection with `added_after`, and pages through results.
   - The cursor is stored in `feed_state`.
-  - The MITRE ATT&CK TAXII server is the example feed. It loads the ATT&CK knowledge base used by the `attack` task.
+  - The MITRE ATT&CK TAXII server is the example feed. It loads the ATT&CK knowledge base the `attack` provider answers from; no lookup function accepts an ATT&CK ID today ([ADR-0009](adr/0009-endpoint-families.md)).
 - **MISP** (`intel/misp.py`, the MISP REST API over httpx; see [ADR-0005](adr/0005-misp-over-rest.md)):
-  - **API:** attribute search (used by lookups and the `misp` task); adding events and sightings (submit).
+  - **API:** attribute search, used by every shipped lookup function; adding events and sightings (submit) is not implemented yet (FR-INT-05).
   - **Feeds:** MISP feed format, i.e. `manifest.json` plus event files.
   - **Export:** `GET /v1/results/{id}/misp` writes a native MISP event, `…/stix` a STIX bundle. Conversion between the two formats with misp-stix is not implemented yet.
 - **Import limits.** A bundle or MISP event taken into the store is bounded by `RAVN_IMPORT_MAX_BYTES` (default 5 MiB), `RAVN_IMPORT_MAX_OBJECTS` (default 10 000) and a JSON nesting depth of 64.

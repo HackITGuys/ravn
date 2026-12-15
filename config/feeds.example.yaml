@@ -2,7 +2,8 @@
 # Schema: docs/configuration.md#feedsyaml  ·  Decision: docs/adr/0004-stix-taxii-misp-intel-store.md
 
 feeds:
-  # MITRE ATT&CK knowledge base (powers the `attack` task).
+  # MITRE ATT&CK knowledge base (loaded for the `attack` provider; no function accepts an
+  # ATT&CK ID yet).
   - name: mitre-attack-enterprise
     type: taxii21
     url: https://attack-taxii.mitre.org/api/v21/

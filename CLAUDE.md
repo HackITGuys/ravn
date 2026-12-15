@@ -8,7 +8,7 @@ Ravn is HackITGuys' threat-intelligence enrichment API (Python 3.14). This file 
 
 - [docs/architecture.md](docs/architecture.md): layout, data model, TLP, security model, logging
 - [docs/requirements.md](docs/requirements.md): requirement IDs (FR-…, NFR-…). Reference them in tests and commit messages
-- [docs/providers.md](docs/providers.md) and [docs/commands.md](docs/commands.md): sources and tasks
+- [docs/providers.md](docs/providers.md) and [docs/commands.md](docs/commands.md): sources and lookup functions
 - [docs/adr/](docs/adr/): decisions. Don't contradict an ADR; propose a new one instead
 
 ## Commands

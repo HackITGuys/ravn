@@ -18,14 +18,20 @@ from ravn.core.events import EventLog
 from ravn.core.jobs import TaskRunner, TaskStore
 from ravn.core.lookups import LookupSet, load_lookups, validate_lookups
 from ravn.core.stores import ResultStore
-from ravn.core.subscribers import Publisher, SubscriberDef, load_subscribers, validate_subscribers
+from ravn.core.subscribers import (
+    Publisher,
+    SubscriberDef,
+    load_subscribers,
+    subscriber_secret_names,
+    validate_subscribers,
+)
 from ravn.health import HealthChecker
 from ravn.intel.feeds import FeedManager, load_feeds
 from ravn.intel.store import IntelStore
 from ravn.logging import REDACTOR
 from ravn.providers import build_providers, provider_info
 from ravn.providers.base import BaseProvider
-from ravn.util import utcnow
+from ravn.util import read_secret, utcnow
 
 
 class ConfigError(ValueError):
@@ -97,6 +103,12 @@ def build_services(
     REDACTOR.add(*settings.secret_values())
     functions = load_and_validate_lookups(settings)
     subscribers = load_and_validate_subscribers(settings)
+    # The alerting sinks read their secrets (webhook URLs, tokens, passwords) from these
+    # variables; redact the values from logs (NFR-SEC-01).
+    alert_secrets = {
+        name: value for name in subscriber_secret_names(subscribers) if (value := read_secret(name))
+    }
+    REDACTOR.add(*alert_secrets.values())
     db = Database(database if database is not None else settings.database_path)
     http = httpx.AsyncClient(
         timeout=httpx.Timeout(settings.provider_timeout_seconds),
@@ -122,7 +134,7 @@ def build_services(
     providers = build_providers(settings, http, cache=cache, store=store)
     results = ResultStore(db, settings.result_retention)
     tasks = TaskStore(db, event_log, settings.result_retention, settings.result_retention)
-    publisher = Publisher(subscribers, http)
+    publisher = Publisher(subscribers, http, secrets=alert_secrets)
     engine = Engine(settings, functions, providers, results, reply_cache=reply_cache)
     runner = TaskRunner(settings, functions, engine, tasks, publisher)
     feeds = FeedManager(load_feeds(settings.config_dir / "feeds.yaml"), store)

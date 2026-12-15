@@ -21,6 +21,7 @@ Each significant decision gets a short record covering its context, the decision
 | [0015](0015-redis-event-log.md) | The task event log lives in Redis (one list per task, shared client with the reply cache), with the SQLite `task_events` table as the fallback when Redis is not set | Accepted |
 | [0016](0016-reply-cache-per-provider-keys.md) | The reply cache stores one key per queried provider plus an ordered manifest, not one blob per reply | Accepted |
 | [0017](0017-store-the-whole-response-trim-at-the-output.md) | Store the entire original source response; trim bloat only in the `data` of the output entries | Accepted |
+| [0018](0018-alerting-subscribers.md) | Alerting subscribers: chat webhooks, Discord app, MQTT and NTFY sinks, with secrets referenced from the environment | Accepted |
 
 Template for new ADRs:
 

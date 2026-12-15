@@ -50,7 +50,7 @@ Ravn has one surface with two front ends: the HTTP API and an MCP endpoint ([ADR
   - `GET /v1/results/{id}/{fmt}` retrieves a stored result: `json` as the standard IOC response, `stix` or `misp` as an export.
   - Bearer token on every `/v1` call ([ADR-0006](docs/adr/0006-open-access.md)).
 - **IoC handling:**
-  - Recognises and refangs IPv4/IPv6 addresses, domains, URLs, MD5/SHA1/SHA256/SHA512 hashes, email addresses, CVE IDs, Microsoft KB numbers, ASNs, Bitcoin addresses and ATT&CK IDs.
+  - Recognises and refangs IPv4/IPv6 addresses, domains, URLs, MD5/SHA1/SHA256/SHA512 hashes, email addresses, CVE IDs, Microsoft KB numbers, ASNs, Bitcoin addresses, phone numbers and ATT&CK IDs.
   - Rejects private and reserved addresses.
   - `/lookup/ip` also takes a CIDR block or an `a-b` range and expands it to at most `RAVN_CIDR_MAX_ADDRESSES` addresses (default 16).
 - **MCP, on the same app:** `/mcp` speaks MCP over Streamable HTTP behind the same bearer token, with one tool per lookup function (`lookup_ip`, `lookup_domain`, `lookup_url`, `lookup_hash`, `lookup_vulnerability`). A tool call runs the same engine and returns the standard IOC response ([ADR-0012](docs/adr/0012-mcp-streamable-http.md), [ADR-0013](docs/adr/0013-standard-ioc-response.md)).
@@ -140,6 +140,7 @@ The full reference, including the YAML schemas, is in [docs/configuration.md](do
 | API / config | FastAPI · Pydantic + pydantic-settings · uvicorn |
 | MCP | the official `mcp` Python SDK (Streamable HTTP) |
 | HTTP / quotas | httpx · aiolimiter |
+| State | SQLite · Redis (optional: persistent reply cache and task event log) |
 | Threat-intel formats | stix2 · taxii2-client · MISP REST API (httpx) |
 | Quality | ruff · mypy (strict) · pytest · respx |
 | Image | `python:3.14-alpine`, non-root |

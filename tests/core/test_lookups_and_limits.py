@@ -155,3 +155,109 @@ async def test_daily_quota() -> None:
 def test_rate_limit_windows() -> None:
     limit = RateLimit(per_second=1, per_minute=30, windows=((5, 30.0),))
     assert sorted(limit.all_windows()) == [(1, 1.0), (5, 30.0), (30, 60.0)]
+
+
+# --- edge cases: every shipped function checks local intel first; file corners -----------
+
+
+def test_every_builtin_lookup_checks_local_intel() -> None:
+    """FR-ENG-05: every shipped lookup function consults the local intel store."""
+    functions = load_lookups([REPO / "lookups"])
+    for definition in functions.lookups.values():
+        names = [ref.name for ref in definition.providers]
+        assert names, definition.name
+        assert "local_intel" in names, definition.name
+    # The remote-heavy functions check it before any source that could be asked about the
+    # indicator; `vulnerability` answers KB numbers from the store and MISP instead.
+    for name in ("ip", "domain", "url", "hash"):
+        assert functions.lookups[name].providers[0].name == "local_intel"
+
+
+_BASE = "name: {name}\nkind: {kind}\ndescription: {desc}\naccepts: [{accepts}]\n{extra}"
+
+
+def _fn(
+    name: str = "x",
+    kind: str = "lookup",
+    desc: str = "x",
+    accepts: str = "ipv4",
+    extra: str = "providers: [{name: abuseipdb}]\n",
+) -> str:
+    return _BASE.format(name=name, kind=kind, desc=desc, accepts=accepts, extra=extra)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        _fn(extra="providers: [{name: abuseipdb}]\ntimeout_seconds: 0\n"),  # timeout must be > 0
+        _fn(extra="providers: [{name: abuseipdb}]\ntimeout_seconds: -3\n"),
+        _fn(desc="d" * 101),  # description longer than 100 characters
+        _fn(name="x" * 33),  # name longer than 32 characters
+        _fn(accepts="nosuchtype"),  # not an IoC type
+        _fn(extra="providers: [{name: abuseipdb}]\nverdict: {strategy: median}\n"),
+    ],
+)
+def test_more_invalid_function_files(tmp_path: Path, content: str) -> None:
+    (tmp_path / "bad.yaml").write_text(content, encoding="utf-8")
+    with pytest.raises(LookupFileError):
+        load_lookups([tmp_path])
+
+
+def test_a_scan_that_names_a_non_submitting_source_is_a_validation_problem(
+    tmp_path: Path,
+) -> None:
+    """FR-ENG-06: load accepts the file, `validate_lookups` rejects the wiring."""
+    (tmp_path / "base.yaml").write_text(
+        "name: url\nkind: lookup\ndescription: x\naccepts: [url]\nproviders: [{name: urlscan}]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "scan.yaml").write_text(
+        "name: url\nkind: scan\ndescription: x\naccepts: [url]\nsubmit: [{name: abuseipdb}]\n",
+        encoding="utf-8",
+    )
+    problems = validate_lookups(load_lookups([tmp_path]), provider_info())
+    assert any("does not support submit" in p for p in problems)
+
+
+@pytest.mark.xfail(
+    reason="load_lookups leaks TypeError for a YAML document that is not a mapping "
+    "(`{**data, ...}` on a list); it should raise LookupFileError like it does for "
+    "schema errors, so `ravn --check` prints 'configuration error: ...' instead of a "
+    "traceback",
+    strict=True,
+)
+def test_a_function_file_that_is_not_a_mapping_is_rejected(tmp_path: Path) -> None:
+    (tmp_path / "list.yaml").write_text("- just\n- a\n- list\n", encoding="utf-8")
+    with pytest.raises(LookupFileError):
+        load_lookups([tmp_path])
+
+
+def test_a_scan_whose_accepts_differ_from_its_lookup_is_rejected(tmp_path: Path) -> None:
+    (tmp_path / "base.yaml").write_text(
+        "name: url\nkind: lookup\ndescription: x\naccepts: [url]\nproviders: [{name: urlscan}]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "scan.yaml").write_text(
+        "name: url\nkind: scan\ndescription: x\naccepts: [domain]\nsubmit: [{name: urlscan}]\n",
+        encoding="utf-8",
+    )
+    problems = validate_lookups(load_lookups([tmp_path]), provider_info())
+    assert any("accepts must match" in p for p in problems)
+
+
+def test_a_missing_lookup_directory_is_skipped_not_an_error(tmp_path: Path) -> None:
+    functions = load_lookups([tmp_path / "does-not-exist", REPO / "lookups"])
+    assert "ip" in functions.lookups
+
+
+def test_non_yaml_files_in_a_lookup_directory_are_ignored(tmp_path: Path) -> None:
+    (tmp_path / "notes.txt").write_text("not yaml", encoding="utf-8")
+    (tmp_path / "README.md").write_text("# docs", encoding="utf-8")
+    assert load_lookups([tmp_path]).lookups == {}
+
+
+def test_an_empty_function_file_is_rejected(tmp_path: Path) -> None:
+    """An empty .yaml is not a function: the file must at least name one."""
+    (tmp_path / "empty.yaml").write_text("", encoding="utf-8")
+    with pytest.raises(LookupFileError):
+        load_lookups([tmp_path])

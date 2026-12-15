@@ -9,12 +9,13 @@ from typing import Any, ClassVar
 import httpx
 import pytest
 
+from conftest import FakeRedis
 from ravn.config import Settings
-from ravn.core.cache import Cache
+from ravn.core.cache import Cache, ReplyCache
 from ravn.core.db import Database
 from ravn.core.engine import Engine, LookupRefusedError, aggregate_verdict, result_tlp
 from ravn.core.lookups import LookupDef, LookupSet, VerdictConfig
-from ravn.core.models import Finding, IoC, IoCType, LookupResult, Request, Verdict
+from ravn.core.models import ErrorType, Finding, IoC, IoCType, LookupResult, Request, Verdict
 from ravn.core.stores import ResultStore
 from ravn.intel.tlp import TLP
 from ravn.providers.base import BaseProvider, fact
@@ -420,3 +421,161 @@ async def test_sibling_hashes_seed_the_provider_cache(
     assert stub.calls == [MD5_A]  # no new provider call was made
     assert all(f.cached for f in result.findings)
     assert result.findings[0].ioc.value == SHA256_B
+
+
+# --- edge cases: the OPSEC matrix, verdict boundaries, circuit, cache keys ----------------
+
+
+@pytest.mark.parametrize("tlp", list(TLP))
+@pytest.mark.parametrize("kind", ["lookup", "scan"])
+async def test_query_tlp_opsec_matrix(
+    make_engine: Callable[..., Engine], tlp: TLP, kind: str
+) -> None:
+    """FR-TLP-04/08: AMBER and higher refuse scans and skip `discloses_query` sources."""
+    engine = make_engine(
+        [
+            function("url", ["quiet", "loud"]),
+            function("url", [], kind="scan", submit=["scanner"]),
+        ],
+        [
+            fake_provider("quiet"),
+            fake_provider("loud", discloses=True),
+            fake_provider("scanner", can_submit=True),
+        ],
+    )
+    if kind == "scan" and tlp >= TLP.AMBER:
+        with pytest.raises(LookupRefusedError) as info:
+            engine.prepare(request("url", tlp=tlp, kind="scan"), "8.8.8.8")
+        assert info.value.reason == "opsec"
+        assert info.value.params["tlp"] == "TLP:AMBER"  # the refusal names the label
+        return
+    result = await engine.run(request("url", tlp=tlp, kind=kind), "8.8.8.8")
+    loud = next(f for f in result.findings if f.provider == "loud")
+    if tlp >= TLP.AMBER:
+        assert loud.status == "skipped"
+        assert loud.error is not None and loud.error.type == ErrorType.OPSEC
+    else:
+        assert loud.status == "ok"  # below AMBER every source is asked
+
+
+@pytest.mark.parametrize(
+    ("findings", "weights", "expected"),
+    [
+        # score = sum(weight * severity) / sum(weight); >= 2.5 malicious, >= 1.5 suspicious
+        (
+            [("a", Verdict.MALICIOUS), ("b", Verdict.SUSPICIOUS)],
+            {"a": 1, "b": 1},
+            Verdict.MALICIOUS,
+        ),  # 2.5
+        (
+            [("a", Verdict.SUSPICIOUS), ("b", Verdict.HARMLESS)],
+            {"a": 1, "b": 1},
+            Verdict.SUSPICIOUS,
+        ),  # 1.5
+        (
+            [("a", Verdict.MALICIOUS), ("b", Verdict.HARMLESS)],
+            {"a": 1, "b": 4},
+            Verdict.HARMLESS,
+        ),  # 1.4
+        ([("a", Verdict.MALICIOUS)], {"a": 0}, Verdict.UNKNOWN),  # zero total weight
+        ([("a", Verdict.UNKNOWN)], {}, Verdict.UNKNOWN),  # unknowns never move the needle
+        ([("a", Verdict.MALICIOUS), ("b", Verdict.UNKNOWN)], {"a": 1, "b": 99}, Verdict.MALICIOUS),
+    ],
+)
+def test_weighted_verdict_boundaries(
+    findings: list[tuple[str, Verdict]], weights: dict[str, float], expected: Verdict
+) -> None:
+    """FR-ENG-04: the weighted strategy's thresholds are exactly 2.5 and 1.5."""
+    rows = [_finding(name, verdict) for name, verdict in findings]
+    config = VerdictConfig(strategy="weighted", weights=weights)
+    assert aggregate_verdict(rows, config) is expected
+
+
+@pytest.mark.parametrize("tlp", list(TLP))
+@pytest.mark.parametrize("status", ["ok", "not_found", "error", "timeout", "skipped"])
+def test_result_tlp_matrix_over_finding_tlp_and_status(tlp: TLP, status: str) -> None:
+    """FR-TLP-05: only `ok` findings carry their label into the result; rows without data do not."""
+    rows = [_finding("only", Verdict.MALICIOUS, tlp, status=status)]  # type: ignore[arg-type]
+    assert result_tlp(rows) is (tlp if status == "ok" else TLP.CLEAR)
+
+
+async def test_the_circuit_breaker_opens_after_the_configured_failures(
+    make_engine: Callable[..., Engine],
+) -> None:
+    """FR-ENG-09: after `circuit_failures` consecutive failures the source is not called."""
+
+    class _Flaky(BaseProvider):
+        name: ClassVar[str] = "flaky"
+        display_name: ClassVar[str] = "Flaky"
+        ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.IPV4})
+        calls: int = 0
+
+        async def lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
+            type(self).calls += 1
+            raise ValueError("garbage response")  # a parse failure counts towards the circuit
+
+    engine = make_engine(
+        [function("ip", ["flaky"])], [_Flaky], circuit_failures=2, circuit_cooldown_seconds=60
+    )
+    first = await engine.run(request("ip"), "8.8.8.8")
+    assert first.findings[0].status == "error" and _Flaky.calls == 1
+    second = await engine.run(request("ip"), "8.8.8.8")
+    assert second.findings[0].status == "error" and _Flaky.calls == 2
+    third = await engine.run(request("ip"), "8.8.8.8")
+    assert _Flaky.calls == 2  # the circuit is open: no third call was made
+    assert third.findings[0].status == "error"
+    assert third.findings[0].error is not None
+    assert third.findings[0].error.type == ErrorType.CIRCUIT_OPEN
+
+
+async def test_a_lookup_never_calls_submit(make_engine: Callable[..., Engine]) -> None:
+    """FR-ENG-06: `submit()` is reachable only from a scan function, never from a lookup."""
+
+    class _Submitter(BaseProvider):
+        name: ClassVar[str] = "sub"
+        display_name: ClassVar[str] = "Sub"
+        ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.IPV4})
+        supports_submit: ClassVar[bool] = True
+        submit_calls: int = 0
+
+        async def lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
+            return self.not_found(ioc)
+
+        async def submit(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
+            type(self).submit_calls += 1
+            return self.finding(ioc, verdict=Verdict.SUSPICIOUS)
+
+    engine = make_engine([function("ip", ["sub"])], [_Submitter])
+    result = await engine.run(request("ip", kind="lookup"), "8.8.8.8")
+    assert [f.status for f in result.findings] == ["not_found"]
+    assert _Submitter.submit_calls == 0
+
+
+async def test_cache_keys_are_derived_from_the_indicator_not_the_caller(
+    settings_factory: Callable[..., Settings], db: Database, fake_redis: FakeRedis
+) -> None:
+    """FR-ENG-08/14: the cache key holds the function and the indicator, never who asked."""
+    config = settings_factory()
+    stub = _HashStub(config, httpx.AsyncClient())
+    engine = Engine(
+        config,
+        lookup_set(_hash_function()),
+        {"hashstub": stub},
+        ResultStore(db, config.result_retention),
+        reply_cache=ReplyCache(fake_redis),
+    )
+    md5 = IoC(type=IoCType.MD5, value=MD5_A, original=MD5_A)
+    await engine.run(request("hash", tlp=TLP.GREEN), MD5_A)
+    assert stub.calls == [MD5_A]
+    # A different query label (a different "caller context") is the same cache key.
+    again = await engine.run(request("hash", tlp=TLP.RED), MD5_A)
+    assert stub.calls == [MD5_A]  # served from the reply cache, no new provider call
+    assert all(f.cached for f in again.findings)
+
+    key = engine.reply_cache.reply_key("lookup", "hash", md5)  # type: ignore[union-attr]
+    assert "hash" in key and MD5_A in key and "green" not in key and "red" not in key
+    # The per-provider SQLite key is a hash of (provider, ioc, params) only.
+    assert Cache.key("hashstub", md5, {}) == Cache.key("hashstub", md5, {})
+    assert Cache.key("hashstub", md5, {}) != Cache.key("hashstub", md5, {"x": 1})
+    other = IoC(type=IoCType.MD5, value="d" * 32, original="d" * 32)
+    assert Cache.key("hashstub", md5, {}) != Cache.key("hashstub", other, {})

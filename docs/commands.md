@@ -330,12 +330,14 @@ GET /v1/tasks/{id}/events?after=12&wait=30
 | `error` | Why it did not run, for `unsupported` and `failed` |
 
 `GET /v1/tasks/{id}/events` replays the task's event log: `queued`, `started`,
-`target_started`, `target_finished`, `finished`, `failed`. Every event payload names the task's
-`kind`; the target events carry `target_id`, `lookup`, `ioc_type`, `value` and, once settled,
-`state`, `result_id` and `error`. There is no numeric index: a target is identified by its
-UUIDv4, so an event stays meaningful on its own. Targets run concurrently, so their events
-interleave; an indicator no function accepts never starts, so it gets a `target_finished` with
-`state: unsupported` and no `target_started`.
+`target_started`, `target_finished`, `finished`, `failed`. The opening events (`queued`,
+`started`) carry the task's `kind` and target count; the target events carry `target_id`,
+`lookup`, `ioc_type`, `value` and, once settled, `state`, `result_id` and `error`. There is no
+numeric index: a target is identified by its
+UUIDv4, so an event stays meaningful on its own. Hash targets run one at a time first, so the
+sibling hashes of one file share one result; the other targets run concurrently, so their
+events interleave; an indicator no function accepts never starts, so it gets a `target_finished`
+with `state: unsupported` and no `target_started`.
 
 Pass `after` with the `next_seq` of the previous page to read only what is new, and `wait`
 (seconds, at most `RAVN_EVENT_WAIT_MAX_SECONDS`) to hold the request open until an event
@@ -350,7 +352,9 @@ scan produced, and `finished` closes the task.
 ### Subscribers
 
 `"subscribers": ["siem"]` publishes the finished task to the sinks an operator configured in
-`config/subscribers.yaml` ([configuration.md](configuration.md#subscribers)). Both `POST
+`config/subscribers.yaml` ([configuration.md](configuration.md#subscribers)) — log, spool,
+generic webhook and the alerting kinds (Mattermost, Slack, Discord, Teams, a Discord app, MQTT,
+NTFY; [ADR-0018](adr/0018-alerting-subscribers.md)). Both `POST
 /v1/tasks` and `POST /v1/scan/{function}` accept it; a name that is not configured is a 422. A
 sink that cannot be reached is logged and skipped; it never fails the task.
 

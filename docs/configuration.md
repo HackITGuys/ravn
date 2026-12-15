@@ -17,8 +17,8 @@ The console script `ravn` (`src/ravn/__main__.py:main`) has two modes:
 
 | Invocation | What it does |
 |---|---|
-| `ravn` | Serves the REST API, the feed poller and housekeeping |
-| `ravn --check` | Validates the environment variables, the task files and `feeds.yaml`, then exits. Exits non-zero and explains the problem if anything is wrong |
+| `ravn` | Serves the REST API, the feed poller, housekeeping and the reachability check |
+| `ravn --check` | Validates the environment variables, the lookup files, `subscribers.yaml` and `feeds.yaml`, then exits. Exits non-zero and explains the problem if anything is wrong |
 
 `python -m ravn` is equivalent to `ravn`. `ravn --check` is what CI runs. There are no subcommands.
 
@@ -35,9 +35,9 @@ GitHub Actions builds Ravn and pushes it to **`ghcr.io/hackitguys/ravn`** for `l
 | Path / port | Purpose |
 |---|---|
 | `/data` | **Writable volume.** Holds the SQLite database (provider cache, intel store, results, tasks) and log files. The persistent reply cache and the task event log live in Redis (`RAVN_REDIS_URL`), not here |
-| `/config` | `feeds.yaml` (mount read-only) |
+| `/config` | `feeds.yaml` and `subscribers.yaml` (mount read-only) |
 | `/run/secrets` | Docker secrets (optional, see below) |
-| `8080/tcp` | REST API, `/providers`, `/health`, `/healthz`, `/readyz`, `/metrics` (when enabled) |
+| `8080/tcp` | REST API (`/v1`), the MCP endpoint (`/mcp`), `/providers`, `/health`, `/healthz`, `/readyz`, `/metrics` (when enabled) |
 
 The container runs as a non-root user and works with a read-only root filesystem (`--read-only`, with `/tmp` as tmpfs). The image entrypoint is `ENTRYPOINT ["ravn"]` with no `CMD`.
 
@@ -51,9 +51,11 @@ docker run -d --name ravn --read-only --tmpfs /tmp \
 
 ## Secrets
 
-Every setting can come from an environment variable or from a file in `/run/secrets/`. The file is named after the variable, case-insensitively: for example `/run/secrets/ravn_virustotal_api_key`. Ravn reads these through pydantic-settings' `secrets_dir`. Secret values are redacted from all log output.
+Every setting can come from an environment variable or from a file in `/run/secrets/`. The file is named after the variable, case-insensitively: for example `/run/secrets/ravn_virustotal_api_key`. Ravn reads these through pydantic-settings' `secrets_dir`. Secret values are redacted from all log output. The same applies to the secrets the alerting subscribers reference by name in `subscribers.yaml` (`*_env` keys): the environment variable wins, `/run/secrets/<lowercase name>` is the fallback.
 
 ## Environment variables
+
+Every variable is prefixed `RAVN_`, and the prefix stays. The reason is not that the variables belong to Ravn — they do — but that an environment is shared: in docker compose, Kubernetes or CI, generic names such as `PORT`, `API_TOKEN`, `LOG_LEVEL` or `REDIS_URL` are exactly what other services and tooling set, and without a prefix Ravn would silently read them. The prefix namespaces Ravn's variables, matches the `/run/secrets` naming (the file is the lowercased variable name), and makes the "unknown `RAVN_*` variables are ignored" rule safe.
 
 Unknown `RAVN_*` variables are ignored, so an older deployment that still sets a removed variable (for example `RAVN_DISCORD_TOKEN`) starts normally.
 
@@ -124,15 +126,15 @@ back. Four cases:
 `ravn --check` prints the resulting matrix and exits:
 
 ```
-providers: 6 of 25 enabled
+providers: 6 of 26 enabled
   on  attack                 ready
   off misp                   set RAVN_MISP_API_KEY, RAVN_MISP_URL
   on  nvd                    free tier (no RAVN_NVD_API_KEY)
-warning: task misp has no enabled provider; every row will be skipped
+warning: lookup hash has no enabled provider; every row will be skipped
 ```
 
 A credential for a source Ravn cannot query yet is read and then ignored: no provider uses it, no
-call is made. In v0.1 that covers CriminalIP, urlquery.net, Malpedia, GitHub Advisory,
+call is made. In v0.1 that covers CriminalIP, Malpedia, GitHub Advisory,
 Dependency-Track, CIRCL Passive DNS, mnemonic, Have I Been Pwned and FreshRSS — see the *In code*
 column of [project-description.md §4](project-description.md#4-services).
 
@@ -152,7 +154,7 @@ Every provider also accepts these per-provider overrides (environment only, not 
 | `RAVN_URLSCAN_API_KEY`, `RAVN_URLSCAN_DEFAULT_VISIBILITY` (default `private`) | urlscan.io |
 | `RAVN_URLQUERY_API_KEY` | urlquery.net |
 | `RAVN_VIRUSTOTAL_API_KEY`, `RAVN_VIRUSTOTAL_ALLOW_UPLOAD` (default `false`) | VirusTotal |
-| `RAVN_ABUSECH_AUTH_KEY`, `RAVN_ABUSECH_MALWAREBAZAAR_TIER` (`community`\|`business`) | abuse.ch (all platforms) |
+| `RAVN_ABUSECH_AUTH_KEY`, `RAVN_ABUSECH_MALWAREBAZAAR_TIER` (`community`\|`business`, default `community`) | abuse.ch (all platforms) |
 | `RAVN_MALPEDIA_API_KEY` (optional) | Malpedia |
 | `RAVN_NVD_API_KEY` (optional, recommended) | NVD |
 | `RAVN_VULNCHECK_API_KEY` | VulnCheck |
@@ -165,7 +167,7 @@ Every provider also accepts these per-provider overrides (environment only, not 
 | `RAVN_HIBP_API_KEY` | Have I Been Pwned |
 | `RAVN_FRESHRSS_URL`, `RAVN_FRESHRSS_USER`, `RAVN_FRESHRSS_API_PASSWORD`, `RAVN_FRESHRSS_VERIFY_TLS` | FreshRSS |
 
-`RAVN_MISP_URL` and `RAVN_MISP_API_KEY` are both required for MISP. The entries above that have no provider in v0.1 (CriminalIP, urlquery.net, Malpedia, GitHub, Dependency-Track, CIRCL, mnemonic, HIBP, FreshRSS) are inert until that provider is built.
+`RAVN_MISP_URL` and `RAVN_MISP_API_KEY` are both required for MISP. The entries above that have no provider in v0.1 (CriminalIP, Malpedia, GitHub, Dependency-Track, CIRCL, mnemonic, HIBP, FreshRSS) are inert until that provider is built.
 
 ## `feeds.yaml`
 
@@ -191,7 +193,7 @@ feeds:
 | `auth` | no (`misp_api`: yes, with `token_env`) | `{type: basic, username_env, password_env}` or `{type: bearer, token_env}` (values come from env or secrets) |
 | `filters` | `misp_api` | E.g. `{published: true, to_ids: true, last: 30d}` |
 | `purpose` | no | `indicators` (default) or `attack` |
-| `interval` | yes | Poll interval: `30m`, `6h`, `24h`, … |
+| `interval` | yes | Poll interval: `30m`, `6h`, `24h`, … (at least `5m`) |
 | `default_tlp` | yes | TLP for objects that carry no marking |
 | `max_age` | no (`90d`) | Indicators older than this expire |
 | `verify_tls` | no (`true`) | Only for self-hosted servers |
@@ -236,7 +238,7 @@ submit:
 |---|---|---|
 | `name` | yes | Unique per `kind`; the `{function}` of `POST /v1/lookup/{function}` and `POST /v1/scan/{function}` |
 | `kind` | yes | `lookup` reads what sources already know. `scan` may also submit, and is refused for queries at AMBER or higher |
-| `description` | yes | English text, returned unchanged |
+| `description` | yes | English text, returned unchanged (max 100 characters) |
 | `accepts` | yes | One or more IoC types from [architecture.md §4](architecture.md#4-data-model) |
 | `timeout_seconds` | no | Overrides `RAVN_LOOKUP_TIMEOUT_SECONDS` |
 | `verdict.strategy` | no (`worst`) | How provider verdicts are combined |
@@ -272,10 +274,36 @@ subscribers:
 | Key | Required | Meaning |
 |---|---|---|
 | `name` | yes | The value a request puts in `subscribers` |
-| `kind` | yes | `log`, `spool` or `webhook` |
+| `kind` | yes | One of the kinds below |
 | `path` | `spool` | File the JSON lines are appended to. Its directory is created if missing |
-| `url` | `webhook` | Destination. Must start with `https://` |
+| `url` | `webhook` | Destination. Must start with `https://`. Use `url_env` when it embeds a secret |
+| `url_env` | `webhook` and the chat webhook kinds | Name of the environment variable (or `/run/secrets` file) holding the destination URL |
 
 A publication is one task document, sent once when the task reaches `finished` or `failed`. A
 sink that fails is logged and skipped; it never fails the task. Without this file there are no
 subscribers, and `"subscribers"` in a request is a 422.
+
+### Alerting kinds (ADR-0018)
+
+Besides `log`, `spool` and `webhook`, a subscriber may be an alerting sink. **Secrets never
+appear in this file**: every `*_env` key names the environment variable that holds the secret
+(the value is read from the environment, else `/run/secrets/<lowercase name>`), and
+`ravn --check` fails when a named variable is unset — the message names the variable, never
+the value. The chat sinks send a sanitised, length-capped text rendering of the task document
+(Discord refuses content over 2000 characters, so the cap is 1900); `mqtt` and `ntfy` send the
+text rendering by default and the full task document with `format: json`.
+
+| `kind` | What it does | Keys |
+|---|---|---|
+| `mattermost` | POST `{"text": …}` to the Mattermost incoming webhook | `url_env` (required), `channel`, `username` |
+| `slack` | POST `{"text": …}` to the Slack incoming webhook | `url_env` (required), `channel`, `username` |
+| `discord` | POST `{"content": …}` to the Discord incoming webhook | `url_env` (required), `username` |
+| `teams` | POST a MessageCard to the Teams incoming webhook | `url_env` (required), `theme_color` (six hex digits), `title` |
+| `discord_app` | POST as a Discord bot to `https://discord.com/api/v10/channels/{channel_id}/messages` with `Authorization: Bot …` | `token_env` (required, the bot token), `channel_id` (required, a 17–20 digit snowflake) |
+| `mqtt` | Publish to `topic` on every entry of `servers` (paho-mqtt, one-shot, TLS on by default) | `topic` (required), `servers` (required, non-empty), `qos` 0–2, `retain`, `format` |
+| `ntfy` | POST to `{server}/{topic}` on an NTFY server | `server` (required, `https://`), `topic` (required), `title`, `priority` (1–5 or min/low/default/high/max), `format`; auth is exactly one of `token_env` (Bearer) or `username_env` + `password_env` (Basic), or none at all |
+
+`servers[]` entries are `{host, port (default 8883), tls (default true), username_env,
+password_env}` — the credentials are env var names too. Example for every kind:
+[config/subscribers.example.yaml](../config/subscribers.example.yaml), example variable names in
+[env.example](../env.example).

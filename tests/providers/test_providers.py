@@ -8,8 +8,10 @@ from __future__ import annotations
 import base64
 import json
 from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -21,10 +23,10 @@ from ipinfo.error import APIError as IpinfoAPIError
 from ipinfo.exceptions import TimeoutExceededError
 from OTXv2 import InvalidAPIKey
 
-from ravn.core.models import IoC, IoCType, Verdict
+from ravn.core.models import ErrorType, IoC, IoCType, Verdict
 from ravn.intel.store import IntelStore, StoredIndicator, StoredObject
 from ravn.intel.tlp import TLP
-from ravn.providers import PROVIDERS
+from ravn.providers import PROVIDERS, build_providers
 from ravn.providers.abusech import (
     MalwareBazaarProvider,
     ThreatFoxProvider,
@@ -770,3 +772,181 @@ def test_a_free_tier_runs_without_its_key(make_provider: MakeProvider, name: str
 def test_keyless_providers_are_always_configured(make_provider: MakeProvider) -> None:
     for name in NO_CREDENTIAL:
         assert make_provider(PROVIDERS[name]).is_configured() is True
+
+
+# --- homogenised edge cases: every provider's not-configured path, overrides, encoding ---
+
+# One valid indicator per type, constructed directly: `parse_ioc` rejects the
+# documentation ranges on purpose, so tests build `IoC` objects themselves.
+_IOC_BY_TYPE: dict[IoCType, IoC] = {
+    IoCType.IPV4: IoC(type=IoCType.IPV4, value="203.0.113.10", original="203.0.113.10"),
+    IoCType.IPV6: IoC(type=IoCType.IPV6, value="2606:4700::1", original="2606:4700::1"),
+    IoCType.DOMAIN: DOMAIN,
+    IoCType.URL: URL,
+    IoCType.MD5: IoC(type=IoCType.MD5, value="d41d8cd98f00b204e9800998ecf8427e", original="x"),
+    IoCType.SHA1: IoC(
+        type=IoCType.SHA1, value="da39a3ee5e6b4b0d3255bfef95601890afd80709", original="x"
+    ),
+    IoCType.SHA256: SHA,
+    IoCType.SHA512: IoC(type=IoCType.SHA512, value="c" * 128, original="x"),
+    IoCType.EMAIL: IoC(type=IoCType.EMAIL, value="user@example.com", original="x"),
+    IoCType.CVE: CVE,
+    IoCType.KB: IoC(type=IoCType.KB, value="KB5034441", original="KB5034441"),
+    IoCType.ASN: IoC(type=IoCType.ASN, value="AS15169", original="AS15169"),
+    IoCType.BTC: IoC(type=IoCType.BTC, value="1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", original="x"),
+    IoCType.ATTACK: IoC(type=IoCType.ATTACK, value="T1059", original="T1059"),
+    IoCType.PHONE: PHONE,
+    IoCType.TEXT: IoC(type=IoCType.TEXT, value="hello", original="hello"),
+}
+_TYPE_ORDER = (
+    IoCType.IPV4,
+    IoCType.IPV6,
+    IoCType.DOMAIN,
+    IoCType.URL,
+    IoCType.SHA256,
+    IoCType.SHA512,
+    IoCType.SHA1,
+    IoCType.MD5,
+    IoCType.EMAIL,
+    IoCType.CVE,
+    IoCType.KB,
+    IoCType.ASN,
+    IoCType.BTC,
+    IoCType.ATTACK,
+    IoCType.PHONE,
+)
+
+
+def _ioc_for(cls: type[BaseProvider]) -> IoC:
+    for ioc_type in _TYPE_ORDER:
+        if ioc_type in cls.ioc_types:
+            return _IOC_BY_TYPE[ioc_type]
+    return _IOC_BY_TYPE[IoCType.DOMAIN]
+
+
+@pytest.mark.parametrize("name", sorted(PROVIDERS))
+async def test_every_provider_without_its_settings_reports_not_configured(
+    make_provider: MakeProvider, name: str
+) -> None:
+    """FR-ENG-10: no credentials (or no URL) -> never called; the finding names the variable."""
+    cls = PROVIDERS[name]
+    provider = make_provider(cls)
+    missing = cls.missing_settings_for(provider.settings)
+    if not missing:
+        assert provider.is_configured()  # keyless, free-tier or store-backed sources
+        return
+    assert provider.is_configured() is False
+    reason = provider.unconfigured_reason()
+    for env_name in missing:  # already RAVN_-prefixed
+        assert env_name in reason
+    finding = await provider.run_lookup(_ioc_for(cls), {})
+    assert finding.status == "skipped"
+    assert finding.error is not None and finding.error.type == ErrorType.NOT_CONFIGURED
+    for env_name in missing:
+        assert env_name in finding.error.message
+    assert KEY not in finding.model_dump_json()
+
+
+def test_misp_needs_both_a_key_and_a_url(make_provider: MakeProvider) -> None:
+    """A self-hosted source is not enabled by its key alone: the address is required too."""
+    provider = make_provider(MISPProvider, misp_api_key=KEY)
+    assert provider.is_configured() is False
+    assert "RAVN_MISP_URL" in provider.unconfigured_reason()
+    assert "RAVN_MISP_API_KEY" not in provider.unconfigured_reason()
+    both = make_provider(MISPProvider, misp_api_key=KEY, misp_url="https://misp.example")
+    assert both.is_configured() is True
+
+
+def test_providers_disabled_removes_them_from_the_built_registry(
+    settings_factory: Any, http_client: httpx.AsyncClient
+) -> None:
+    settings = settings_factory(abuseipdb_api_key=KEY, providers_disabled="abuseipdb, otx")
+    built = build_providers(settings, http_client, cache=None, store=None)
+    assert "abuseipdb" not in built  # switched off by name
+    assert "otx" not in built
+    assert "shodan" in built  # built, but not configured without its key
+    assert built["shodan"].is_configured() is False
+
+
+def test_every_provider_uses_its_default_tlp(make_provider: MakeProvider) -> None:
+    """FR-TLP-02: sources use the documented default unless RAVN_<NAME>_TLP overrides it."""
+    for name, cls in PROVIDERS.items():
+        assert make_provider(cls).tlp is cls.default_tlp, name
+
+
+def test_a_tlp_override_env_var_changes_the_label_but_only_when_valid(
+    make_provider: MakeProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RAVN_ABUSEIPDB_TLP", "TLP:RED")
+    assert make_provider(AbuseIPDBProvider, abuseipdb_api_key=KEY).tlp is TLP.RED
+    monkeypatch.setenv("RAVN_ABUSEIPDB_TLP", "purple")  # invalid: ignored, default stays
+    assert make_provider(AbuseIPDBProvider, abuseipdb_api_key=KEY).tlp is TLP.CLEAR
+
+
+def test_cache_ttl_and_timeout_overrides_come_from_the_environment(
+    make_provider: MakeProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RAVN_ABUSEIPDB_CACHE_TTL", "1h")
+    monkeypatch.setenv("RAVN_ABUSEIPDB_TIMEOUT_SECONDS", "3")
+    provider = make_provider(AbuseIPDBProvider, abuseipdb_api_key=KEY)
+    assert provider.ttl == timedelta(hours=1)
+    assert provider.timeout == 3.0
+    monkeypatch.setenv("RAVN_ABUSEIPDB_CACHE_TTL", "soon")  # invalid: ignored
+    monkeypatch.setenv("RAVN_ABUSEIPDB_TIMEOUT_SECONDS", "fast")  # invalid: ignored
+    fallback = make_provider(AbuseIPDBProvider, abuseipdb_api_key=KEY)
+    assert fallback.ttl == AbuseIPDBProvider.cache_ttl
+    assert fallback.timeout == provider.settings.provider_timeout_seconds
+
+
+@respx.mock
+async def test_the_ioc_is_percent_encoded_in_the_request_query(
+    make_provider: MakeProvider, fixture_json: Fixture
+) -> None:
+    """An IPv6 indicator in a query parameter goes out percent-encoded (`:` -> %3A)."""
+    route = respx.get(host="api.abuseipdb.com", path="/api/v2/check").mock(
+        return_value=httpx.Response(200, json=fixture_json("abuseipdb", "malicious"))
+    )
+    v6 = _IOC_BY_TYPE[IoCType.IPV6]
+    finding = await make_provider(AbuseIPDBProvider, abuseipdb_api_key=KEY).run_lookup(v6, {})
+    assert finding.status == "ok"
+    raw = str(route.calls.last.request.url)
+    assert "ipAddress=2606%3A4700%3A%3A1" in raw
+    assert (
+        route.calls.last.request.url.params["ipAddress"] == "2606:4700::1"
+    )  # decoded by the source
+
+
+async def test_the_ioc_is_percent_encoded_in_the_request_path(
+    make_provider: MakeProvider, fixture_json: Fixture
+) -> None:
+    """VirusTotal puts the object id in the request path, percent-encoded (`safe=""`)."""
+    provider = make_provider(VirusTotalProvider, virustotal_api_key=KEY)
+    captured: list[str] = []
+
+    class _Capturing:
+        async def get_object_async(self, path: str) -> Any:
+            captured.append(path)
+            return vt.Object.from_dict(fixture_json("virustotal", "file")["data"])
+
+        async def close_async(self) -> None:
+            return None
+
+    provider._sdk = _Capturing()  # type: ignore[attr-defined]
+    tricky = IoC(type=IoCType.URL, value="http://example.com/a b?q=1&x=/y", original="x")
+    await provider.run_lookup(tricky, {})
+    expected = quote(url_id(tricky.value), safe="")
+    assert captured == [f"/urls/{expected}"]
+    assert "?" not in captured[0] and " " not in captured[0] and "/y" not in captured[0]
+
+
+@respx.mock
+async def test_a_lookup_never_sends_a_state_changing_request(
+    make_provider: MakeProvider, fixture_json: Fixture
+) -> None:
+    """FR-ENG-06: on a submit-capable source `lookup()` only reads; the search is a GET."""
+    search = respx.get(host="urlscan.io", path="/api/v1/search/").mock(
+        return_value=httpx.Response(200, json=fixture_json("urlscan", "search"))
+    )
+    submit_route = respx.post(host="urlscan.io").mock(return_value=httpx.Response(200, json={}))
+    finding = await make_provider(URLscanProvider, urlscan_api_key=KEY).run_lookup(DOMAIN, {})
+    assert finding.status == "ok" and search.called and not submit_route.called

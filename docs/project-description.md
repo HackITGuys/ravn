@@ -7,7 +7,7 @@
 
 Ravn is an HTTP API for indicator enrichment. A caller sends one indicator — an IP address, a CIDR block or range, a domain, a URL, a file hash, a CVE ID or a Microsoft KB number — and gets back one combined JSON answer: what each configured intelligence service knows about it, a verdict, and the Traffic Light Protocol (TLP) label that says how far the answer may be shared. A caller with a block of text sends it to an asynchronous task instead and polls for the answer.
 
-There is one process and one entrypoint (`ravn`, or `ravn --check` to validate configuration). Programs call the REST API; assistants call the MCP endpoint at `/mcp` on the same app, which answers the same questions with the same engine (ADR-0012). Everything else that used to exist to present an answer — the chat bot, the CLI, the translation catalogs — has been deleted (§2).
+There is one process and one entrypoint (`ravn`, or `ravn --check` to validate configuration). Programs call the REST API; assistants call the MCP endpoint at `/mcp` on the same app, which answers the same questions with the same engine (ADR-0012). Everything else that used to exist to present an answer — the chat bot, the CLI, the translation catalogues — has been deleted (§2).
 
 **Who it is for:** HackITGuys analysts, scripts and SOAR playbooks, and AI assistants that need one answer instead of ten browser tabs. They need it to be predictable (stable schema, documented error behaviour) and safe (no indicator leaves Ravn for a service that is not configured to receive it).
 
@@ -28,7 +28,7 @@ There is one process and one entrypoint (`ravn`, or `ravn --check` to validate c
 
 **Removed (ADR-0008)**
 
-- The Discord bot, the CLI, the text renderers, the MCP stub and the gettext catalogs, with their dependencies (`discord.py`, `click`, `babel`) and their settings. (No MCP code existed; the adapter in scope item 8 is new, ADR-0012.) Nothing is paused: a removed interface has no code path and no configuration key.
+- The Discord bot, the CLI, the text renderers, the MCP stub and the gettext catalogues, with their dependencies (`discord.py`, `click`, `babel`) and their settings. (No MCP code existed; the adapter in scope item 8 is new, ADR-0012.) Nothing is paused: a removed interface has no code path and no configuration key.
 - Chat adapters beyond Discord (Slack, Mattermost, Teams) were never built and are no longer planned.
 - The providers that were not on the agreed list: GreyNoise, RDAP, crt.sh, CIRCL hashlookup, and the Tor exit and cloud provider range datasets.
 
@@ -63,7 +63,7 @@ The pieces that make that predictable:
 |---|---|
 | Lookup definitions | YAML in `lookups/`. A function names its providers and the indicator types it accepts. Adding a function that combines existing sources needs no Python |
 | Failure isolation | A source that returns 401/403, 404, 429, 5xx, a timeout or malformed JSON becomes a `Finding` carrying its error. The request still answers 200 |
-| Caching | Each provider declares a TTL (15 min–24 h depending on how fast the source's data changes), cached in SQLite. Whole replies are cached persistently in Redis when `RAVN_REDIS_URL` is set: one indicator (e.g. one MD5 hash) maps to its cached set of scans for 72 h, failed lookups for 5 m, and hashes seen in a reply are indexed to it. Cache keys never contain a caller identity |
+| Caching | Each provider declares a TTL (15 min–7 d depending on how fast the source's data changes), cached in SQLite. Whole replies are cached persistently in Redis when `RAVN_REDIS_URL` is set: one indicator (e.g. one MD5 hash) maps to its cached set of scans for 72 h, failed lookups for 5 m, and hashes seen in a reply are indexed to it. Cache keys never contain a caller identity |
 | Rate limits | One limiter per provider, set to the vendor's documented quota. `Retry-After` is honoured on 429. Five consecutive failures open a circuit for 60 s |
 | Credentials | A provider without its credential is disabled, never called, and reported as "not configured: set RAVN_<NAME>" rather than as an error. Sources that answer without a key (urlscan search, NVD, EPSS, CISA KEV, the local store) stay on at a lower quota |
 | Clients | The vendor's own SDK where one is official and cheap to import (VirusTotal, ipinfo, Shodan, OTX), a thin `httpx` client everywhere else. Both sit behind the same provider interface ([ADR-0003](adr/0003-sdk-policy.md)) |
@@ -98,7 +98,7 @@ Fourteen vendors; a vendor may offer more than one API surface. "In code" means 
 |---|---|---|---|---|---|
 | abuse.ch MalwareBazaar | Sample metadata and signatures by hash | `https://mb-api.abuse.ch/api/v1/` | [bazaar.abuse.ch/api](https://bazaar.abuse.ch/api/) | `RAVN_ABUSECH_AUTH_KEY` | Yes |
 | abuse.ch ThreatFox | IOCs, malware family, submit an IOC | `https://threatfox-api.abuse.ch/api/v1/` | [threatfox.abuse.ch/api](https://threatfox.abuse.ch/api/) | `RAVN_ABUSECH_AUTH_KEY` | Yes |
-| abuse.ch URLhaus | Malware distribution URLs and hosts | `https://urlhaus-api.abuse.ch/v2/` | [urlhaus.abuse.ch/api](https://urlhaus.abuse.ch/api/) | `RAVN_ABUSECH_AUTH_KEY` | Yes |
+| abuse.ch URLhaus | Malware distribution URLs and hosts | `https://urlhaus-api.abuse.ch/v1/` | [urlhaus.abuse.ch/api](https://urlhaus.abuse.ch/api/) | `RAVN_ABUSECH_AUTH_KEY` | Yes |
 | abuse.ch YARAify | YARA and ClamAV matches for a hash | `https://yaraify-api.abuse.ch/api/v1/` | [yaraify.abuse.ch/api](https://yaraify.abuse.ch/api/) | `RAVN_ABUSECH_AUTH_KEY` | Yes |
 | abuse.ch Hunting | False-positive list, collections across all abuse.ch platforms | `https://hunting-api.abuse.ch/api/v1/` | [hunting.abuse.ch/api](https://hunting.abuse.ch/api/) | `RAVN_ABUSECH_AUTH_KEY` | No |
 

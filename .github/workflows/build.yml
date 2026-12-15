@@ -34,6 +34,8 @@ jobs:
         run: uv run mypy
       - name: Tests (no network)
         run: uv run pytest
+      - name: End-to-end functional tests
+        run: uv run pytest tests/e2e -v
       - name: Example configuration is valid
         run: |
           mkdir -p "$RUNNER_TEMP/ravn-config"
