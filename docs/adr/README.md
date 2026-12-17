@@ -28,6 +28,7 @@ Each significant decision gets a short record covering its context, the decision
 | [0022](0022-remove-providers-feeds-subscribers.md) | Remove providers, feeds and subscribers; bots own them; a per-call callback URL becomes a shared secret | Accepted |
 | [0023](0023-api-token-management.md) | API token management: a managed admin secret generates and revokes bearer tokens | Accepted |
 | [0024](0024-drop-tlp.md) | Drop TLP: Ravn fetches and returns lookups; labels live with the bots | Accepted |
+| [0025](0025-fire-and-forget-bots-lookup-cache.md) | Fire-and-forget bots: per-indicator lookup cache, per-function serialization, piece-by-piece callbacks; stored results removed; MCP stays on Streamable HTTP | Accepted |
 
 Template for new ADRs:
 

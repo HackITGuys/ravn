@@ -10,9 +10,12 @@ the API and callbacks (ADR-0022, [docs/bots.md](bots.md)).
 
 - **One surface, two front ends:** the HTTP API (`/v1/...`) and an MCP endpoint at `/mcp`
   (ADR-0012), in one process, one port, one token policy.
-- **Bots are the integrations.** Every call may register a `callback_url`; Ravn converts the
-  registration into a shared secret (HMAC of URL + call id under a managed master secret) and
-  POSTs the signed result when the work is done (ADR-0022, docs/bots.md).
+- **Bots are fire-and-forget integrations over REST/TCP** (never WebSockets). Every call may
+  register a `callback_url`; Ravn converts the registration into a shared secret (HMAC of URL
+  + call id under a managed master secret) and POSTs the signed answer when the work is done —
+  for a task piece by piece per finished target and finally the whole document (ADR-0022,
+  ADR-0025, docs/bots.md). Only individual lookups are cached, per indicator; results are not
+  stored by id.
 - **Tokens, not one static password:** a managed admin secret (`RAVN_ADMIN_SECRET`) creates
   and revokes bearer tokens through `/v1/tokens`; `RAVN_API_TOKEN` remains as a bootstrap
   bearer token (ADR-0023, docs/api-tokens.md).
@@ -23,8 +26,8 @@ the API and callbacks (ADR-0022, [docs/bots.md](bots.md)).
 
 `ravn` (or `python -m ravn`) starts:
 
-- **the HTTP API** (uvicorn): lookups, tasks, results, token management, health, metrics, `/mcp`
-- **housekeeping**, which every hour purges expired results, tasks and task events
+- **the HTTP API** (uvicorn): lookups, tasks, token management, health, metrics, `/mcp`
+- **housekeeping**, which every hour purges the expired lookup cache, tasks and task events
 
 `ravn --check` validates the environment and the lookup files, prints warnings for unset
 secrets, and exits; CI runs it. There are no subcommands (ADR-0008).
@@ -54,13 +57,13 @@ src/ravn/
     ioc.py               IoC recognition, normalisation, refanging, CIDR/range expansion
     models.py            IoC, Request, LookupResult, Verdict
     lookups.py           lookup functions from lookups/*.yaml
-    engine.py            runs one lookup: parse, store result, return it
-    jobs.py              tasks: TaskStore (SQLite), TaskRunner, event log
+    engine.py            runs one lookup: cache first, per-function lock, cache the answer
+    jobs.py              tasks: TaskStore (SQLite), TaskRunner, event log, piece-by-piece callbacks
     events.py            the task event log: Redis (ADR-0015) or SQLite fallback
     callbacks.py         callback registration, shared-secret derivation, signed delivery
     tokens.py            the api_tokens store: create/list/revoke/validate (ADR-0023)
     db.py                the single SQLite database
-    stores.py            stored results
+    stores.py            the lookup cache (one entry per function + indicator, ADR-0025)
 lookups/*.yaml           the lookup functions (declarative)
 tests/                   no network; respx for the callback deliveries
 ```
@@ -71,11 +74,12 @@ tests/                   no network; respx for the callback deliveries
 |---|---|
 | `IoC` | One indicator: `type` (`ipv4`, `domain`, `url`, `md5`/`sha1`/`sha256`/`sha512`, `email`, `cve`, `kb`, `asn`, `btc`, `attack`, `phone`, …), normalised+refanged `value`, and the `original` text |
 | `Request` | One question: the lookup function name |
-| `LookupResult` | One answer: the IoC, the request, the verdict (`unknown` in-process — enrichment is the bots'), timestamps, a UUIDv7 id |
+| `LookupResult` | One answer: the IoC, the request, the verdict (`unknown` in-process — enrichment is the bots'), timestamps, a UUIDv7 id (the id of its lookup-cache entry) |
 | `Target` | One indicator inside a task, with its own UUIDv4, state and result id |
 | `Job` | One asynchronous task: UUIDv4, state, targets, event log, optional `callback_url` + `callback_secret_hash` |
 | `TaskEvent` | One step of a task, in its event log |
 | `api_tokens` row | One API token: `access_key`, SHA-256 of the token, description, created/revoked/last-used |
+| `lookup_cache` row | One cached lookup answer: key `"<function>\|<ioc type>\|<value>"`, created_at, payload (ADR-0025) |
 
 Naming rule (ADR-0009, amended by 0022): a **lookup function** is one question
 (`POST /v1/lookup/{name}`); a **task** is an asynchronous job (`POST /v1/tasks`). There is no
@@ -95,21 +99,30 @@ answers via callback.
 
 `POST /v1/lookup/{function}` takes `{"value": …, "callback_url": …}`. The value is
 parsed against the function's `accepts` (an `ip` function also expands a CIDR block or `a-b`
-range, capped at `RAVN_CIDR_MAX_ADDRESSES`). One result per distinct target is stored and
-returned in the standard envelope (`ravn.core.output.LookupResponse`): `lookup`, `targets`,
+range, capped at `RAVN_CIDR_MAX_ADDRESSES`). One result per distinct target is returned in the
+standard envelope (`ravn.core.output.LookupResponse`): `lookup`, `targets`,
 `results[]` with `id`, `ioc`, `verdict`, timestamps — and
 `callback_secret` when a callback was registered. With a `callback_url`, the same envelope is
 also POSTed there, signed (below).
 
+Since ADR-0025 every answer is first looked up in the **lookup cache**
+(`"<function>|<ioc type>|<normalised value>"`, TTL `RAVN_RESULT_RETENTION`) — a recently asked
+question about the same IP, hash, domain/FQDN, URL, … is answered from the cache with the same
+result id. The cache is checked and filled under a **per-function lock**, so lookups of the
+same type are serialized and never run twice concurrently; different functions run in parallel.
+Whole responses are not cached, and results are not stored by id (no `GET /v1/results/...`).
+
 ### The task
 
-`POST /v1/tasks` takes `{"text": …, "callback_url": …}`, answers `202` with the
+`POST /v1/tasks` takes `{"text": …, "callback_url": …}`, answers `202` straight away with the
 task id (and `callback_secret` when registered), extracts every indicator in the text (up to
 `RAVN_TASK_MAX_IOCS`; the rest are counted as `skipped`), maps each to the lookup function
-that accepts its type, and runs them (at most 3 at a time). Progress is in
+that accepts its type, and dispatches the lookups asynchronously: at most 3 at a time, with
+same-type lookups serialized as above. Progress is in
 `GET /v1/tasks/{id}`; every step is appended to the event log (`GET /v1/tasks/{id}/events?after=&wait=`).
-When the task reaches `finished` or `failed`, the whole task document is POSTed to its
-`callback_url`, signed.
+When the task reaches `finished` or `failed`, its `callback_url` receives the answer
+fire-and-forget: one signed POST per finished target as it completes, then the whole task
+document, signed.
 
 ### The callback contract (ADR-0022, docs/bots.md)
 
@@ -117,27 +130,32 @@ When the task reaches `finished` or `failed`, the whole task document is POSTed 
   returned once, stored only as SHA-256.
 - Delivery: `POST callback_url`, body = JSON document, headers
   `X-Ravn-Timestamp: <unix s>`, `X-Ravn-Signature: v1=<HMAC-SHA256(secret, "<timestamp>.<body>")>`.
+  A task's callback gets one POST per finished target (piece by piece) and a final POST with
+  the whole task document; a lookup's callback gets the response envelope (ADR-0025).
 - One retry after 5 s; a failed delivery is logged and never fails the task. No redirects, no
   credentials in the URL, https only.
 - Reference verifier for bots: `ravn.core.callbacks.verify_signature`.
 
 ## 7. Access
 
-The bearer token is the only gate (ADR-0006): anyone with a valid token can run every function,
-start every task and read every result. Valid tokens are the bootstrap
+The bearer token is the only gate (ADR-0006): anyone with a valid token can run every function
+and start every task. Valid tokens are the bootstrap
 `RAVN_API_TOKEN` (if set) and every non-revoked token in the `api_tokens` table; revocation is
 immediate because every request re-checks the store (ADR-0023, docs/api-tokens.md). The
 `/v1/tokens` management endpoints need the managed admin secret `RAVN_ADMIN_SECRET` and fail closed
 when it is unset. The token is compared in constant time; secrets are redacted from logs.
+Signed bot tokens and unique webhook URLs (admin-secret issued, 0–365 days or forever, central
+private/public key pair) are planned in [PLAN-TOKENIZATION.md](../PLAN-TOKENIZATION.md).
 
 ## 8. Storage
 
-One SQLite database at `RAVN_DATA_DIR/ravn.sqlite3` (WAL): `results`, `tasks`,
+One SQLite database at `RAVN_DATA_DIR/ravn.sqlite3` (WAL): `lookup_cache` (one cached answer
+per function + indicator, ADR-0025), `tasks`,
 `task_events` (the event-log fallback, ADR-0015) and `api_tokens`. The task event log lives
 in Redis when `RAVN_REDIS_URL` is set (one list per task under
 `<RAVN_REDIS_KEY_PREFIX>:events:<task id>`, expiring with the retention), else in
-`task_events`. Results, tasks and events are purged after `RAVN_RESULT_RETENTION` (default
-24 h). `/data` is the only writable path in the container.
+`task_events`. Cached lookups, tasks and events are purged after `RAVN_RESULT_RETENTION`
+(default 24 h). `/data` is the only writable path in the container.
 
 ## 9. Traffic Light Protocol (TLP): dropped
 
@@ -166,14 +184,16 @@ Gone with the chat interfaces (ADR-0008). Ravn writes English only.
 | **Access** | Ravn shows every result to every token holder (ADR-0006 as amended by 0024), so the boundary is the token |
 | **Configuration disclosure** | `/healthz`, `/readyz`, `/health` are open and return status/timings only; everything else needs a token |
 | **Unwanted callers** | No valid token → 401 on every `/v1` and `/mcp` call, constant-time compare; revoke a token and it stops working on the next request |
-| **DoS** | A task is capped at `RAVN_TASK_MAX_IOCS` indicators and runs at most 3 lookups at a time; a CIDR block is capped at `RAVN_CIDR_MAX_ADDRESSES`; inputs are length-limited |
+| **DoS** | A task is capped at `RAVN_TASK_MAX_IOCS` indicators and runs at most 3 lookups at a time (same-type lookups serialize on a per-function lock, ADR-0025); a CIDR block is capped at `RAVN_CIDR_MAX_ADDRESSES`; inputs are length-limited. No rate limiting is implemented |
 | **Supply chain** | `uv.lock` with hashes; every library identified by its PURL (`pkg:pypi/…`) in the lock and the image SBOM; images consumed by digest (`name@sha256:…`); pushed images carry an SBOM + provenance attestation, pass a grype scan and a keyless cosign signature (ADR-0021, CI); Dependabot keeps base-image tags current |
 | **Container breakout surface** | Non-root user; read-only root filesystem (writes only to `/data` and `/tmp`); no shell needed at runtime |
 
 ## 13. Logging
 
 RFC 5424 severity levels 0–7 (`EMERGENCY` … `DEBUG`), default NOTICE (`RAVN_LOG_LEVEL`). The log
-file (`RAVN_LOG_FILE`) is rotating JSONL; stdout is text or JSONL (`RAVN_LOG_STDOUT_FORMAT`).
+file (`RAVN_LOG_FILE`) is rotating JSONL. **Events go to stdout and stderr so Docker catches
+them** (`docker logs` shows both): stdout carries everything below WARNING, stderr carries
+WARNING and above; the stream format is text or JSONL (`RAVN_LOG_STDOUT_FORMAT`, ADR-0025).
 NOTICE is for significant events (start/stop, task lifecycle, token create/revoke, callback
 delivery failures); IoC values only at INFO or lower; secrets are redacted.
 
@@ -184,20 +204,25 @@ delivery failures); IoC values only at INFO or lower; secrets are redacted.
 - `/health` — open; status, version, uptime, database state, event-log backend and its
   reachability. Carries no configuration.
 - `/metrics` — Prometheus when `RAVN_METRICS_ENABLED=true`: `ravn_lookup_runs_total`,
-  `ravn_lookup_duration_seconds`, `ravn_job_runs_total`, `ravn_callback_deliveries_total`,
-  `ravn_refusals_total`.
+  `ravn_lookup_cache_total` (hit/miss), `ravn_lookup_duration_seconds`, `ravn_job_runs_total`,
+  `ravn_callback_deliveries_total`, `ravn_refusals_total`.
 
 ## 15. MCP over Streamable HTTP
 
-`/mcp` on the same app, same bearer token (ADR-0012): one tool per loaded lookup function,
-`lookup_<name>`. A tool call runs the same engine as `POST /v1/lookup/{name}` and returns the
-same envelope. Bots that are AI assistants use this; bots that are apps use the REST API and
-callbacks.
+`/mcp` on the same app, same bearer token (ADR-0012, ADR-0025): one tool per loaded lookup
+function, `lookup_<name>`. A tool call runs the same engine as `POST /v1/lookup/{name}` —
+lookup cache and per-function serialization included — and returns the
+same envelope. Evaluated against the MCP specification (revision 2026-07-28): stdio and
+Streamable HTTP are the only standard transports (no WebSocket), so `/mcp` stays on Streamable
+HTTP; a client may send several tool calls simultaneously, each handled individually and
+concurrently. Bots that are AI assistants use this; bots that are apps use the REST API and
+callbacks — never WebSockets.
 
 ## 16. The lookup response
 
-One envelope for `POST /v1/lookup/{function}`, every MCP tool and `GET /v1/results/{id}/json`
+One envelope for `POST /v1/lookup/{function}` and every MCP tool
 (`ravn.core.output.LookupResponse`): `lookup`, `targets`, `results[]` (id, ioc, verdict,
 started_at, finished_at), and `callback_secret` when the call registered a
-callback. (The old per-(service, indicator) `entries` list of ADR-0013 went away with the
+callback. Results are not stored by id anymore (ADR-0025): the `id` is the lookup-cache entry's
+id. (The old per-(service, indicator) `entries` list of ADR-0013 went away with the
 in-process sources, ADR-0022; the TLP fields went away with ADR-0024.)

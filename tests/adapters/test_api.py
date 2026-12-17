@@ -47,7 +47,7 @@ def test_list_and_get_lookup_functions(client: TestClient) -> None:
     assert client.get("/v1/lookup/nope", headers=TOKEN).status_code == 404
 
 
-def test_lookup_runs_and_stores(client: TestClient) -> None:
+def test_lookup_runs_and_is_cached(client: TestClient) -> None:
     response = client.post("/v1/lookup/ip", headers=TOKEN, json={"value": "8.8.8.8"})
     assert response.status_code == 200
     body = response.json()
@@ -55,8 +55,13 @@ def test_lookup_runs_and_stores(client: TestClient) -> None:
     assert body["results"][0]["ioc"]["value"] == "8.8.8.8"
     assert body["results"][0]["verdict"] == "unknown"
     assert body["callback_secret"] is None
-    stored = client.get(f"/v1/results/{body['results'][0]['id']}/json", headers=TOKEN)
-    assert stored.status_code == 200
+    # a repeat question is answered from the lookup cache: same result id
+    again = client.post("/v1/lookup/ip", headers=TOKEN, json={"value": "8.8.8.8"}).json()
+    assert again["results"][0]["id"] == body["results"][0]["id"]
+    # results are not stored by id anymore (ADR-0025)
+    assert (
+        client.get(f"/v1/results/{body['results'][0]['id']}/json", headers=TOKEN).status_code == 404
+    )
     assert client.post("/v1/lookup/ip", headers=TOKEN, json={"value": "nope"}).status_code == 422
 
 

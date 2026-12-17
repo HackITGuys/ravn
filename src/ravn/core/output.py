@@ -1,9 +1,10 @@
 """The lookup response (docs/architecture.md §6): one shape for every lookup answer.
 
-`POST /v1/lookup/{function}`, every MCP `lookup_*` tool and `GET /v1/results/{id}/json` return
-the same `LookupResponse` envelope. Since ADR-0022 there are no in-process sources, so the
-envelope carries the recognised indicators and their stored results; the enrichment itself is
-delivered to the call's callback by a bot.
+`POST /v1/lookup/{function}` and every MCP `lookup_*` tool return the same `LookupResponse`
+envelope. Since ADR-0022 there are no in-process sources, so the envelope carries the
+recognised indicators and their (cached) results; the enrichment itself is delivered to the
+call's callback by a bot. Since ADR-0025 there is no `GET /v1/results/{id}/json`: results are
+not stored by id, only the individual lookups are cached.
 """
 
 from __future__ import annotations

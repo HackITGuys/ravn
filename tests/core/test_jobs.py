@@ -52,6 +52,37 @@ async def test_task_registers_callback_and_delivers_signed(services: Services, m
     assert verify_signature(secret, ts, request.content, sig)  # type: ignore[arg-type]
 
 
+async def test_task_delivers_pieces_then_the_whole_document(
+    services: Services, monkeypatch
+) -> None:
+    """ADR-0025: with a callback the bot gets one signed POST per finished target (piece by
+    piece) and a final POST with the whole task document."""
+    monkeypatch.setattr(cb, "_RETRY_DELAY_SECONDS", 0)
+    with respx.mock:
+        route = respx.post("https://bot.example.com/hook").mock(return_value=httpx.Response(200))
+        job, secret = services.runner.create_task(
+            "8.8.8.8 example.com", callback_url="https://bot.example.com/hook"
+        )
+        await services.runner.drain()
+    assert route.call_count == 3  # two target pieces + the final task document
+    for call in route.calls:
+        request = call.request
+        assert verify_signature(
+            secret,  # type: ignore[arg-type]
+            request.headers["X-Ravn-Timestamp"],
+            request.content,
+            request.headers["X-Ravn-Signature"],
+        )
+    import json
+
+    bodies = [json.loads(call.request.content) for call in route.calls]
+    pieces, final = bodies[:2], bodies[2]
+    assert all("target" in piece and "result" in piece for piece in pieces)
+    assert {piece["target"]["value"] for piece in pieces} == {"8.8.8.8", "example.com"}
+    assert all(piece["result"]["verdict"] == "unknown" for piece in pieces)
+    assert final["id"] == job.id and final["state"] == "finished" and "targets" in final
+
+
 async def test_task_callback_url_must_be_https(services: Services) -> None:
     import pytest
 

@@ -54,7 +54,7 @@ not by tag (ADR-0021).
 
 |---|---|
 
-| `/data` | **Writable volume.** The SQLite database (results, tasks, tokens) and log files |
+| `/data` | **Writable volume.** The SQLite database (lookup cache, tasks, tokens) and log files |
 
 | `/run/secrets` | Docker secrets (optional, see below) |
 
@@ -118,7 +118,7 @@ are ignored, so an older deployment that still sets a removed variable starts no
 
 | `RAVN_EVENT_WAIT_MAX_SECONDS` | `30` | Longest `GET /v1/tasks/{id}/events?wait=` holds the request open |
 
-| `RAVN_RESULT_RETENTION` | `24h` | How long results, tasks and their events are kept |
+| `RAVN_RESULT_RETENTION` | `24h` | How long cached lookups, tasks and their events are kept (ADR-0025) |
 
 | `RAVN_REDIS_URL` | — | Redis connection for the task event log (ADR-0015), e.g. `redis://localhost:6379/0` (`redis://`/`rediss://` only). Unset: the event log falls back to the SQLite `task_events` table |
 
@@ -156,7 +156,10 @@ are ignored, so an older deployment that still sets a removed variable starts no
 
 | `RAVN_LOG_FILE_BACKUP_COUNT` | `5` | Rotated files to keep |
 
-| `RAVN_LOG_STDOUT_FORMAT` | `text` | `text` or `json` (JSONL) |
+| `RAVN_LOG_STDOUT_FORMAT` | `text` | `text` or `json` (JSONL) for the stdout/stderr streams (ADR-0025) |
+
+Events are written to **stdout** (below WARNING) and **stderr** (WARNING and above), so
+`docker logs` catches everything; the optional `RAVN_LOG_FILE` is always JSONL.
 
 ## Lookup files
 

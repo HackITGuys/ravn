@@ -1,10 +1,19 @@
-"""MCP over Streamable HTTP: one tool per lookup function (ADR-0012).
+"""MCP over Streamable HTTP: one tool per lookup function (ADR-0012, ADR-0025).
 
 The tools come from the loaded lookup set, so a function an operator adds to
 `RAVN_LOOKUPS_DIR` is a tool on the next start, with the name `lookup_<function>`. A call runs
 the same engine as `POST /v1/lookup/{function}` and returns the same response envelope. Since
 ADR-0022 there are no in-process sources to stream, so the tool answers when the lookup is
 done; enrichment is delivered to the call's callback by a bot.
+
+Transport, evaluated against the MCP specification (revision 2026-07-28, architecture and
+server concepts): the spec standardizes exactly **stdio** and **Streamable HTTP**; the old
+HTTP+SSE transport is deprecated and there is **no WebSocket transport**, so `/mcp` stays on
+Streamable HTTP and bots never use WebSockets either — they use the REST API (ADR-0025). An
+LLM client may send several tool calls simultaneously: each `POST /mcp` is an independent
+JSON-RPC request the ASGI app handles concurrently, and every tool call runs the engine, where
+different functions run in parallel while same-function lookups serialize on the per-function
+lock and are answered from the lookup cache (ADR-0025).
 
 The endpoint is mounted at `/mcp` on the API app, so there is one process, one port and one
 token (ADR-0006): a request without a valid bearer token is refused, exactly like a `/v1`

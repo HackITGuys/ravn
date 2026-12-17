@@ -66,14 +66,15 @@ Scope is in [docs/project-description.md](docs/project-description.md); the endp
 
   - `GET /v1/lookups` lists the functions and what each accepts.
   - `POST /v1/lookup/{function}` recognises one indicator (or a CIDR block / range) and returns
-    the stored result synchronously.
-  - `POST /v1/tasks` takes a block of text, answers `202` with a UUIDv4 at once and processes
-    every indicator in it (up to `RAVN_TASK_MAX_IOCS`) in the background. Every task and every
+    the result synchronously; repeat questions about the same value are answered from the
+    per-indicator lookup cache (ADR-0025).
+  - `POST /v1/tasks` takes a block of text, answers `202` with a UUIDv4 straight away and
+    dispatches every indicator in it (up to `RAVN_TASK_MAX_IOCS`) asynchronously — different
+    lookup functions in parallel, same-type lookups serialized. Every task and every
     indicator inside it carries its own UUIDv4.
   - `GET /v1/tasks?state=open|all|queued|running|finished|failed` lists tasks,
     `GET /v1/tasks/{id}` returns one with per-indicator state, and
     `GET /v1/tasks/{id}/events?after=&wait=` replays its event log.
-  - `GET /v1/results/{id}/json` retrieves a stored result.
   - `POST/GET/DELETE /v1/tokens` manage API tokens with the admin secret (below).
 - **IoC handling:**
 
@@ -83,16 +84,19 @@ Scope is in [docs/project-description.md](docs/project-description.md); the endp
   - Rejects private and reserved addresses.
   - `/lookup/ip` also takes a CIDR block or an `a-b` range and expands it to at most
     `RAVN_CIDR_MAX_ADDRESSES` addresses (default 16).
-- **Signed callbacks for bots (ADR-0022):**
+- **Fire-and-forget signed callbacks for bots (ADR-0022, ADR-0025):**
 
-  - Every call accepts an optional `callback_url` (https only).
+  - Every call accepts an optional `callback_url` (https only). Bots use the REST API over TCP,
+    never WebSockets.
   - Ravn converts the registration into a shared secret —
     `HMAC-SHA256(RAVN_CALLBACK_MASTER_SECRET, "<url>|<call id>")` — returned once as
     `callback_secret`; only its SHA-256 is stored.
-  - When the work is done, Ravn POSTs the JSON result to the URL with
+  - A task POSTs one signed delivery per finished target (piece by piece) and a final one with
+    the whole task document; a lookup POSTs its response envelope. Headers:
     `X-Ravn-Timestamp` and `X-Ravn-Signature: v1=<HMAC(secret, "<ts>.<body>")>`; bots verify
     before reading. One retry; a failed delivery never fails the task.
-  - The contract, with a reference verifier, is in [docs/bots.md](docs/bots.md).
+  - The contract, with a reference verifier, is in [docs/bots.md](docs/bots.md). Signed bot
+    tokens and unique webhook URLs are planned in [PLAN-TOKENIZATION.md](PLAN-TOKENIZATION.md).
 - **API tokens (ADR-0023):**
 
   - `RAVN_ADMIN_SECRET` (a managed secret: env or `/run/secrets/ravn_admin_secret`) is the

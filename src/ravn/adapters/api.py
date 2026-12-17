@@ -1,4 +1,4 @@
-"""REST API: lookups, tasks, callbacks, tokens, health and metrics (ADR-0022, ADR-0023).
+"""REST API: lookups, tasks, callbacks, tokens, health and metrics (ADR-0022, ADR-0023, ADR-0025).
 
 Callers authenticate with a bearer token: the bootstrap `RAVN_API_TOKEN`, or any token created
 through `/v1/tokens` (docs/api-tokens.md). A valid token gives access to everything (ADR-0006).
@@ -6,9 +6,11 @@ The token management endpoints themselves need the managed admin secret `RAVN_AD
 `/healthz`, `/readyz` and `/health` need no token, so a monitor can poll them; none of them
 returns a secret value.
 
-Every call that wants the answer delivered registers a `callback_url`; Ravn converts the
-registration into a shared secret (returned once) and POSTs the signed result when done
-(ADR-0022, docs/bots.md).
+Bots are fire-and-forget clients (ADR-0025, docs/bots.md): a call answers straight away, and
+every call that wants the answer delivered registers a `callback_url`; Ravn converts the
+registration into a shared secret (returned once) and POSTs the signed result when done —
+for a task piece by piece per finished target and finally the whole task document (ADR-0022).
+Individual lookups are cached per indicator; results are not stored by id anymore.
 """
 
 # No `from __future__ import annotations` here: FastAPI must resolve the closure-local
@@ -342,15 +344,6 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
             events=events,
             next_seq=events[-1].seq if events else after,
         )
-
-    # --- stored results
-
-    @app.get("/v1/results/{result_id}/json", dependencies=[Auth])
-    async def get_result(result_id: str) -> LookupResponse:
-        result = await services.results.get(result_id)
-        if result is None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "no such result")
-        return response_of([result])
 
     # --- API token management (ADR-0023, docs/api-tokens.md)
 

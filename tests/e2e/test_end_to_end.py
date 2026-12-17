@@ -48,14 +48,16 @@ def test_full_flow(client: TestClient, services: Services, monkeypatch: pytest.M
         secret = accepted.json()["callback_secret"]
         client.portal.call(services.runner.drain)
         client.portal.call(asyncio.sleep, 0.2)
-    assert route.called
-    request = route.calls[0].request
-    assert verify_signature(
-        secret,
-        request.headers["X-Ravn-Timestamp"],
-        request.content,
-        request.headers["X-Ravn-Signature"],
-    )
+    # piece by piece (one POST per target) plus the final whole-task document (ADR-0025)
+    assert route.call_count == 3
+    for call in route.calls:
+        request = call.request
+        assert verify_signature(
+            secret,
+            request.headers["X-Ravn-Timestamp"],
+            request.content,
+            request.headers["X-Ravn-Signature"],
+        )
     task = client.get(f"/v1/tasks/{accepted.json()['id']}", headers=TOKEN).json()
     assert task["state"] == "finished"
     # mint a token with the admin secret and use it

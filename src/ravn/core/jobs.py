@@ -7,8 +7,10 @@ the work runs. Progress is readable while it runs (`GET /v1/tasks/{id}`); the ta
 stay in SQLite, and every step is appended to the event log (`GET /v1/tasks/{id}/events`) —
 in Redis when `RAVN_REDIS_URL` is set, else in the SQLite `task_events` table (ADR-0015).
 
-When the request registered a `callback_url`, the finished task document is POSTed there,
-signed with the call's shared secret (ADR-0022, `ravn.core.callbacks`).
+When the request registered a `callback_url`, the answer is fire-and-forget: `POST /v1/tasks`
+answers `202` straight away, every finished target is POSTed to the URL piece by piece as it
+completes, and the whole task document is POSTed once more when the task reaches a final state —
+each delivery signed with the call's shared secret (ADR-0022, ADR-0025, `ravn.core.callbacks`).
 """
 
 from __future__ import annotations
@@ -30,7 +32,8 @@ from ravn.core.engine import Engine, LookupRefusedError
 from ravn.core.events import EventKind, EventLog, EventStore, SqliteEventLog, TaskEvent
 from ravn.core.ioc import IoCError, extract_iocs
 from ravn.core.lookups import LookupSet
-from ravn.core.models import Request
+from ravn.core.models import LookupResult, Request
+from ravn.core.output import ResultSummary
 from ravn.logging import get_logger
 from ravn.metrics import JOB_RUNS
 from ravn.util import utcnow
@@ -38,7 +41,8 @@ from ravn.util import utcnow
 log = get_logger(__name__)
 
 JOB_CONCURRENCY = 3
-"""Lookups one task runs at a time, so a bulk job stays well inside any rate limits."""
+"""Lookups of different functions one task runs at a time. Same-function lookups serialize on
+the engine's per-function lock (ADR-0025); Ravn implements no rate limiting."""
 
 
 class JobKind(StrEnum):
@@ -190,6 +194,7 @@ class TaskRunner:
         self.callbacks = callbacks
         self._wakeups: dict[str, asyncio.Event] = {}
         self._running: set[asyncio.Task[None]] = set()
+        self._deliveries: set[asyncio.Task[bool]] = set()
 
     # --- creating one
 
@@ -242,9 +247,11 @@ class TaskRunner:
         task.add_done_callback(self._running.discard)
 
     async def drain(self) -> None:
-        """Wait for every scheduled task. Used by tests, and by shutdown after `cancel`."""
-        if self._running:
-            await asyncio.gather(*self._running, return_exceptions=True)
+        """Wait for every scheduled task and callback delivery. Used by tests, and by
+        shutdown after `cancel`."""
+        pending = self._running | self._deliveries
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     def cancel(self) -> None:
         """Stop the running tasks; their rows stay in whatever state they reached."""
@@ -287,7 +294,7 @@ class TaskRunner:
                     message = exc.message.format(**exc.params)
                     await self._settle(job, running, TargetState.FAILED, error=message)
                     return
-            await self._settle(job, running, TargetState.FINISHED, result_id=result.id)
+            await self._settle(job, running, TargetState.FINISHED, result=result)
 
         try:
             await asyncio.gather(*(run_one(index) for index in range(len(job.targets))))
@@ -326,9 +333,10 @@ class TaskRunner:
         target: Target,
         state: TargetState,
         *,
-        result_id: str | None = None,
+        result: LookupResult | None = None,
         error: str | None = None,
     ) -> None:
+        result_id = result.id if result is not None else None
         settled = target.model_copy(update={"state": state, "result_id": result_id, "error": error})
         for position, existing in enumerate(job.targets):
             if existing.id == settled.id:
@@ -348,6 +356,36 @@ class TaskRunner:
                 "error": error,
             },
         )
+        # Fire-and-forget, piece by piece: each settled target is POSTed to the callback URL as
+        # it completes; the whole task document follows in _notify (ADR-0025).
+        if job.callback_url is not None and job.callback_secret_hash is not None:
+            piece = {
+                "task_id": job.id,
+                "target": settled.model_dump(mode="json"),
+                "result": None
+                if result is None
+                else ResultSummary(
+                    id=result.id,
+                    ioc=result.ioc,
+                    verdict=result.verdict,
+                    started_at=result.started_at,
+                    finished_at=result.finished_at,
+                ).model_dump(mode="json"),
+            }
+            self._deliver_piece(job, piece)
+
+    def _deliver_piece(self, job: Job, payload: dict[str, Any]) -> None:
+        """Schedule one signed piece-by-piece callback delivery in the background."""
+        if job.callback_url is None:
+            return
+        secret = self.callbacks.secret_for(job.callback_url, job.id)
+        if secret is None:
+            return
+        task = asyncio.create_task(
+            self.callbacks.deliver(job.callback_url, secret, payload), name="callback-piece"
+        )
+        self._deliveries.add(task)
+        task.add_done_callback(self._deliveries.discard)
 
     async def _notify(self, job: Job) -> None:
         """Deliver the finished task to its callback URL, signed (ADR-0022)."""

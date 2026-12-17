@@ -2,6 +2,9 @@
 
 See docs/architecture.md §13. Use `get_logger(__name__)`; it returns a logger with
 `notice()`, `alert()` and `emergency()` in addition to the standard methods.
+
+Events go to **stdout and stderr** so `docker logs` catches both: stdout carries everything
+below WARNING, stderr carries WARNING and above (ADR-0025).
 """
 
 from __future__ import annotations
@@ -145,6 +148,17 @@ class RedactingFilter(logging.Filter):
         return True
 
 
+class _Below(logging.Filter):
+    """Passes only records strictly below `max_level` (stdout gets the quiet events)."""
+
+    def __init__(self, max_level: int) -> None:
+        super().__init__()
+        self._max_level = max_level
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return record.levelno < self._max_level
+
+
 # --- formatters -------------------------------------------------------------------------
 
 _STANDARD_ATTRS = frozenset(
@@ -220,10 +234,21 @@ def setup_logging(
         root.removeHandler(handler)
     root.setLevel(level)
 
+    # Docker captures both streams: stdout for the quiet events, stderr for WARNING and above,
+    # so `docker logs` shows everything and `docker logs 2>&1 >/dev/null`-style filtering works.
+    formatter = JsonlFormatter() if stdout_format == "json" else TextFormatter()
+
     stdout = logging.StreamHandler(sys.stdout)
-    stdout.setFormatter(JsonlFormatter() if stdout_format == "json" else TextFormatter())
+    stdout.setFormatter(formatter)
     stdout.addFilter(RedactingFilter())
+    stdout.addFilter(_Below(WARNING))
     root.addHandler(stdout)
+
+    stderr = logging.StreamHandler(sys.stderr)
+    stderr.setFormatter(formatter)
+    stderr.setLevel(WARNING)
+    stderr.addFilter(RedactingFilter())
+    root.addHandler(stderr)
 
     if log_file is not None:
         log_file.parent.mkdir(parents=True, exist_ok=True)

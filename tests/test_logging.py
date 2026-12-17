@@ -80,3 +80,24 @@ def test_default_level_is_notice(tmp_path: Path) -> None:
     for handler in list(logging.getLogger().handlers):
         handler.close()
         logging.getLogger().removeHandler(handler)
+
+
+def test_setup_logging_splits_stdout_and_stderr(capsys: pytest.CaptureFixture[str]) -> None:
+    """Docker catches both streams (ADR-0025): quiet events to stdout, WARNING+ to stderr."""
+    setup_logging(parse_level("DEBUG"))
+    try:
+        logger = get_logger("ravn.test.split")
+        logger.info("quiet-event")
+        logger.warning("loud-event")
+        logger.error("error-event")
+        for handler in logging.getLogger().handlers:
+            handler.flush()
+        out, err = capsys.readouterr()
+        assert "quiet-event" in out
+        assert "loud-event" not in out and "error-event" not in out
+        assert "loud-event" in err and "error-event" in err
+        assert "quiet-event" not in err
+    finally:
+        for handler in list(logging.getLogger().handlers):
+            handler.close()
+            logging.getLogger().removeHandler(handler)

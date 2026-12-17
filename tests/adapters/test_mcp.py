@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from ravn.adapters.mcp import MCP_PATH, _BearerAuth, build_mcp
 from ravn.services import Services
 
@@ -25,6 +27,23 @@ async def test_tool_runs_the_engine(services: Services) -> None:
     payload = result[1] if isinstance(result, tuple) else result
     text = payload if isinstance(payload, str) else str(payload)
     assert "8.8.8.8" in text
+
+
+async def test_simultaneous_queries_are_each_answered(services: Services) -> None:
+    """ADR-0025: an LLM may send several tool calls at once; each is handled individually."""
+    server = build_mcp(services)
+    results = await asyncio.gather(
+        server.call_tool("lookup_ip", {"value": "8.8.8.8"}),
+        server.call_tool("lookup_domain", {"value": "example.com"}),
+        server.call_tool("lookup_hash", {"value": "d41d8cd98f00b204e9800998ecf8427e"}),
+    )
+    texts = []
+    for result in results:
+        payload = result[1] if isinstance(result, tuple) else result
+        texts.append(payload if isinstance(payload, str) else str(payload))
+    assert any("8.8.8.8" in text for text in texts)
+    assert any("example.com" in text for text in texts)
+    assert any("d41d8cd98f00b204e9800998ecf8427e" in text for text in texts)
 
 
 async def test_bearer_wrapper(services: Services) -> None:

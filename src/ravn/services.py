@@ -18,7 +18,7 @@ from ravn.core.engine import Engine
 from ravn.core.events import EventLog
 from ravn.core.jobs import TaskRunner, TaskStore
 from ravn.core.lookups import LookupSet, load_lookups, validate_lookups
-from ravn.core.stores import ResultStore
+from ravn.core.stores import LookupCache
 from ravn.core.tokens import TokenStore
 from ravn.logging import REDACTOR
 from ravn.util import utcnow
@@ -40,7 +40,9 @@ class Services:
     redis_client: Redis | None
     tokens: TokenStore
     lookups: LookupSet
-    results: ResultStore
+    cache: LookupCache
+    """The per-indicator lookup cache (ADR-0025). Results are not stored by id anymore."""
+
     tasks: TaskStore
     runner: TaskRunner
     callbacks: CallbackDelivery
@@ -96,7 +98,7 @@ def build_services(
             retention=settings.result_retention,
         )
     tokens = TokenStore(db)
-    results = ResultStore(db, settings.result_retention)
+    cache = LookupCache(db, settings.result_retention)
     tasks = TaskStore(db, event_log, settings.result_retention, settings.result_retention)
     callbacks = CallbackDelivery(
         http,
@@ -105,7 +107,7 @@ def build_services(
         else None,
         settings.callback_timeout_seconds,
     )
-    engine = Engine(settings, functions, results)
+    engine = Engine(settings, functions, cache)
     runner = TaskRunner(settings, functions, engine, tasks, callbacks)
     return Services(
         settings=settings,
@@ -115,7 +117,7 @@ def build_services(
         redis_client=client,
         tokens=tokens,
         lookups=functions,
-        results=results,
+        cache=cache,
         tasks=tasks,
         runner=runner,
         callbacks=callbacks,

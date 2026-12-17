@@ -10,12 +10,12 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS results (
-    id TEXT PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS lookup_cache (
+    key TEXT PRIMARY KEY,
     created_at REAL NOT NULL,
     payload TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS results_created ON results (created_at);
+CREATE INDEX IF NOT EXISTS lookup_cache_created ON lookup_cache (created_at);
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
     created_at REAL NOT NULL,
@@ -42,18 +42,25 @@ CREATE TABLE IF NOT EXISTS api_tokens (
 );
 """
 
-_SCHEMA_VERSION = 4
+_SCHEMA_VERSION = 5
 """4 removed the provider cache, the intel store and the feed state with ADR-0022 and added
-`api_tokens` (ADR-0023)."""
+`api_tokens` (ADR-0023). 5 replaced the stored results with the per-indicator lookup cache
+(ADR-0025): results are not stored by id anymore, only individual lookups are cached."""
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
     """Drop tables whose shape predates the current scope; their data is disposable."""
     version = int(conn.execute("PRAGMA user_version").fetchone()[0])
     if version < _SCHEMA_VERSION:
-        for table in ("cache", "intel_indicators", "intel_objects", "feed_state", "user_prefs"):
+        for table in (
+            "cache",
+            "intel_indicators",
+            "intel_objects",
+            "feed_state",
+            "user_prefs",
+            "results",
+        ):
             conn.execute(f"DROP TABLE IF EXISTS {table}")
-        conn.execute("DROP TABLE IF EXISTS results")
         conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
 
 

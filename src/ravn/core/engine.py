@@ -1,13 +1,18 @@
 """The lookup engine (docs/architecture.md §6). Every interface runs lookups through here.
 
-Since ADR-0022 Ravn has no in-process sources: a lookup recognises the indicator(s), stores
-the result, and the enrichment is delivered to the call's callback by a bot. There is no
-access control beyond the bearer token (ADR-0006): everyone who can call the API may run every
-function and read every result.
+Since ADR-0022 Ravn has no in-process sources: a lookup recognises the indicator(s) and the
+enrichment is delivered to the call's callback by a bot. There is no access control beyond
+the bearer token (ADR-0006): everyone who can call the API may run every function.
+
+Since ADR-0025 every answer is cached per indicator (`LookupCache`), and lookups of one
+function run **serialized** — a per-function lock — so the same type never runs twice
+concurrently and the cache is always the first place a repeat question is answered from. Lookups
+of different functions run in parallel.
 """
 
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from collections.abc import Sequence
@@ -16,9 +21,9 @@ from ravn.config import Settings
 from ravn.core.ioc import parse_ioc, parse_ip_targets
 from ravn.core.lookups import LookupDef, LookupSet
 from ravn.core.models import IP_TYPES, IoC, LookupResult, Request, Verdict
-from ravn.core.stores import ResultStore
+from ravn.core.stores import LookupCache
 from ravn.logging import get_logger
-from ravn.metrics import LOOKUP_DURATION, LOOKUP_RUNS, REFUSALS
+from ravn.metrics import LOOKUP_CACHE, LOOKUP_DURATION, LOOKUP_RUNS, REFUSALS
 from ravn.util import utcnow
 
 log = get_logger(__name__)
@@ -35,10 +40,12 @@ class LookupRefusedError(Exception):
 
 
 class Engine:
-    def __init__(self, settings: Settings, functions: LookupSet, results: ResultStore) -> None:
+    def __init__(self, settings: Settings, functions: LookupSet, cache: LookupCache) -> None:
         self.settings = settings
         self.functions = functions
-        self.results = results
+        self.cache = cache
+        self._locks: dict[str, asyncio.Lock] = {}
+        """One lock per lookup function: same-type lookups are serialized (ADR-0025)."""
 
     def definition(self, request: Request) -> LookupDef:
         """The function the request names, or a refusal (raises)."""
@@ -74,30 +81,51 @@ class Engine:
         return results
 
     async def execute(self, definition: LookupDef, ioc: IoC, request: Request) -> LookupResult:
-        started, clock = utcnow(), time.monotonic()
-        result = LookupResult(
-            id=str(uuid.uuid7()),
-            lookup=definition.name,
-            ioc=ioc,
-            request=request,
-            verdict=Verdict.UNKNOWN,
-            started_at=started,
-            finished_at=utcnow(),
-        )
-        await self.results.save(result)
-        LOOKUP_RUNS.labels(lookup=definition.name, verdict=result.verdict.value).inc()
-        LOOKUP_DURATION.labels(lookup=definition.name).observe(time.monotonic() - clock)
-        log.notice(
-            "lookup executed",
-            extra={
-                "lookup": definition.name,
-                "ioc_type": ioc.type.value,
-                "verdict": result.verdict.value,
-                "result_id": result.id,
-            },
-        )
-        log.info("lookup indicator", extra={"result_id": result.id, "ioc": ioc.value})
-        return result
+        """Answer one indicator: from the cache when present, else run the lookup and cache it.
+
+        The per-function lock serializes same-type lookups, so two concurrent calls for the
+        same function cannot both miss the cache and run the lookup twice (ADR-0025).
+        """
+        lock = self._locks.setdefault(definition.name, asyncio.Lock())
+        async with lock:
+            cached = await self.cache.get(definition.name, ioc)
+            if cached is not None:
+                LOOKUP_CACHE.labels(outcome="hit").inc()
+                log.info(
+                    "lookup served from cache",
+                    extra={
+                        "lookup": definition.name,
+                        "ioc_type": ioc.type.value,
+                        "result_id": cached.id,
+                    },
+                )
+                log.info("lookup indicator", extra={"result_id": cached.id, "ioc": ioc.value})
+                return cached
+            LOOKUP_CACHE.labels(outcome="miss").inc()
+            started, clock = utcnow(), time.monotonic()
+            result = LookupResult(
+                id=str(uuid.uuid7()),
+                lookup=definition.name,
+                ioc=ioc,
+                request=request,
+                verdict=Verdict.UNKNOWN,
+                started_at=started,
+                finished_at=utcnow(),
+            )
+            await self.cache.put(result)
+            LOOKUP_RUNS.labels(lookup=definition.name, verdict=result.verdict.value).inc()
+            LOOKUP_DURATION.labels(lookup=definition.name).observe(time.monotonic() - clock)
+            log.notice(
+                "lookup executed",
+                extra={
+                    "lookup": definition.name,
+                    "ioc_type": ioc.type.value,
+                    "verdict": result.verdict.value,
+                    "result_id": result.id,
+                },
+            )
+            log.info("lookup indicator", extra={"result_id": result.id, "ioc": ioc.value})
+            return result
 
     @staticmethod
     def _refuse(message: str, reason: str, **params: str) -> LookupRefusedError:

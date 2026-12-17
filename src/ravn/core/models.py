@@ -70,7 +70,7 @@ class Request(BaseModel):
 
 class LookupResult(BaseModel):
     id: str
-    """UUIDv7; used by the retrieval endpoint."""
+    """UUIDv7; identifies the cached lookup entry in the lookup cache (ADR-0025)."""
 
     lookup: str
     ioc: IoC

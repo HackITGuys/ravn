@@ -52,8 +52,11 @@ deployments do not break; it cannot manage tokens. Set `RAVN_ADMIN_SECRET` befor
 
 ## Deliberately not in v1
 
-- Token expiry (`expires_at`) — add a column and check it in the same place `revoked_at` is
-  checked when a real need appears.
+- Token expiry and signed bot tokens / unique webhooks — planned step by step in
+  [PLAN-TOKENIZATION.md](../PLAN-TOKENIZATION.md): credentials issued with the admin secret,
+  a 0–365 day or forever time limit carried in the token (start date + registered days), signed
+  with a central Ed25519 private key on issuance and verified with the public key on every
+  request, plus a `/bot/*` query surface. Recorded as its own ADR when implemented.
 - Scopes / per-token permissions — ADR-0006 says open access; changing that needs its own ADR.
-- Rate limiting on `POST /v1/tokens` — the admin secret is the limit; revisit if the admin
-  secret is ever shared more widely.
+- Rate limiting on `POST /v1/tokens` — deliberately not implemented (ADR-0025); the admin
+  secret is the limit.

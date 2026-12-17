@@ -12,6 +12,12 @@ LOOKUP_RUNS = Counter(
     ["lookup", "verdict"],
     registry=REGISTRY,
 )
+LOOKUP_CACHE = Counter(
+    "ravn_lookup_cache_total",
+    "Lookup cache lookups, by outcome (hit/miss)",
+    ["outcome"],
+    registry=REGISTRY,
+)
 LOOKUP_DURATION = Histogram(
     "ravn_lookup_duration_seconds",
     "Lookup duration",

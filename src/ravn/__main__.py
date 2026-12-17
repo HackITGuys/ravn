@@ -67,7 +67,7 @@ async def _housekeeping(services: Services) -> None:
     while True:
         await asyncio.sleep(3600)
         with contextlib.suppress(Exception):
-            await services.results.purge()
+            await services.cache.purge()
             await services.tasks.purge()
 
 

@@ -13,18 +13,25 @@ Tick an item off in the same change that does it.
 Since ADR-0022 Ravn has no in-process providers, no feeds and no subscribers — bot
 applications own those ([docs/bots.md](docs/bots.md)). What the core does:
 
-- [X] Lookup functions as YAML: `POST /v1/lookup/{function}` recognises and stores one indicator
-  (ADR-0009 amended by 0022)
-- [X] Asynchronous tasks: `POST /v1/tasks` takes a block of text, answers `202` with a UUIDv4,
-  and every task and target carries its own UUIDv4 (FR-ENG-07/11/13, ADR-0010/0011 as amended)
+- [X] Lookup functions as YAML: `POST /v1/lookup/{function}` recognises one indicator and
+  answers from the per-indicator lookup cache on repeats (ADR-0009 amended by 0022, ADR-0025)
+- [X] Asynchronous tasks: `POST /v1/tasks` takes a block of text, answers `202` straight
+  away, and every task and target carries its own UUIDv4; dispatch runs different functions in
+  parallel and serializes same-type lookups on the engine's per-function lock (FR-ENG-07/11/13,
+  ADR-0010/0011 as amended, ADR-0025)
 - [X] Per-call callback URL converted into a shared secret: `callback_secret` returned once,
-  only its SHA-256 stored, signed delivery (`X-Ravn-Signature: v1=HMAC`) of the finished task
-  or lookup response (ADR-0022)
+  only its SHA-256 stored, signed delivery (`X-Ravn-Signature: v1=HMAC`) — piece by piece per
+  finished target plus the whole task document, or the lookup response (ADR-0022, ADR-0025)
+- [X] Stored results removed: no `results` table, no `GET /v1/results/{id}/json`; only
+  individual lookups are cached, whole responses are not (ADR-0025)
 - [X] API token management: `RAVN_ADMIN_SECRET` on `POST/GET/DELETE /v1/tokens` generates and
   revokes bearer tokens registered with a description — access key + token, token stored hashed
   only (ADR-0023, docs/api-tokens.md)
-- [X] MCP over Streamable HTTP at `/mcp`: one tool per lookup function, same bearer tokens
-  (FR-IF-09, ADR-0012)
+- [X] MCP over Streamable HTTP at `/mcp`: one tool per lookup function, same bearer tokens;
+  simultaneous tool calls are each handled concurrently (FR-IF-09, ADR-0012, ADR-0025). Evaluated
+  against the 2026-07-28 MCP spec: stdio + Streamable HTTP only, no WebSocket transport
+- [X] Events logged to stdout (below WARNING) and stderr (WARNING+) so `docker logs` catches
+  everything (ADR-0025)
 - [X] Supply chain by PURL and digest: libraries named `pkg:pypi/…` in `uv.lock` and the image
   SBOM (CI verifies), images consumed by digest, SBOM + provenance attestation, grype scan and
   keyless cosign signature on pushed images (ADR-0021)
@@ -47,21 +54,22 @@ applications own those ([docs/bots.md](docs/bots.md)). What the core does:
 ## Bots (the replacement for providers/feeds/subscribers)
 
 - [ ] Reference bot skeleton (repo or template): calls `POST /v1/tasks` with a `callback_url`,
-  verifies `X-Ravn-Signature`, enriches with its own sources, alerts its channel
+  verifies `X-Ravn-Signature` on every delivery (piece by piece + final), enriches with its own
+  sources. Feed ingestion and alerting are the bot application's own business — there are no
+  feed-ingest or alerting bots in this repo and none are planned here (ADR-0022, ADR-0025)
 - [ ] Enrichment bot(s) for the sources that left with ADR-0022 (the list is in the superseded
   `docs/providers.md` history / git log): AbuseIPDB, ipinfo, Shodan, abuse.ch, OTX, MISP,
   urlscan.io, VirusTotal, urlquery.net, NVD/VulnCheck/EPSS/KEV, c99
-- [ ] Feed-ingest bot: polls TAXII/MISP feeds and keeps its own store (or pushes into a shared one)
-- [ ] Alerting bot: receives task callbacks and posts to chat webhooks / MQTT / NTFY
-- [ ] Decide whether bots can POST enrichment results back into Ravn (a `results` entry per
-  source again, ADR-0013-style) so `GET /v1/results/{id}/json` carries bot answers too — needs
-  its own ADR
+- [ ] Signed bot access — bearer tokens and unique webhooks issued with `RAVN_ADMIN_SECRET`,
+  0–365 days or forever, signed with a central private key and verified with the public key,
+  plus a `/bot/*` query surface: step-by-step plan in [PLAN-TOKENIZATION.md](PLAN-TOKENIZATION.md)
 
 ## API core
 
 - [ ] Stream task events over a WebSocket instead of the long-poll on `GET /v1/tasks/{id}/events?after=&wait=`
-- [ ] Token expiry (`expires_at` column, checked where `revoked_at` is checked) — see docs/api-tokens.md
-- [ ] Rate limiting on `POST /v1/tokens`
+  — note: decided against for MCP (the 2026-07-28 spec has no WebSocket transport, ADR-0025);
+  bots use REST (long-poll stays)
+- [ ] Rate limiting — deliberately not implemented (ADR-0025); revisit only with a new ADR
 - [ ] Audit log: an append-only record of who queried what, which token, where and when
 - [ ] Decide where the OpenAPI schema is published as a versioned contract
 
