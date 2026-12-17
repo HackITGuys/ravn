@@ -1,1 +1,1 @@
-"""Platform-independent core: IoC handling, models, tasks, engine, cache, limits, stores."""
+"""Platform-independent core: IoC handling, models, lookup functions, tasks, callbacks, tokens."""

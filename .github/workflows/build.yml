@@ -1,5 +1,7 @@
 # Quality gates, then a multi-arch image on GHCR (NFR-MAINT-03, NFR-OPS-05).
 # Uses only standard GitHub Actions syntax so it also runs on Forgejo Actions.
+# The vulnerability scan and the keyless signature run on pushed builds; the signature
+# needs GitHub's OIDC token, so it is limited to github.com.
 # Dependabot keeps the Actions current (.github/dependabot.yml).
 name: build
 
@@ -33,14 +35,11 @@ jobs:
       - name: Types
         run: uv run mypy
       - name: Tests (no network)
-        run: uv run pytest
+        run: uv run pytest -q --ignore=tests/e2e
       - name: End-to-end functional tests
         run: uv run pytest tests/e2e -v
-      - name: Example configuration is valid
-        run: |
-          mkdir -p "$RUNNER_TEMP/ravn-config"
-          cp config/feeds.example.yaml "$RUNNER_TEMP/ravn-config/feeds.yaml"
-          RAVN_CONFIG_DIR="$RUNNER_TEMP/ravn-config" uv run ravn --check
+      - name: Configuration check passes
+        run: RAVN_API_TOKEN=ci RAVN_ADMIN_SECRET=ci RAVN_CALLBACK_MASTER_SECRET=ci uv run ravn --check
 
   image:
     needs: test
@@ -48,6 +47,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write  # keyless cosign signature on pushed images
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-qemu-action@v4
@@ -68,7 +68,8 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
-      - uses: docker/build-push-action@v7
+      - id: build
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -77,3 +78,43 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          sbom: true        # SBOM attestation attached to the image manifest
+          provenance: true  # build provenance attestation
+      - name: Vulnerability scan (grype)
+        if: github.event_name != 'pull_request'
+        uses: anchore/scan-action@v6
+        with:
+          image: ghcr.io/hackitguys/ravn@${{ steps.build.outputs.digest }}
+          fail-build: true
+          severity-cutoff: high
+      - name: SBOM of the pushed image (ADR-0021)
+        if: github.event_name != 'pull_request'
+        uses: anchore/syft-action@v6
+        with:
+          image: ghcr.io/hackitguys/ravn@${{ steps.build.outputs.digest }}
+          format: cyclonedx-json
+          output-file: ravn-sbom.cdx.json
+      - name: Every SBOM component is named by PURL
+        if: github.event_name != 'pull_request'
+        run: |
+          python3 - <<'EOF'
+          import json
+          sbom = json.load(open("ravn-sbom.cdx.json"))
+          components = sbom.get("components", [])
+          assert components, "SBOM has no components"
+          missing = [c.get("name") for c in components if not str(c.get("purl", "")).startswith("pkg:pypi/")]
+          assert not missing, f"components without a PyPI PURL: {missing}"
+          print(f"ok: {len(components)} components, all named pkg:pypi/<name>@<version>")
+          EOF
+      - name: Upload SBOM
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v6
+        with:
+          name: ravn-sbom
+          path: ravn-sbom.cdx.json
+      - name: Sign image (cosign, keyless)
+        if: github.event_name != 'pull_request' && github.server_url == 'https://github.com'
+        uses: sigstore/cosign-installer@v3
+      - name: cosign sign
+        if: github.event_name != 'pull_request' && github.server_url == 'https://github.com'
+        run: cosign sign --yes ghcr.io/hackitguys/ravn@${{ steps.build.outputs.digest }}

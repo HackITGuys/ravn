@@ -1,6 +1,11 @@
 # Ravn: project description
 
-- **Status:** current scope as of 2026-12-12. Decisions: [ADR-0007](adr/0007-api-first-scope.md), the API is the product; [ADR-0008](adr/0008-remove-chat-interfaces.md), the chat interfaces, the CLI and i18n are deleted and the provider set is pruned; [ADR-0012](adr/0012-mcp-streamable-http.md), MCP returns as a second adapter over the same engine.
+> **Note (ADR-0022, 2026-12-16):** the provider/feed/subscriber scope described below was
+> removed. Ravn is now the API core (lookups, tasks, signed callbacks, token management); bot
+> applications own sources, feeds and alerting ([docs/bots.md](bots.md)). Being rewritten —
+> see TODO.md.
+
+- **Status:** current scope as of 2026-12-16. Decisions: [ADR-0007](adr/0007-api-first-scope.md), the API is the product; [ADR-0008](adr/0008-remove-chat-interfaces.md), the chat interfaces, the CLI and i18n are deleted; [ADR-0012](adr/0012-mcp-streamable-http.md), MCP is a second adapter over the same engine; [ADR-0022](adr/0022-remove-providers-feeds-subscribers.md), providers, feeds and subscribers are removed — bots own them via signed per-call callbacks; [ADR-0023](adr/0023-api-token-management.md), API tokens are managed through the API with a managed admin secret.
 - **How to read this document:** it describes what Ravn does today. In §4, "In code" means the adapter exists and runs in the current tree; "No" means it is wanted and not built. This document is the authority on scope; where it and an older document disagree, this one wins.
 
 ## 1. What Ravn is

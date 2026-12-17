@@ -1,29 +1,7 @@
 # Endpoint: POST /v1/lookup/ip  {"value": "203.0.113.42"}
 # The value may also be a CIDR block or an a-b range, up to RAVN_CIDR_MAX_ADDRESSES.
 # Schema: docs/configuration.md#lookup-files
-#
-# The c99 sources are credit-metered: one call spends one credit (docs/providers.md), so an
-# ip lookup costs credits whenever RAVN_C99_API_KEY is set. The regex-scan in POST /v1/tasks
-# spends one per address it finds.
 
 name: ip
-kind: lookup
-description: "Enrich an IP address, a CIDR block or a range"
+description: "Recognise an IP address, a CIDR block or a range"
 accepts: [ipv4, ipv6]
-timeout_seconds: 30
-verdict:
-  strategy: worst
-
-providers:
-  - name: local_intel            # TAXII / MISP / imported intel, checked first
-  - name: abuseipdb
-    params: {max_age_days: 90}
-  - name: ipinfo
-  - name: shodan
-  - name: abusech_threatfox
-  - name: abusech_urlhaus
-  - name: otx
-  - name: misp
-  - name: c99_ip_reputation
-  - name: c99_ip2domains
-  - name: c99_tor

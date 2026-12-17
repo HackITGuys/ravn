@@ -2,27 +2,23 @@
 
 from __future__ import annotations
 
-import json
 import socket
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 
 from ravn.config import Settings
 from ravn.core.db import Database
-from ravn.intel.store import IntelStore
-from ravn.providers.base import BaseProvider
+from ravn.services import Services, build_services
 
-FIXTURES = Path(__file__).parent / "providers" / "fixtures"
 REPO = Path(__file__).resolve().parents[1]
 
 
 class FakeRedis:
-    """In-memory stand-in for `redis.asyncio.Redis`: the subset `ReplyCache` and `EventLog` use.
+    """In-memory stand-in for `redis.asyncio.Redis`: the subset `EventLog` uses.
 
     Honours `ex`/`expire` against the wall clock, so TTL behaviour is testable without a
     server. Set `fail` to simulate an outage.
@@ -30,7 +26,6 @@ class FakeRedis:
 
     def __init__(self) -> None:
         self.store: dict[str, str] = {}
-        self.sets: dict[str, set[str]] = {}
         self.lists: dict[str, list[str]] = {}
         self.expires: dict[str, float] = {}
         self.fail = False
@@ -42,31 +37,6 @@ class FakeRedis:
     def _check(self) -> None:
         if self.fail:
             raise ConnectionError("redis is down")
-
-    async def get(self, name: str) -> str | None:
-        self._check()
-        return self.store.get(name) if self._alive(name) else None
-
-    async def mget(self, names: list[str]) -> list[str | None]:
-        self._check()
-        return [self.store.get(name) if self._alive(name) else None for name in names]
-
-    async def set(self, name: str, value: str, ex: int | None = None) -> None:
-        self._check()
-        self.store[name] = value
-        if ex is None:
-            self.expires.pop(name, None)
-        else:
-            self.expires[name] = time.time() + ex
-
-    async def sadd(self, name: str, *values: str) -> int:
-        self._check()
-        self.sets.setdefault(name, set()).update(values)
-        return len(values)
-
-    async def smembers(self, name: str) -> set[str]:
-        self._check()
-        return set(self.sets.get(name, set())) if self._alive(name) else set()
 
     async def rpush(self, name: str, *values: str) -> int:
         self._check()
@@ -89,14 +59,13 @@ class FakeRedis:
 
     async def expire(self, name: str, seconds: int) -> None:
         self._check()
-        if name in self.store or name in self.sets or name in self.lists:
+        if name in self.store or name in self.lists:
             self.expires[name] = time.time() + seconds
 
     async def delete(self, *names: str) -> None:
         self._check()
         for name in names:
             self.store.pop(name, None)
-            self.sets.pop(name, None)
             self.lists.pop(name, None)
             self.expires.pop(name, None)
 
@@ -142,6 +111,9 @@ def settings_factory(tmp_path: Path) -> Callable[..., Settings]:
             "data_dir": tmp_path / "data",
             "config_dir": tmp_path / "config",
             "builtin_lookups_dir": REPO / "lookups",
+            "api_token": "test-token",
+            "admin_secret": "test-admin",
+            "callback_master_secret": "test-callback-master",
         }
         values.update(overrides)
         return Settings(**values)
@@ -167,34 +139,6 @@ def fake_redis() -> FakeRedis:
 
 
 @pytest.fixture
-def store(db: Database) -> IntelStore:
-    return IntelStore(db)
-
-
-@pytest.fixture
-async def http_client() -> Any:
-    async with httpx.AsyncClient(follow_redirects=False) as client:
-        yield client
-
-
-@pytest.fixture
-def make_provider(
-    settings_factory: Callable[..., Settings], http_client: httpx.AsyncClient, store: IntelStore
-) -> Callable[..., BaseProvider]:
-    """A provider with test settings, the shared client, the in-memory store and no waits."""
-
-    def make(cls: type[BaseProvider], **setting_values: Any) -> BaseProvider:
-        return cls(settings_factory(**setting_values), http_client, store=store, wait_scale=0)
-
-    return make
-
-
-@pytest.fixture
-def fixture_json() -> Callable[[str, str], Any]:
-    def load(provider: str, case: str) -> Any:
-        data = json.loads((FIXTURES / provider / f"{case}.json").read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            data.pop("_comment", None)
-        return data
-
-    return load
+def services(settings_factory: Callable[..., Settings], db: Database, fake_redis: Any) -> Services:
+    settings = settings_factory(redis_url="redis://fake:6379/0")
+    return build_services(settings, database=db, redis_client=fake_redis)

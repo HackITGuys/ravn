@@ -1,0 +1,53 @@
+# Single-host run of Ravn: the API plus the Redis that holds the task event log (ADR-0015).
+# Image tags here are kept current by Renovate (renovate.json); Dependabot owns the Dockerfile
+# base images and the Actions. In production, pin the image by digest instead:
+#   ghcr.io/hackitguys/ravn@sha256:<digest>   (ADR-0021)
+#
+#   cp env.example .env            # set RAVN_API_TOKEN, RAVN_ADMIN_SECRET, RAVN_CALLBACK_MASTER_SECRET
+#   docker compose up --build    # build the image from the Dockerfile and start
+#   docker compose up -d          # or run the published image, no build
+#
+# `docker compose run --rm ravn --check` validates the configuration without starting
+# the server (the entrypoint is `ravn`, so arguments pass straight through).
+
+name: ravn
+
+services:
+  ravn:
+    image: ghcr.io/hackitguys/ravn:latest
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Inside compose, Redis is the bundled service for the task event log. Comment this out
+      # (and set RAVN_REDIS_URL in .env) to use an external Redis instead.
+      RAVN_REDIS_URL: redis://redis:6379/0
+    ports:
+      - "8080:8080"
+    volumes:
+      - ravn-data:/data
+      - ./config:/config:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  redis:
+    image: redis:8-alpine
+    command: ["redis-server", "--save", "60", "1"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  ravn-data:
+  redis-data:

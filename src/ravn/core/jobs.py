@@ -1,17 +1,14 @@
-"""Asynchronous tasks: one request, many lookups, one published event log (ADR-0010, ADR-0011).
+"""Asynchronous tasks: one request, many lookups, one event log, one signed callback
+(ADR-0010, ADR-0011, ADR-0022).
 
-A task is not a lookup. Two endpoints create one:
+A task is not a lookup. `POST /v1/tasks` hands Ravn a block of text, and Ravn maps every
+indicator in it to the lookup function that answers it. The caller gets a UUIDv4 back while
+the work runs. Progress is readable while it runs (`GET /v1/tasks/{id}`); the tasks themselves
+stay in SQLite, and every step is appended to the event log (`GET /v1/tasks/{id}/events`) —
+in Redis when `RAVN_REDIS_URL` is set, else in the SQLite `task_events` table (ADR-0015).
 
-- `POST /v1/tasks` hands Ravn a block of text, and Ravn maps every indicator in it to the
-  lookup function that answers it (`kind: bulk`).
-- `POST /v1/scan/{function}` hands Ravn one indicator to look up and, if nothing is known,
-  to submit for a new scan (`kind: scan`). The task finishes as soon as the submission is
-  accepted; the vendor's own scan id and link are in the finding.
-
-Either way the caller gets a UUIDv4 back while the work runs. Progress is readable while it
-runs (`GET /v1/tasks/{id}`); the tasks themselves stay in SQLite, and every step is appended to
-the event log (`GET /v1/tasks/{id}/events`) — in Redis when `RAVN_REDIS_URL` is set, else in the
-SQLite `task_events` table as the fallback (ADR-0015). Subscribers consume that log.
+When the request registered a `callback_url`, the finished task document is POSTed there,
+signed with the call's shared secret (ADR-0022, `ravn.core.callbacks`).
 """
 
 from __future__ import annotations
@@ -19,39 +16,34 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from datetime import datetime, timedelta
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import BaseModel, computed_field
 
 from ravn.config import Settings
+from ravn.core.callbacks import CallbackDelivery, hash_secret
 from ravn.core.db import Database
 from ravn.core.engine import Engine, LookupRefusedError
 from ravn.core.events import EventKind, EventLog, EventStore, SqliteEventLog, TaskEvent
 from ravn.core.ioc import IoCError, extract_iocs
-from ravn.core.lookups import LookupDef, LookupSet
-from ravn.core.models import HASH_TYPES, IoC, Origin, Request
-from ravn.core.subscribers import Publisher
-from ravn.intel.tlp import TLP
+from ravn.core.lookups import LookupSet
+from ravn.core.models import Request
 from ravn.logging import get_logger
 from ravn.metrics import JOB_RUNS
 from ravn.util import utcnow
 
-# `EventKind` and `TaskEvent` live in core/events.py; jobs.py imports them for its own use.
-
 log = get_logger(__name__)
 
 JOB_CONCURRENCY = 3
-"""Lookups one task runs at a time, so a bulk job stays inside provider rate limits."""
+"""Lookups one task runs at a time, so a bulk job stays well inside any rate limits."""
 
 
 class JobKind(StrEnum):
     BULK = "bulk"
     """Many indicators from a block of text, each answered by a lookup function."""
-    SCAN = "scan"
-    """One indicator, looked up and then submitted when no source had a report."""
 
 
 class JobState(StrEnum):
@@ -79,6 +71,7 @@ class Target(BaseModel):
 
     id: str
     """UUIDv4. Every target is its own handle, and every event refers to it by this."""
+
     value: str
     ioc_type: str
     lookup: str | None = None
@@ -90,25 +83,26 @@ class Target(BaseModel):
 class Job(BaseModel):
     id: str
     """UUIDv4: the handle the caller polls and the identifier in every event."""
+
     kind: JobKind = JobKind.BULK
     state: JobState = JobState.QUEUED
     created_at: datetime
     started_at: datetime | None = None
     finished_at: datetime | None = None
-    query_tlp: TLP = TLP.GREEN
     text: str = ""
-    """The text of a bulk task, echoed back for traceability. Empty for a scan."""
+    """The text of a bulk task, echoed back for traceability."""
+
     targets: list[Target] = []
     skipped: int = 0
     """Indicators dropped because of RAVN_TASK_MAX_IOCS."""
-    subscribers: list[str] = []
-    error: str | None = None
-    use_cache: bool = True
-    """False when the request set `no_cache`: the lookups of this task bypass the caches."""
 
-    origin: Origin | None = None
-    """Where a bot asked from (channel, thread, message), so a response subscriber can answer
-    inline there when the task finishes (ADR-0020). Null for plain API calls."""
+    callback_url: str | None = None
+    """Where the finished task is POSTed, signed with the call's shared secret (ADR-0022)."""
+
+    callback_secret_hash: str | None = None
+    """SHA-256 of the callback shared secret; the secret itself is never stored."""
+
+    error: str | None = None
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -118,11 +112,6 @@ class Job(BaseModel):
         for target in self.targets:
             counts[target.state.value] += 1
         return counts
-
-    @property
-    def request_kind(self) -> Literal["lookup", "scan"]:
-        """Which engine pass the targets run: a bulk task always looks up."""
-        return "scan" if self.kind is JobKind.SCAN else "lookup"
 
 
 class TaskStore:
@@ -138,8 +127,6 @@ class TaskStore:
     ) -> None:
         self._db = db
         self._events: EventStore = events if events is not None else SqliteEventLog(db)
-        """The active event-log backend: Redis if configured, the SQLite fallback if not."""
-
         self._retention = retention
         self._event_retention = event_retention
 
@@ -177,11 +164,7 @@ class TaskStore:
         return await self._events.read(task_id, after, limit)
 
     async def purge(self) -> None:
-        """Drop expired tasks from SQLite and their event logs from the active backend.
-
-        Redis event keys also expire on their own (every append refreshes the key's TTL);
-        the SQLite backend needs its rows deleted explicitly.
-        """
+        """Drop expired tasks from SQLite and their event logs from the active backend."""
         task_cutoff = time.time() - self._retention.total_seconds()
         event_cutoff = time.time() - self._event_retention.total_seconds()
         rows = await self._db.fetchall("SELECT id FROM tasks WHERE created_at < ?", (task_cutoff,))
@@ -198,26 +181,22 @@ class TaskRunner:
         functions: LookupSet,
         engine: Engine,
         store: TaskStore,
-        publisher: Publisher,
+        callbacks: CallbackDelivery,
     ) -> None:
         self.settings = settings
         self.functions = functions
         self.engine = engine
         self.store = store
-        self.publisher = publisher
+        self.callbacks = callbacks
         self._wakeups: dict[str, asyncio.Event] = {}
         self._running: set[asyncio.Task[None]] = set()
 
     # --- creating one
 
-    def create_task(
-        self,
-        text: str,
-        query_tlp: TLP,
-        subscribers: Sequence[str] = (),
-        origin: Origin | None = None,
-    ) -> Job:
-        """Plan a bulk task and start it. Returns at once with the id (FR-ENG-07)."""
+    def create_task(self, text: str, callback_url: str | None = None) -> tuple[Job, str | None]:
+        """Plan a bulk task and start it. Returns the job and, when a callback URL was
+        registered, its shared secret — returned once, never stored in plaintext (FR-ENG-07,
+        ADR-0022)."""
         iocs, skipped = extract_iocs(text, self.settings.task_max_iocs)
         targets: list[Target] = []
         for ioc in iocs:
@@ -234,54 +213,23 @@ class TaskRunner:
                     else f"no lookup function accepts {ioc.type.value} values",
                 )
             )
-        return self._start(
-            Job(
-                id=str(uuid.uuid4()),
-                kind=JobKind.BULK,
-                created_at=utcnow(),
-                query_tlp=query_tlp,
-                text=text,
-                targets=targets,
-                skipped=skipped,
-                subscribers=list(subscribers),
-                origin=origin,
-            )
-        )
-
-    def create_scan(
-        self,
-        definition: LookupDef,
-        ioc: IoC,
-        query_tlp: TLP,
-        subscribers: Sequence[str] = (),
-        use_cache: bool = True,
-        origin: Origin | None = None,
-    ) -> Job:
-        """Start a scan task for one indicator (ADR-0011).
-
-        The definition and the indicator are validated by the caller, so a scan that cannot
-        run is a 403 or a 422 on the request rather than a task that fails later. The task
-        finishes as soon as the submission is accepted: the vendor's own scan id and link are
-        in the finding, and chasing them is the caller's decision.
-        """
-        target = Target(
+        job = Job(
             id=str(uuid.uuid4()),
-            value=ioc.value,
-            ioc_type=ioc.type.value,
-            lookup=definition.name,
+            created_at=utcnow(),
+            text=text,
+            targets=targets,
+            skipped=skipped,
         )
-        return self._start(
-            Job(
-                id=str(uuid.uuid4()),
-                kind=JobKind.SCAN,
-                created_at=utcnow(),
-                query_tlp=query_tlp,
-                targets=[target],
-                subscribers=list(subscribers),
-                use_cache=use_cache,
-                origin=origin,
+        secret: str | None = None
+        if callback_url is not None:
+            secret = self.callbacks.register(callback_url, job.id)
+            job = job.model_copy(
+                update={
+                    "callback_url": callback_url,
+                    "callback_secret_hash": hash_secret(secret),
+                }
             )
-        )
+        return self._start(job), secret
 
     def _start(self, job: Job) -> Job:
         self.schedule(job)
@@ -331,12 +279,7 @@ class TaskRunner:
                     "value": running.value,
                 },
             )
-            request = Request(
-                lookup=running.lookup,
-                kind=job.request_kind,
-                query_tlp=job.query_tlp,
-                use_cache=job.use_cache,
-            )
+            request = Request(lookup=running.lookup)
             async with semaphore:
                 try:
                     result = await self.engine.run(request, running.value)
@@ -346,24 +289,8 @@ class TaskRunner:
                     return
             await self._settle(job, running, TargetState.FINISHED, result_id=result.id)
 
-        # Hash targets run in series: looking up one hash of a file reveals its sibling
-        # hashes, and the engine then answers those from the same result (a cache hit)
-        # instead of spending new provider API calls on them.
-        hash_values = {t.value for t in HASH_TYPES}
-        hash_indexes = [
-            index
-            for index, target in enumerate(job.targets)
-            if target.lookup is not None and target.ioc_type in hash_values
-        ]
-        other_indexes = [
-            index for index in range(len(job.targets)) if index not in set(hash_indexes)
-        ]
-
         try:
-            for index in hash_indexes:
-                await run_one(index)
-            if other_indexes:
-                await asyncio.gather(*(run_one(index) for index in other_indexes))
+            await asyncio.gather(*(run_one(index) for index in range(len(job.targets))))
         except Exception:
             log.exception("task failed", extra={"task_id": job.id})
             job = job.model_copy(
@@ -423,12 +350,19 @@ class TaskRunner:
         )
 
     async def _notify(self, job: Job) -> None:
-        """Publish the finished task to its subscribers (ADR-0010)."""
-        if not job.subscribers:
+        """Deliver the finished task to its callback URL, signed (ADR-0022)."""
+        if job.callback_url is None or job.callback_secret_hash is None:
             return
-        failed = await self.publisher.publish(job.model_dump(mode="json"), job.subscribers)
-        if failed:
-            log.warning("task publication incomplete", extra={"task_id": job.id, "failed": failed})
+        # The plaintext secret exists only at registration; delivery re-derives it from the
+        # master secret and the stored URL + task id.
+        secret = self.callbacks.secret_for(job.callback_url, job.id)
+        if secret is None:
+            return
+        ok = await self.callbacks.deliver(job.callback_url, secret, job.model_dump(mode="json"))
+        if not ok:
+            log.warning(
+                "callback delivery failed; the task itself is unaffected", extra={"task_id": job.id}
+            )
 
     async def _publish_event(self, task_id: str, kind: EventKind, payload: dict[str, Any]) -> None:
         await self.store.append(task_id, kind, payload)
@@ -437,11 +371,7 @@ class TaskRunner:
     # --- reading one
 
     async def events(self, task_id: str, after: int = 0, wait: float = 0.0) -> list[TaskEvent]:
-        """Events after `after`, waiting up to `wait` seconds for one to arrive.
-
-        This is the long-poll a subscriber uses today; a WebSocket stream can be built on the
-        same event log later (TODO.md).
-        """
+        """Events after `after`, waiting up to `wait` seconds for one to arrive."""
         deadline = time.monotonic() + max(0.0, wait)
         while True:
             events = await self.store.events(task_id, after)

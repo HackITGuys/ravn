@@ -10,11 +10,6 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS cache (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL,
-    expires_at REAL NOT NULL
-);
 CREATE TABLE IF NOT EXISTS results (
     id TEXT PRIMARY KEY,
     created_at REAL NOT NULL,
@@ -37,65 +32,29 @@ CREATE TABLE IF NOT EXISTS task_events (
     payload TEXT NOT NULL,
     PRIMARY KEY (task_id, seq)
 );
-CREATE TABLE IF NOT EXISTS intel_indicators (
-    feed TEXT NOT NULL,
-    ioc_type TEXT NOT NULL,
-    value TEXT NOT NULL,
-    tlp TEXT NOT NULL,
-    verdict TEXT NOT NULL,
-    label TEXT NOT NULL,
-    source_ref TEXT,
-    valid_until REAL,
-    first_seen REAL NOT NULL,
-    PRIMARY KEY (feed, ioc_type, value)
-);
-CREATE INDEX IF NOT EXISTS intel_lookup ON intel_indicators (ioc_type, value);
-CREATE TABLE IF NOT EXISTS intel_objects (
-    feed TEXT NOT NULL,
-    id TEXT NOT NULL,
-    type TEXT NOT NULL,
-    external_id TEXT,
-    name TEXT,
-    tlp TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    PRIMARY KEY (feed, id)
-);
-CREATE INDEX IF NOT EXISTS intel_objects_external ON intel_objects (external_id);
-CREATE INDEX IF NOT EXISTS intel_objects_name ON intel_objects (name COLLATE NOCASE);
-CREATE TABLE IF NOT EXISTS feed_state (
-    name TEXT PRIMARY KEY,
-    last_sync REAL,
-    cursor TEXT,
-    object_count INTEGER NOT NULL DEFAULT 0,
-    last_error TEXT
+CREATE TABLE IF NOT EXISTS api_tokens (
+    access_key TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL,
+    description TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    revoked_at REAL,
+    last_used_at REAL
 );
 """
 
-
-_SCHEMA_VERSION = 3
-"""3 made `Finding.error` an `ErrorInfo` object (code/type/message), so stored cache and
-result payloads no longer parse. 2 renamed `TaskResult.task` to `LookupResult.lookup`."""
+_SCHEMA_VERSION = 4
+"""4 removed the provider cache, the intel store and the feed state with ADR-0022 and added
+`api_tokens` (ADR-0023)."""
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
-    """Recreate tables whose payload shape changed. Results only live 24 h, so they are cheap."""
+    """Drop tables whose shape predates the current scope; their data is disposable."""
     version = int(conn.execute("PRAGMA user_version").fetchone()[0])
     if version < _SCHEMA_VERSION:
+        for table in ("cache", "intel_indicators", "intel_objects", "feed_state", "user_prefs"):
+            conn.execute(f"DROP TABLE IF EXISTS {table}")
         conn.execute("DROP TABLE IF EXISTS results")
-        conn.execute("DROP TABLE IF EXISTS cache")
         conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
-
-
-def _drop_legacy(conn: sqlite3.Connection) -> None:
-    """Drop tables whose shape predates the API-only scope (ADR-0008).
-
-    Results live for `RAVN_RESULT_RETENTION` (24 h by default) and per-user preferences are
-    gone with the chat interfaces, so recreating them is cheaper than migrating them.
-    """
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(results)")}
-    if columns and "platform" in columns:
-        conn.execute("DROP TABLE results")
-    conn.execute("DROP TABLE IF EXISTS user_prefs")
 
 
 class Database:
@@ -111,7 +70,6 @@ class Database:
             if str(path) != ":memory:":
                 self._conn.execute("PRAGMA journal_mode=WAL")
             _migrate(self._conn)
-            _drop_legacy(self._conn)
             self._conn.executescript(SCHEMA)
 
     def run_sync[T](self, fn: Callable[[sqlite3.Connection], T]) -> T:

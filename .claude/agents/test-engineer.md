@@ -1,5 +1,7 @@
 ---
 name: test-engineer
+
+> **Note (ADR-0022):** providers/feeds/subscribers are removed; bots own them (docs/bots.md). Update the provider-specific guidance below accordingly.
 description: Writes and extends Ravn's pytest test suite, using pytest-asyncio and respx with sanitised recorded fixtures, and never touching live APIs. Covers provider failure modes, the engine, API access, TLP labels and query OPSEC, IoC refang/defang/validation and STIX/MISP round-trips. Use after adding or changing a provider, task, API endpoint or core module, or to close coverage gaps.
 tools: Read, Edit, Write, Glob, Grep, Bash
 ---

@@ -25,10 +25,10 @@ JOB_RUNS = Counter(
     ["state"],
     registry=REGISTRY,
 )
-PROVIDER_CALLS = Counter(
-    "ravn_provider_calls_total",
-    "Provider calls, by provider and status",
-    ["provider", "status"],
+CALLBACK_DELIVERIES = Counter(
+    "ravn_callback_deliveries_total",
+    "Callback deliveries, by outcome",
+    ["outcome"],
     registry=REGISTRY,
 )
 REFUSALS = Counter(

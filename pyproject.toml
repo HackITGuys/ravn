@@ -8,24 +8,15 @@ license-files = ["LICENSE"]
 authors = [{ name = "HackITGuys" }]
 requires-python = ">=3.14"
 dependencies = [
-    "aiolimiter>=1.1",
     "fastapi>=0.165.2",
     "httpx>=0.29.0",
-    "ipinfo>=5.6",
     "mcp>=2.3",
-    "OTXv2>=1.5.12",
-    "paho-mqtt>=2.2.0",
     "prometheus-client>=0.20",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.4",
     "pyyaml>=6.0.4",
     "redis>=5.2",
-    "requests>=2.32",
-    "shodan>=1.31",
-    "stix2>=3.0.1",
-    "taxii2-client>=2.3.0",
     "uvicorn>=0.56.0",
-    "vt-py>=0.22",
 ]
 
 [project.scripts]
@@ -77,9 +68,7 @@ mypy_path = "src"
 packages = ["ravn"]
 plugins = ["pydantic.mypy"]
 
-[[tool.mypy.overrides]]
-module = ["stix2.*", "taxii2client.*", "shodan.*", "vt.*", "ipinfo.*", "OTXv2.*"]
-ignore_missing_imports = true
+
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

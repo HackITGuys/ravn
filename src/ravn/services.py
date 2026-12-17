@@ -5,33 +5,23 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import httpx
 from redis.asyncio import Redis
 
-from ravn import USER_AGENT
+from ravn import USER_AGENT, __version__
 from ravn.config import Settings
-from ravn.core.cache import Cache, ReplyCache
+from ravn.core.callbacks import CallbackDelivery
 from ravn.core.db import Database
 from ravn.core.engine import Engine
 from ravn.core.events import EventLog
 from ravn.core.jobs import TaskRunner, TaskStore
 from ravn.core.lookups import LookupSet, load_lookups, validate_lookups
 from ravn.core.stores import ResultStore
-from ravn.core.subscribers import (
-    Publisher,
-    SubscriberDef,
-    load_subscribers,
-    subscriber_secret_names,
-    validate_subscribers,
-)
-from ravn.health import HealthChecker
-from ravn.intel.feeds import FeedManager, load_feeds
-from ravn.intel.store import IntelStore
+from ravn.core.tokens import TokenStore
 from ravn.logging import REDACTOR
-from ravn.providers import build_providers, provider_info
-from ravn.providers.base import BaseProvider
-from ravn.util import read_secret, utcnow
+from ravn.util import utcnow
 
 
 class ConfigError(ValueError):
@@ -43,117 +33,109 @@ class Services:
     settings: Settings
     db: Database
     http: httpx.AsyncClient
-    cache: Cache
-    reply_cache: ReplyCache | None
-    """The persistent reply cache; None when RAVN_REDIS_URL is not set."""
-
     event_log: EventLog | None
     """The Redis task event log; None when RAVN_REDIS_URL is not set, in which case the
-    event log falls back to the SQLite `task_events` table. Shares the reply cache's
-    Redis client (ADR-0015)."""
+    event log falls back to the SQLite `task_events` table (ADR-0015)."""
 
-    store: IntelStore
-    providers: dict[str, BaseProvider]
+    redis_client: Redis | None
+    tokens: TokenStore
     lookups: LookupSet
     results: ResultStore
     tasks: TaskStore
     runner: TaskRunner
-    publisher: Publisher
+    callbacks: CallbackDelivery
     engine: Engine
-    feeds: FeedManager
-    health: HealthChecker
     started_at: datetime
 
     async def aclose(self) -> None:
         self.runner.cancel()
         await self.runner.drain()
-        for provider in self.providers.values():
-            await provider.aclose()
-        if self.reply_cache is not None:
-            # Closes the shared Redis client the event log uses too (ADR-0015).
-            await self.reply_cache.aclose()
+        if self.redis_client is not None:
+            await self.redis_client.aclose()
         await self.http.aclose()
         self.db.close()
 
 
 def load_and_validate_lookups(settings: Settings) -> LookupSet:
     functions = load_lookups(settings.lookup_dirs())
-    problems = validate_lookups(functions, provider_info())
+    problems = validate_lookups(functions)
     if problems:
         raise ConfigError("\n".join(problems))
     return functions
 
 
-def load_and_validate_subscribers(settings: Settings) -> dict[str, SubscriberDef]:
-    subscribers = load_subscribers(settings.subscribers_file)
-    problems = validate_subscribers(subscribers)
-    if problems:
-        raise ConfigError("\n".join(problems))
-    return subscribers
-
-
 def build_services(
     settings: Settings,
     *,
-    database: Path | str | None = None,
+    database: Path | str | Database | None = None,
     redis_client: Redis | None = None,
 ) -> Services:
-    """Wire everything. `redis_client` is for tests; normally the client comes from
-    RAVN_REDIS_URL."""
+    """Wire everything. `database` and `redis_client` are for tests; normally the database path
+    comes from RAVN_DATA_DIR and the client from RAVN_REDIS_URL."""
     REDACTOR.add(*settings.secret_values())
     functions = load_and_validate_lookups(settings)
-    subscribers = load_and_validate_subscribers(settings)
-    # The alerting sinks read their secrets (webhook URLs, tokens, passwords) from these
-    # variables; redact the values from logs (NFR-SEC-01).
-    alert_secrets = {
-        name: value for name in subscriber_secret_names(subscribers) if (value := read_secret(name))
-    }
-    REDACTOR.add(*alert_secrets.values())
-    db = Database(database if database is not None else settings.database_path)
+    db = (
+        database
+        if isinstance(database, Database)
+        else Database(database if database is not None else settings.database_path)
+    )
     http = httpx.AsyncClient(
-        timeout=httpx.Timeout(settings.provider_timeout_seconds),
-        follow_redirects=False,  # a redirect could leave the provider allowlist
+        timeout=httpx.Timeout(settings.callback_timeout_seconds),
+        follow_redirects=False,  # a redirect could leave the registered callback host
         headers={"User-Agent": USER_AGENT},
     )
-    cache = Cache(db)
-    reply_cache: ReplyCache | None = None
     event_log: EventLog | None = None
+    client: Redis | None = None
     if settings.redis_url is not None:
         client = redis_client or Redis.from_url(
             settings.redis_url.get_secret_value(), decode_responses=True
         )
-        # One client for both Redis consumers: the reply cache and the event log (ADR-0015).
-        # Without Redis, TaskStore falls back to the SQLite task_events table.
-        reply_cache = ReplyCache(client, prefix=settings.redis_key_prefix)
         event_log = EventLog(
             client,
             prefix=settings.redis_key_prefix,
             retention=settings.result_retention,
         )
-    store = IntelStore(db)
-    providers = build_providers(settings, http, cache=cache, store=store)
+    tokens = TokenStore(db)
     results = ResultStore(db, settings.result_retention)
     tasks = TaskStore(db, event_log, settings.result_retention, settings.result_retention)
-    publisher = Publisher(subscribers, http, secrets=alert_secrets)
-    engine = Engine(settings, functions, providers, results, reply_cache=reply_cache)
-    runner = TaskRunner(settings, functions, engine, tasks, publisher)
-    feeds = FeedManager(load_feeds(settings.config_dir / "feeds.yaml"), store)
+    callbacks = CallbackDelivery(
+        http,
+        settings.callback_master_secret.get_secret_value()
+        if settings.callback_master_secret
+        else None,
+        settings.callback_timeout_seconds,
+    )
+    engine = Engine(settings, functions, results)
+    runner = TaskRunner(settings, functions, engine, tasks, callbacks)
     return Services(
         settings=settings,
         db=db,
         http=http,
-        cache=cache,
-        reply_cache=reply_cache,
         event_log=event_log,
-        store=store,
-        providers=providers,
+        redis_client=client,
+        tokens=tokens,
         lookups=functions,
         results=results,
         tasks=tasks,
         runner=runner,
-        publisher=publisher,
+        callbacks=callbacks,
         engine=engine,
-        feeds=feeds,
-        health=HealthChecker(settings, providers),
         started_at=utcnow(),
     )
+
+
+def health_report(services: Services, db_ok: bool, redis_ok: bool | None) -> dict[str, Any]:
+    """The open `/health` payload: status, version, uptime, database and event-log state.
+
+    It carries no configuration and no secrets."""
+    uptime = (utcnow() - services.started_at).total_seconds()
+    event_log = "redis" if services.event_log is not None else "sqlite"
+    status = "ok" if db_ok else "failing"
+    return {
+        "status": status,
+        "version": __version__,
+        "uptime_seconds": round(uptime, 3),
+        "database": "ok" if db_ok else "unreachable",
+        "event_log": event_log,
+        "event_log_reachable": redis_ok,
+    }

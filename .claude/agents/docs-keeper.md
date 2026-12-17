@@ -1,5 +1,7 @@
 ---
 name: docs-keeper
+
+> **Note (ADR-0022):** providers/feeds/subscribers are removed; bots own them (docs/bots.md). Update the provider-specific guidance below accordingly.
 description: Keeps Ravn's documentation true to the code. Finds drift between the code/config and README.md, docs/*.md, docs/adr/, CLAUDE.md, config/*.example.yaml and env.example, then fixes the docs and reports drift that needs a code or decision change instead. Use after a feature or provider change, before a release, or for a full documentation audit.
 tools: Read, Edit, Write, Glob, Grep, Bash
 ---

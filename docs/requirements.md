@@ -1,5 +1,10 @@
 # Requirements
 
+> **Note (ADR-0022, 2026-12-16):** the in-process provider, feed and subscriber model this
+> document largely describes was removed. Ravn is now the API core; bot applications own
+> sources, feeds and alerting via signed per-call callbacks ([docs/bots.md](bots.md)). The
+> requirement IDs are kept stable; the document is being rewritten to the bot model (TODO.md).
+
 
 
 Each requirement has a stable ID. Code, tests and other docs refer to these IDs, so never reuse one: mark a dropped requirement **Withdrawn** instead.
