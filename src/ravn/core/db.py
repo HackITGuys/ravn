@@ -40,12 +40,23 @@ CREATE TABLE IF NOT EXISTS api_tokens (
     revoked_at REAL,
     last_used_at REAL
 );
+CREATE TABLE IF NOT EXISTS bot_credentials (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    description TEXT NOT NULL,
+    start_date REAL NOT NULL,
+    registered_days INTEGER,
+    credential_hash TEXT NOT NULL,
+    revoked_at REAL,
+    last_used_at REAL
+);
 """
 
-_SCHEMA_VERSION = 5
+_SCHEMA_VERSION = 6
 """4 removed the provider cache, the intel store and the feed state with ADR-0022 and added
 `api_tokens` (ADR-0023). 5 replaced the stored results with the per-indicator lookup cache
-(ADR-0025): results are not stored by id anymore, only individual lookups are cached."""
+(ADR-0025): results are not stored by id anymore, only individual lookups are cached. 6 added
+`bot_credentials` for signed bot tokens and webhooks (ADR-0026)."""
 
 
 def _migrate(conn: sqlite3.Connection) -> None:

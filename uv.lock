@@ -853,6 +853,7 @@ name = "ravn"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "cryptography" },
     { name = "fastapi" },
     { name = "httpx" },
     { name = "mcp" },
@@ -877,6 +878,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = ">=44" },
     { name = "fastapi", specifier = ">=0.165.2" },
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "mcp", specifier = ">=2.3" },

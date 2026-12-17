@@ -1,10 +1,10 @@
 # Commands and endpoints
 
-The API surface of Ravn (ADR-0007, amended by ADR-0022 and ADR-0025). Everything under `/v1` and
-`/mcp` needs a bearer token (ADR-0006, ADR-0023); the token endpoints need the admin secret.
-Bots are fire-and-forget clients: they ask over REST and receive the answer on a signed
-`callback_url` (docs/bots.md). Signed bot tokens and unique webhook URLs are planned in
-[PLAN-TOKENIZATION.md](../PLAN-TOKENIZATION.md).
+The API surface of Ravn (ADR-0007, amended by ADR-0022, ADR-0025 and ADR-0026). Everything under
+`/v1` and `/mcp` needs a bearer token (ADR-0006, ADR-0023); the token endpoints need the admin
+secret. Bots are fire-and-forget clients: they ask over REST and receive the answer on a signed
+`callback_url` (docs/bots.md), authenticated with a signed bot token or a unique webhook URL
+(ADR-0026).
 
 ## Lookup functions
 
@@ -102,6 +102,35 @@ The endpoints need `Authorization: Bearer <RAVN_ADMIN_SECRET>` and fail closed w
 | `DELETE /v1/tokens/{access_key}` | Revoke; `204`, idempotent, `404` for an unknown key |
 
 The returned `token` is a bearer token for every `/v1` and `/mcp` call.
+
+## Signed bot credentials (ADR-0026, PLAN-TOKENIZATION.md)
+
+Issued centrally by the owner with `Authorization: Bearer <RAVN_ADMIN_SECRET>`; fail closed when
+it is unset. Each credential has a lifetime of `days` (1–365) or forever (`days: null`); the
+claims (start date + registered days) travel inside the credential, signed with the central
+ML-DSA-65 post-quantum private key on issuance and verified with the public key on every request.
+
+| Endpoint | What it does |
+|---|---|
+| `POST /v1/bot/tokens` `{"description": "…", "days": 30}` | `201` with `access_key`, the signed `token` (`ravn_bt_…`, shown once), `start_date`, `expires_at` (`null` = forever). `days: 0` is a `422` |
+| `POST /v1/bot/webhooks` `{"description": "…", "days": null}` | `201` with `webhook_id` and the unique capability `url` `/bot/hook/<id>.<sig>` (shown once) |
+| `GET /v1/bot/credentials` | Every bot credential: id, kind, description, start/expiry/revoked/last-used — never a token or URL |
+| `DELETE /v1/bot/credentials/{id}` | Revoke; `204`, idempotent, `404` for an unknown id |
+| `GET /v1/bot/jwks` | Open: the central public key in JWKS form, for bots/proxies that verify themselves |
+
+A signed bot token also works on `/v1` and `/mcp`; the bootstrap `RAVN_API_TOKEN` and the
+`ravn_tok_…` tokens keep working.
+
+## The `/bot/*` query surface (ADR-0025, ADR-0026)
+
+Same engine, lookup cache and fire-and-forget callback semantics as `/v1`, authenticated with a
+signed bot token (`BotAuth`) — except the webhook URL, which is its own credential:
+
+- `GET /bot/lookups` — the bot-callable lookup functions.
+- `POST /bot/lookup/{function}` `{"value": "8.8.8.8", "callback_url": …}` — one question, answered synchronously (repeat values come from the lookup cache with the same result id).
+- `POST /bot/ip` `/bot/domain` `/bot/url` `/bot/hash` `/bot/vulnerability` — per-type shortcuts mapping to the function of the same name (`404` for anything else).
+- `POST /bot/tasks` — the bulk entry point: `202` straight away, then signed piece-by-piece deliveries plus the whole task document on the `callback_url`.
+- `POST /bot/hook/<id>.<sig>` `{"lookup": "ip", "value": "8.8.8.8", "callback_url": …}` — webhook-authenticated single question; `401` on a bad signature, expired or revoked URL.
 
 ## MCP
 

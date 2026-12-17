@@ -29,6 +29,8 @@ Each significant decision gets a short record covering its context, the decision
 | [0023](0023-api-token-management.md) | API token management: a managed admin secret generates and revokes bearer tokens | Accepted |
 | [0024](0024-drop-tlp.md) | Drop TLP: Ravn fetches and returns lookups; labels live with the bots | Accepted |
 | [0025](0025-fire-and-forget-bots-lookup-cache.md) | Fire-and-forget bots: per-indicator lookup cache, per-function serialization, piece-by-piece callbacks; stored results removed; MCP stays on Streamable HTTP | Accepted |
+| [0026](0026-signed-bot-credentials.md) | Signed bot credentials: bearer tokens and unique webhook URLs issued with the admin secret, 1–365 days or forever | Accepted, amended by 0027 (ML-DSA-65 keys instead of Ed25519) |
+| [0027](0027-pq-signing-keys-mldsa.md) | Post-quantum signing keys: ML-DSA-65 (FIPS 204); ML-KEM/Kyber is a KEM, not a signature scheme | Accepted |
 
 Template for new ADRs:
 

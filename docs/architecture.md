@@ -62,6 +62,9 @@ src/ravn/
     events.py            the task event log: Redis (ADR-0015) or SQLite fallback
     callbacks.py         callback registration, shared-secret derivation, signed delivery
     tokens.py            the api_tokens store: create/list/revoke/validate (ADR-0023)
+    keys.py              the central ML-DSA-65 post-quantum pair for bot credentials (ADR-0026/0027)
+    botauth.py           signed bot tokens + webhook URLs: issue/verify (ADR-0026)
+    botcreds.py          the bot_credentials registry: create/list/revoke/check (ADR-0026)
     db.py                the single SQLite database
     stores.py            the lookup cache (one entry per function + indicator, ADR-0025)
 lookups/*.yaml           the lookup functions (declarative)
@@ -79,6 +82,7 @@ tests/                   no network; respx for the callback deliveries
 | `Job` | One asynchronous task: UUIDv4, state, targets, event log, optional `callback_url` + `callback_secret_hash` |
 | `TaskEvent` | One step of a task, in its event log |
 | `api_tokens` row | One API token: `access_key`, SHA-256 of the token, description, created/revoked/last-used |
+| `bot_credentials` row | One signed bot credential (token or webhook): id, kind, description, start_date, registered_days (NULL = forever), SHA-256 of the credential, revoked/last-used (ADR-0026) |
 | `lookup_cache` row | One cached lookup answer: key `"<function>\|<ioc type>\|<value>"`, created_at, payload (ADR-0025) |
 
 Naming rule (ADR-0009, amended by 0022): a **lookup function** is one question
@@ -138,20 +142,24 @@ document, signed.
 
 ## 7. Access
 
-The bearer token is the only gate (ADR-0006): anyone with a valid token can run every function
-and start every task. Valid tokens are the bootstrap
-`RAVN_API_TOKEN` (if set) and every non-revoked token in the `api_tokens` table; revocation is
-immediate because every request re-checks the store (ADR-0023, docs/api-tokens.md). The
-`/v1/tokens` management endpoints need the managed admin secret `RAVN_ADMIN_SECRET` and fail closed
-when it is unset. The token is compared in constant time; secrets are redacted from logs.
-Signed bot tokens and unique webhook URLs (admin-secret issued, 0–365 days or forever, central
-private/public key pair) are planned in [PLAN-TOKENIZATION.md](../PLAN-TOKENIZATION.md).
+The bearer token is the only gate (ADR-0006): anyone with a valid credential can run every
+function and start every task. Valid credentials are the bootstrap
+`RAVN_API_TOKEN` (if set), every non-revoked token in the `api_tokens` table (revocation is
+immediate because every request re-checks the store; ADR-0023, docs/api-tokens.md), and every
+signed bot token (`ravn_bt_…`, verified against the central ML-DSA-65 public key and the
+`bot_credentials` registry; ADR-0026). The `/v1/tokens` and `/v1/bot/*` management endpoints need
+the managed admin secret `RAVN_ADMIN_SECRET` and fail closed when it is unset; the public key is
+open at `GET /v1/bot/jwks`. Tokens are compared in constant time; secrets are redacted from
+logs. Bots may instead use a unique webhook URL `/bot/hook/<id>.<sig>` as their credential
+(ADR-0026, [PLAN-TOKENIZATION.md](../PLAN-TOKENIZATION.md)).
 
 ## 8. Storage
 
 One SQLite database at `RAVN_DATA_DIR/ravn.sqlite3` (WAL): `lookup_cache` (one cached answer
 per function + indicator, ADR-0025), `tasks`,
-`task_events` (the event-log fallback, ADR-0015) and `api_tokens`. The task event log lives
+`task_events` (the event-log fallback, ADR-0015), `api_tokens` and `bot_credentials` (ADR-0026).
+The generated bot signing key (when `RAVN_BOT_SIGNING_KEY` is unset) is persisted at
+`RAVN_DATA_DIR/bot_signing_key.pem` (0600). The task event log lives
 in Redis when `RAVN_REDIS_URL` is set (one list per task under
 `<RAVN_REDIS_KEY_PREFIX>:events:<task id>`, expiring with the retention), else in
 `task_events`. Cached lookups, tasks and events are purged after `RAVN_RESULT_RETENTION`

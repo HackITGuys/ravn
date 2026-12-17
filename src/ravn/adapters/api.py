@@ -11,6 +11,14 @@ every call that wants the answer delivered registers a `callback_url`; Ravn conv
 registration into a shared secret (returned once) and POSTs the signed result when done —
 for a task piece by piece per finished target and finally the whole task document (ADR-0022).
 Individual lookups are cached per indicator; results are not stored by id anymore.
+
+Bots additionally have a signed-credential surface (ADR-0026, PLAN-TOKENIZATION.md): the
+owner issues bot bearer tokens (`ravn_bt_…`) and unique webhook URLs from
+`POST /v1/bot/tokens` / `POST /v1/bot/webhooks` with the admin secret, each with a lifetime of
+1-365 days or forever, signed with the central ML-DSA-65 (post-quantum) key (public half at the open
+`GET /v1/bot/jwks`). Bots query through `/bot/lookup/{function}`, the per-type shortcuts
+`/bot/ip` `/bot/domain` `/bot/url` `/bot/hash` `/bot/vulnerability`, `/bot/tasks`, or a webhook
+capability URL `/bot/hook/<id>.<sig>`; signed bot tokens also work on `/v1` and `/mcp`.
 """
 
 # No `from __future__ import annotations` here: FastAPI must resolve the closure-local
@@ -18,6 +26,7 @@ Individual lookups are cached per indicator; results are not stored by id anymor
 
 import asyncio
 import hmac
+import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -31,16 +40,29 @@ from starlette.routing import Route
 
 from ravn import __version__
 from ravn.adapters.mcp import MCP_PATH, build_mcp, create_endpoint
+from ravn.core.botauth import (
+    CredentialError,
+    issue_token,
+    validate_days,
+    verify_token,
+    verify_webhook,
+    webhook_url,
+)
+from ravn.core.botcreds import BotCredentialStore
 from ravn.core.callbacks import CallbackError
 from ravn.core.engine import LookupRefusedError
 from ravn.core.events import TaskEvent
 from ravn.core.ioc import IoCError
 from ravn.core.jobs import Job, JobKind, JobState
+from ravn.core.keys import ALGORITHM
 from ravn.core.lookups import LookupDef
 from ravn.core.models import Request as RavnRequest
 from ravn.core.output import LookupResponse, response_of
+from ravn.logging import get_logger
 from ravn.metrics import REGISTRY
 from ravn.services import Services, health_report
+
+log = get_logger(__name__)
 
 _bearer = HTTPBearer(auto_error=False)
 
@@ -91,6 +113,61 @@ class TokenInfoOut(BaseModel):
     last_used_at: datetime | None
 
 
+class BotTokenCreate(BaseModel):
+    description: str = Field(min_length=1, max_length=200)
+    """What this bot token is for. Shown in GET /v1/bot/credentials and in the logs."""
+
+    days: int | None = Field(default=None, ge=1, le=365)
+    """Lifetime in days, 1-365; null (or omitted) means forever. 0 is rejected."""
+
+
+class BotTokenCreated(BaseModel):
+    access_key: str
+    token: str
+    """The signed bearer credential (`ravn_bt_…`). Returned exactly once; only its SHA-256 is
+    stored (ADR-0026)."""
+
+    description: str
+    start_date: datetime
+    expires_at: datetime | None
+    """Null when the token never expires."""
+
+
+class BotWebhookCreate(BaseModel):
+    description: str = Field(min_length=1, max_length=200)
+    days: int | None = Field(default=None, ge=1, le=365)
+    """Lifetime in days, 1-365; null (or omitted) means forever. 0 is rejected."""
+
+
+class BotWebhookCreated(BaseModel):
+    webhook_id: str
+    url: str
+    """The unique capability URL `/bot/hook/<id>.<sig>` — returned exactly once; only the
+    SHA-256 of its signature is stored (ADR-0026)."""
+
+    description: str
+    start_date: datetime
+    expires_at: datetime | None
+
+
+class BotCredentialOut(BaseModel):
+    id: str
+    kind: str
+    description: str
+    start_date: datetime
+    expires_at: datetime | None
+    revoked_at: datetime | None
+    last_used_at: datetime | None
+
+
+class HookInput(BaseModel):
+    lookup: str = Field(min_length=1, max_length=32)
+    """The lookup function that answers, e.g. ``ip``."""
+
+    value: str = Field(min_length=1, max_length=2048)
+    callback_url: str | None = Field(default=None, max_length=2048)
+
+
 class JobSummary(BaseModel):
     id: str
     kind: JobKind
@@ -125,9 +202,13 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
     mcp_server = build_mcp(services)
 
     async def _verify_bearer(token: str) -> bool:
+        """Bootstrap token, an ADR-0023 token, or a signed bot token (ADR-0026)."""
         if bootstrap is not None and hmac.compare_digest(bootstrap, token):
             return True
-        return await services.tokens.is_valid(token)
+        if await services.tokens.is_valid(token):
+            return True
+        claims = verify_token(services.bot_keys, token)
+        return claims is not None and await services.bot_credentials.is_active(claims.sub)
 
     mcp_endpoint = create_endpoint(mcp_server, _verify_bearer)
 
@@ -171,6 +252,30 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
 
     Auth = Depends(authenticated)
     AdminAuth = Depends(admin_authenticated)
+
+    async def bot_authenticated(
+        credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
+    ) -> None:
+        """The `/bot/*` surface needs a signed bot token: valid signature, unexpired, and the
+        credential not revoked (ADR-0026)."""
+        given = credentials.credentials if credentials else ""
+        claims = verify_token(services.bot_keys, given)
+        if claims is None:
+            log.notice("bot token rejected: bad signature or expired")
+            raise HTTPException(
+                status.HTTP_401_UNAUTHORIZED,
+                "invalid or missing bot token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if not await services.bot_credentials.is_active(claims.sub):
+            log.notice("bot token rejected: unknown or revoked", extra={"access_key": claims.sub})
+            raise HTTPException(
+                status.HTTP_401_UNAUTHORIZED,
+                "invalid or missing bot token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    BotAuth = Depends(bot_authenticated)
 
     def build_request(function: str) -> RavnRequest:
         return RavnRequest(lookup=function)
@@ -268,12 +373,8 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
             accepts=[a.value for a in definition.accepts],
         )
 
-    @app.post("/v1/lookup/{function}", dependencies=[Auth])
-    async def run_lookup(function: str, body: LookupInput) -> LookupResponse:
-        """Answer one question about one indicator, synchronously.
-
-        When `callback_url` is set, the same answer is also POSTed there, signed with the
-        returned `callback_secret` (ADR-0022)."""
+    async def run_lookup_answer(function: str, body: LookupInput) -> LookupResponse:
+        """Run one lookup function and build its answer; shared by `/v1/lookup/*` and `/bot/*`."""
         definition = definition_or_404(function)
         request = build_request(definition.name)
         try:
@@ -288,6 +389,14 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
         if body.callback_url is not None and secret is not None:
             deliver_later(body.callback_url, secret, response.model_dump(mode="json"))
         return response
+
+    @app.post("/v1/lookup/{function}", dependencies=[Auth])
+    async def run_lookup(function: str, body: LookupInput) -> LookupResponse:
+        """Answer one question about one indicator, synchronously.
+
+        When `callback_url` is set, the same answer is also POSTed there, signed with the
+        returned `callback_secret` (ADR-0022)."""
+        return await run_lookup_answer(function, body)
 
     # --- asynchronous tasks
 
@@ -385,6 +494,179 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
         if not await services.tokens.revoke(access_key):
             raise HTTPException(status.HTTP_404_NOT_FOUND, "no such access key")
         return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    # --- signed bot credentials (ADR-0026, PLAN-TOKENIZATION.md)
+
+    @app.get("/v1/bot/jwks")
+    async def jwks() -> dict[str, Any]:
+        """Open: the central post-quantum public key (ML-DSA-65, FIPS 204) in JWKS form, so
+        bots and proxies can verify tokens. `kty` is the non-standard `PQ` because JWK has no
+        ML-DSA registration yet; `x` is the base64url raw public key (ADR-0027)."""
+        return {
+            "keys": [
+                {
+                    "kty": "PQ",
+                    "alg": ALGORITHM,
+                    "use": "sig",
+                    "kid": services.bot_keys.kid,
+                    "x": services.bot_keys.public_jwk_x,
+                }
+            ]
+        }
+
+    @app.post("/v1/bot/tokens", dependencies=[AdminAuth], status_code=status.HTTP_201_CREATED)
+    async def create_bot_token(body: BotTokenCreate) -> BotTokenCreated:
+        """Issue a signed bot bearer token (admin secret). The token is returned once; its
+        claims (start date + days, or forever) travel inside it, signed with the central key."""
+        try:
+            days = validate_days(body.days)
+        except CredentialError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+        start = time.time()
+        access_key = BotCredentialStore.new_id("token")
+        token = issue_token(
+            services.bot_keys, sub=access_key, description=body.description, days=days, now=start
+        )
+        cred = await services.bot_credentials.create(
+            kind="token",
+            description=body.description,
+            days=days,
+            credential=token,
+            cred_id=access_key,
+            start_date=start,
+        )
+        return BotTokenCreated(
+            access_key=access_key,
+            token=token,
+            description=cred.description,
+            start_date=datetime.fromtimestamp(cred.start_date, tz=UTC),
+            expires_at=None
+            if cred.expires_at is None
+            else datetime.fromtimestamp(cred.expires_at, tz=UTC),
+        )
+
+    @app.post("/v1/bot/webhooks", dependencies=[AdminAuth], status_code=status.HTTP_201_CREATED)
+    async def create_bot_webhook(body: BotWebhookCreate) -> BotWebhookCreated:
+        """Issue a unique webhook capability URL (admin secret). The URL is returned once and
+        is itself the credential: `/bot/hook/<id>.<sig>`, signature + embedded expiry."""
+        try:
+            days = validate_days(body.days)
+        except CredentialError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+        start = time.time()
+        webhook_id = BotCredentialStore.new_id("webhook")
+        expires_at = None if days is None else start + days * 86400
+        url = webhook_url(services.bot_keys, webhook_id, expires_at)
+        sig = url.rsplit(".", 1)[1]
+        cred = await services.bot_credentials.create(
+            kind="webhook",
+            description=body.description,
+            days=days,
+            credential=sig,
+            cred_id=webhook_id,
+            start_date=start,
+        )
+        return BotWebhookCreated(
+            webhook_id=webhook_id,
+            url=url,
+            description=cred.description,
+            start_date=datetime.fromtimestamp(cred.start_date, tz=UTC),
+            expires_at=None
+            if cred.expires_at is None
+            else datetime.fromtimestamp(cred.expires_at, tz=UTC),
+        )
+
+    @app.get("/v1/bot/credentials", dependencies=[AdminAuth])
+    async def list_bot_credentials() -> list[BotCredentialOut]:
+        """Every bot credential with kind, description and timestamps — never a token or URL."""
+        return [
+            BotCredentialOut(
+                id=c.id,
+                kind=c.kind,
+                description=c.description,
+                start_date=datetime.fromtimestamp(c.start_date, tz=UTC),
+                expires_at=None
+                if c.expires_at is None
+                else datetime.fromtimestamp(c.expires_at, tz=UTC),
+                revoked_at=None
+                if c.revoked_at is None
+                else datetime.fromtimestamp(c.revoked_at, tz=UTC),
+                last_used_at=None
+                if c.last_used_at is None
+                else datetime.fromtimestamp(c.last_used_at, tz=UTC),
+            )
+            for c in await services.bot_credentials.list()
+        ]
+
+    @app.delete(
+        "/v1/bot/credentials/{cred_id}",
+        dependencies=[AdminAuth],
+        status_code=status.HTTP_204_NO_CONTENT,
+    )
+    async def revoke_bot_credential(cred_id: str) -> Response:
+        """Revoke a bot token or webhook. Idempotent; unknown ids are a 404."""
+        if not await services.bot_credentials.revoke(cred_id):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "no such credential")
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    # --- the bot query surface (ADR-0026): same engine, cache and fire-and-forget semantics
+
+    @app.get("/bot/lookups", dependencies=[BotAuth])
+    async def bot_list_functions() -> list[FunctionInfo]:
+        return [
+            FunctionInfo(
+                name=definition.name,
+                description=definition.description,
+                accepts=[a.value for a in definition.accepts],
+            )
+            for definition in services.lookups
+        ]
+
+    @app.post("/bot/lookup/{function}", dependencies=[BotAuth])
+    async def bot_lookup(function: str, body: LookupInput) -> LookupResponse:
+        """One question about one indicator for a bot, answered synchronously (ADR-0025/0026)."""
+        return await run_lookup_answer(function, body)
+
+    @app.post("/bot/tasks", dependencies=[BotAuth], status_code=status.HTTP_202_ACCEPTED)
+    async def bot_start_task(body: TaskInput) -> TaskAccepted:
+        """The bulk fire-and-forget entry point for bots: 202 straight away, signed pieces
+        plus the whole task document on the callback URL (ADR-0025)."""
+        job, secret = services.runner.create_task(body.text, body.callback_url)
+        return TaskAccepted(**job.model_dump(), callback_secret=secret)
+
+    @app.post("/bot/hook/{credential}")
+    async def bot_hook(credential: str, body: HookInput) -> LookupResponse:
+        """A webhook capability URL answers one question: the URL itself is the credential —
+        `/bot/hook/<wh_id>.<sig>` — verified against the central public key, its embedded
+        expiry and the revocation registry (ADR-0026). No bearer header needed."""
+        wh_id, dot, sig = credential.partition(".")
+        if not dot:
+            raise HTTPException(
+                status.HTTP_401_UNAUTHORIZED,
+                "invalid webhook",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        cred = await services.bot_credentials.get(wh_id)
+        if cred is None or cred.kind != "webhook":
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid webhook")
+        if not verify_webhook(services.bot_keys, wh_id, sig, cred.expires_at):
+            log.notice("bot webhook rejected: bad signature or expired", extra={"id": wh_id})
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid webhook")
+        if not await services.bot_credentials.is_active(wh_id):
+            log.notice("bot webhook rejected: revoked", extra={"id": wh_id})
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid webhook")
+        log.notice("bot webhook used", extra={"id": wh_id})
+        return await run_lookup_answer(
+            body.lookup, LookupInput(value=body.value, callback_url=body.callback_url)
+        )
+
+    @app.post("/bot/{shortcut}", dependencies=[BotAuth])
+    async def bot_lookup_shortcut(shortcut: str, body: LookupInput) -> LookupResponse:
+        """Per-type shortcuts: `/bot/ip`, `/bot/domain`, `/bot/url`, `/bot/hash`,
+        `/bot/vulnerability` — each maps to the lookup function of the same name."""
+        if services.lookups.get(shortcut) is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "no such lookup function")
+        return await run_lookup_answer(shortcut, body)
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next: Any) -> Response:

@@ -6,18 +6,38 @@ all of that outside this repo**: they ask Ravn over the REST API (TCP, never Web
 receive the answers on a signed callback URL. This document is the contract between Ravn and
 a bot. Decision records: [ADR-0022](adr/0022-remove-providers-feeds-subscribers.md),
 [ADR-0025](adr/0025-fire-and-forget-bots-lookup-cache.md). Signed bot tokens and unique webhook
-URLs are planned in [PLAN-TOKENIZATION.md](../PLAN-TOKENIZATION.md).
+URLs are implemented — see [ADR-0026](adr/0026-signed-bot-credentials.md) and
+[PLAN-TOKENIZATION.md](../PLAN-TOKENIZATION.md).
 
 ## 1. Authentication
 
-Get a bearer token from the operator (created with the admin secret on `POST /v1/tokens`,
-see [api-tokens.md](api-tokens.md)) and send it on every call:
+The operator issues your bot one of two signed credentials with the admin secret
+(`RAVN_ADMIN_SECRET`, ADR-0026, [PLAN-TOKENIZATION.md](../PLAN-TOKENIZATION.md)):
 
-```
-Authorization: Bearer ravn_tok_…
-```
+- a **bearer token** (`ravn_bt_…`, created on `POST /v1/bot/tokens`) sent on every call:
 
-A valid token can do everything (ADR-0006): run every lookup, start every task.
+  ```
+  Authorization: Bearer ravn_bt_…
+  ```
+
+- or a **unique webhook URL** (`/bot/hook/<id>.<sig>`, created on `POST /v1/bot/webhooks`) that
+  you POST questions to directly — the URL itself is the credential, no header needed.
+
+Both carry a lifetime of 1–365 days or forever (`days: null`), are signed with the central
+ML-DSA-65 post-quantum private key on issuance and verified with the public key (open at `GET /v1/bot/jwks`)
+on every request, and are revocable by the operator at any time. Plain ADR-0023 tokens
+(`ravn_tok_…`, from `POST /v1/tokens`) and the bootstrap `RAVN_API_TOKEN` also keep working.
+
+A valid credential can do everything (ADR-0006): run every lookup, start every task.
+
+### Where a bot asks
+
+| Surface | Endpoints |
+|---|---|
+| Bot query surface | `GET /bot/lookups`, `POST /bot/lookup/{function}`, shortcuts `POST /bot/ip` `/bot/domain` `/bot/url` `/bot/hash` `/bot/vulnerability`, `POST /bot/tasks`, `POST /bot/hook/<id>.<sig>` |
+| General API (any token) | `POST /v1/lookup/{function}`, `POST /v1/tasks`, … |
+
+The `/bot/*` surface runs the same engine, lookup cache and fire-and-forget semantics as `/v1`.
 
 ## 2. Asking a question: one function, or a whole block
 

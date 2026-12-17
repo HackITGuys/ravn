@@ -134,7 +134,9 @@ are ignored, so an older deployment that still sets a removed variable starts no
 
 | `RAVN_API_TOKEN` | — | Bootstrap bearer token for the API and `/mcp` (secret). Unset: only tokens from `/v1/tokens` authenticate |
 
-| `RAVN_ADMIN_SECRET` | — | Managed administrator secret: the bearer credential on `POST/GET/DELETE /v1/tokens`, which generate and revoke API tokens (docs/api-tokens.md). Unset: those endpoints refuse every call |
+| `RAVN_ADMIN_SECRET` | — | Managed administrator secret: the bearer credential on `POST/GET/DELETE /v1/tokens` and the `/v1/bot/*` issuance endpoints, which generate and revoke API tokens and signed bot credentials (docs/api-tokens.md, ADR-0026). Unset: those endpoints refuse every call |
+
+| `RAVN_BOT_SIGNING_KEY` | — | Managed ML-DSA-65 (post-quantum, FIPS 204) private key (PEM) that signs bot tokens and webhooks (ADR-0026). Unset: a key is generated once and persisted under `RAVN_DATA_DIR/bot_signing_key.pem` (0600) with a warning; the public half is served at `GET /v1/bot/jwks` |
 
 | `RAVN_CALLBACK_MASTER_SECRET` | — | Managed master secret every per-call callback shared secret is derived from (ADR-0022). Unset: calls with a `callback_url` are refused with 422 |
 

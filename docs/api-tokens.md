@@ -50,13 +50,21 @@ deployments do not break; it cannot manage tokens. Set `RAVN_ADMIN_SECRET` befor
    access key and description. A periodic audit-log endpoint (who used which key when) is on
    TODO.md.
 
+## Signed bot credentials
+
+Bots get their own credential kind, implemented per
+[PLAN-TOKENIZATION.md](../PLAN-TOKENIZATION.md) and recorded in
+[ADR-0026](adr/0026-signed-bot-credentials.md): `ravn_bt_…` tokens and unique
+`/bot/hook/<id>.<sig>` webhook URLs, issued on `POST /v1/bot/tokens` / `POST /v1/bot/webhooks`
+with the admin secret, with a lifetime of 1–365 days or forever (`days: null`), signed with
+the central ML-DSA-65 post-quantum key (`RAVN_BOT_SIGNING_KEY`, public half at `GET /v1/bot/jwks`), verified
+on every request and revocable via `DELETE /v1/bot/credentials/{id}`. They authenticate the
+`/bot/*` surface and also `/v1` and `/mcp`.
+
 ## Deliberately not in v1
 
-- Token expiry and signed bot tokens / unique webhooks — planned step by step in
-  [PLAN-TOKENIZATION.md](../PLAN-TOKENIZATION.md): credentials issued with the admin secret,
-  a 0–365 day or forever time limit carried in the token (start date + registered days), signed
-  with a central Ed25519 private key on issuance and verified with the public key on every
-  request, plus a `/bot/*` query surface. Recorded as its own ADR when implemented.
+- Expiry for the opaque `ravn_tok_…` tokens above (bot credentials have it, ADR-0026); add an
+  `expires_at` column checked where `revoked_at` is checked if a need appears.
 - Scopes / per-token permissions — ADR-0006 says open access; changing that needs its own ADR.
 - Rate limiting on `POST /v1/tokens` — deliberately not implemented (ADR-0025); the admin
   secret is the limit.

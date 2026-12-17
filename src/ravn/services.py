@@ -12,11 +12,13 @@ from redis.asyncio import Redis
 
 from ravn import USER_AGENT, __version__
 from ravn.config import Settings
+from ravn.core.botcreds import BotCredentialStore
 from ravn.core.callbacks import CallbackDelivery
 from ravn.core.db import Database
 from ravn.core.engine import Engine
 from ravn.core.events import EventLog
 from ravn.core.jobs import TaskRunner, TaskStore
+from ravn.core.keys import SigningKeys, load_or_generate
 from ravn.core.lookups import LookupSet, load_lookups, validate_lookups
 from ravn.core.stores import LookupCache
 from ravn.core.tokens import TokenStore
@@ -39,6 +41,11 @@ class Services:
 
     redis_client: Redis | None
     tokens: TokenStore
+    bot_keys: SigningKeys
+    """The central ML-DSA-65 post-quantum pair that signs bot tokens/webhooks and verifies
+    them (ADR-0026, amended by ADR-0027)."""
+
+    bot_credentials: BotCredentialStore
     lookups: LookupSet
     cache: LookupCache
     """The per-indicator lookup cache (ADR-0025). Results are not stored by id anymore."""
@@ -98,6 +105,12 @@ def build_services(
             retention=settings.result_retention,
         )
     tokens = TokenStore(db)
+    bot_keys = load_or_generate(
+        settings.data_dir,
+        settings.bot_signing_key.get_secret_value() if settings.bot_signing_key else None,
+    )
+    REDACTOR.add(bot_keys.private_pem())
+    bot_credentials = BotCredentialStore(db)
     cache = LookupCache(db, settings.result_retention)
     tasks = TaskStore(db, event_log, settings.result_retention, settings.result_retention)
     callbacks = CallbackDelivery(
@@ -116,6 +129,8 @@ def build_services(
         event_log=event_log,
         redis_client=client,
         tokens=tokens,
+        bot_keys=bot_keys,
+        bot_credentials=bot_credentials,
         lookups=functions,
         cache=cache,
         tasks=tasks,

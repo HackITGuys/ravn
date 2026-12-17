@@ -47,6 +47,11 @@ def _check(settings: Settings) -> None:
         )
     if settings.admin_secret is None:
         print("warning: RAVN_ADMIN_SECRET is not set; the /v1/tokens endpoints refuse every call")
+    if settings.bot_signing_key is None:
+        print(
+            "warning: RAVN_BOT_SIGNING_KEY is not set; a new ML-DSA-65 pair will be generated and"
+            " persisted under RAVN_DATA_DIR on start (bot tokens/webhooks, ADR-0026)"
+        )
     if settings.callback_master_secret is None:
         print(
             "warning: RAVN_CALLBACK_MASTER_SECRET is not set; calls that register a"

@@ -60,9 +60,11 @@ applications own those ([docs/bots.md](docs/bots.md)). What the core does:
 - [ ] Enrichment bot(s) for the sources that left with ADR-0022 (the list is in the superseded
   `docs/providers.md` history / git log): AbuseIPDB, ipinfo, Shodan, abuse.ch, OTX, MISP,
   urlscan.io, VirusTotal, urlquery.net, NVD/VulnCheck/EPSS/KEV, c99
-- [ ] Signed bot access — bearer tokens and unique webhooks issued with `RAVN_ADMIN_SECRET`,
-  0–365 days or forever, signed with a central private key and verified with the public key,
-  plus a `/bot/*` query surface: step-by-step plan in [PLAN-TOKENIZATION.md](PLAN-TOKENIZATION.md)
+- [X] Signed bot access: `ravn_bt_…` bearer tokens and unique `/bot/hook/<id>.<sig>` webhook
+  URLs issued with `RAVN_ADMIN_SECRET` on `/v1/bot/tokens` + `/v1/bot/webhooks`, lifetime 1–365
+  days or forever, signed with the central ML-DSA-65 post-quantum key (`RAVN_BOT_SIGNING_KEY`, public half at
+  `GET /v1/bot/jwks`) and verified on every request; `/bot/*` query surface included —
+  [PLAN-TOKENIZATION.md](PLAN-TOKENIZATION.md), ADR-0026
 
 ## API core
 

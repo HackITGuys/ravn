@@ -59,6 +59,11 @@ class Settings(BaseSettings):
     """Managed administrator secret: the bearer credential on the /v1/tokens endpoints that
     generate and revoke API tokens (ADR-0023). Unset: the token endpoints refuse every call."""
 
+    bot_signing_key: SecretStr | None = None
+    """Managed ML-DSA-65 (post-quantum, FIPS 204) private key (PEM) that signs bot tokens and
+    webhooks on issuance (ADR-0026/0027, PLAN-TOKENIZATION.md). Unset: a key is generated once
+    and persisted under RAVN_DATA_DIR/bot_signing_key.pem."""
+
     callback_master_secret: SecretStr | None = None
     """Managed secret every per-call callback shared secret is derived from with HMAC
     (ADR-0022). Unset: calls that register a callback_url are refused."""
