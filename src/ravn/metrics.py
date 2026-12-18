@@ -37,6 +37,12 @@ CALLBACK_DELIVERIES = Counter(
     ["outcome"],
     registry=REGISTRY,
 )
+PROVIDER_RUNS = Counter(
+    "ravn_provider_runs_total",
+    "Provider queries, by provider and status",
+    ["provider", "status"],
+    registry=REGISTRY,
+)
 REFUSALS = Counter(
     "ravn_refusals_total", "Requests refused, by reason", ["reason"], registry=REGISTRY
 )

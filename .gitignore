@@ -227,3 +227,6 @@ ravn.env
 *.jsonl
 # The translation template is source, not a build artefact (the stock rule above ignores *.pot)
 !src/ravn/i18n/locales/messages.pot
+
+# Ravn deployment secrets (never commit)
+deploy/kustomize/base/ravn-secrets.env

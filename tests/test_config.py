@@ -62,3 +62,21 @@ def test_duration_parsing(
 ) -> None:
     monkeypatch.setenv("RAVN_RESULT_RETENTION", "6h")
     assert settings_factory().result_retention == timedelta(hours=6)
+
+
+def test_dotenv_provider_keys_reach_environ(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """read_secret() reads os.environ, so .env RAVN_* values must be mirrored there (setdefault)."""
+    from ravn.config import _export_dotenv
+    from ravn.util import read_secret
+
+    env = tmp_path / ".env"
+    env.write_text("RAVN_PROVIDER_TESTXYZ_API_KEY=from-dotenv\n", encoding="utf-8")
+    monkeypatch.delenv("RAVN_PROVIDER_TESTXYZ_API_KEY", raising=False)
+    _export_dotenv(str(env))
+    assert read_secret("RAVN_PROVIDER_TESTXYZ_API_KEY") == "from-dotenv"
+    # a real environment variable always wins over the .env file
+    monkeypatch.setenv("RAVN_PROVIDER_TESTXYZ_API_KEY", "from-env")
+    _export_dotenv(str(env))
+    assert read_secret("RAVN_PROVIDER_TESTXYZ_API_KEY") == "from-env"

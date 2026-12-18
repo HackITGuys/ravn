@@ -20,6 +20,7 @@ from ravn.core.events import EventLog
 from ravn.core.jobs import TaskRunner, TaskStore
 from ravn.core.keys import SigningKeys, load_or_generate
 from ravn.core.lookups import LookupSet, load_lookups, validate_lookups
+from ravn.core.providers import ProviderClient, ProviderSet, load_providers, validate_providers
 from ravn.core.stores import LookupCache
 from ravn.core.tokens import TokenStore
 from ravn.logging import REDACTOR
@@ -47,6 +48,10 @@ class Services:
 
     bot_credentials: BotCredentialStore
     lookups: LookupSet
+    providers: ProviderSet
+    """The centralised intelligence providers (ADR-0028); their keys stay in env/secrets."""
+
+    provider_client: ProviderClient
     cache: LookupCache
     """The per-indicator lookup cache (ADR-0025). Results are not stored by id anymore."""
 
@@ -83,6 +88,10 @@ def build_services(
     comes from RAVN_DATA_DIR and the client from RAVN_REDIS_URL."""
     REDACTOR.add(*settings.secret_values())
     functions = load_and_validate_lookups(settings)
+    providers = load_providers(settings.provider_dirs())
+    provider_problems = validate_providers(providers)
+    if provider_problems:
+        raise ConfigError("\n".join(provider_problems))
     db = (
         database
         if isinstance(database, Database)
@@ -90,9 +99,14 @@ def build_services(
     )
     http = httpx.AsyncClient(
         timeout=httpx.Timeout(settings.callback_timeout_seconds),
-        follow_redirects=False,  # a redirect could leave the registered callback host
+        follow_redirects=False,  # a redirect could leave the provider host or callback host
         headers={"User-Agent": USER_AGENT},
     )
+    # Provider keys are central custody (ADR-0028): read from env//run/secrets, redacted from
+    # every log line, sent only in the auth header to the provider's own https base_url.
+    provider_client = ProviderClient(http)
+    for definition in providers:
+        REDACTOR.add(provider_client.key_for(definition))
     event_log: EventLog | None = None
     client: Redis | None = None
     if settings.redis_url is not None:
@@ -120,7 +134,7 @@ def build_services(
         else None,
         settings.callback_timeout_seconds,
     )
-    engine = Engine(settings, functions, cache)
+    engine = Engine(settings, functions, cache, providers, provider_client)
     runner = TaskRunner(settings, functions, engine, tasks, callbacks)
     return Services(
         settings=settings,
@@ -132,6 +146,8 @@ def build_services(
         bot_keys=bot_keys,
         bot_credentials=bot_credentials,
         lookups=functions,
+        providers=providers,
+        provider_client=provider_client,
         cache=cache,
         tasks=tasks,
         runner=runner,

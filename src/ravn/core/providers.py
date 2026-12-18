@@ -1,0 +1,360 @@
+"""Centralised intelligence providers (ADR-0028): Ravn holds the service keys and performs
+the queries; bots and MCP clients only authenticate to Ravn.
+
+A provider is one YAML file in `providers/` (plus any `RAVN_PROVIDERS_DIR` override). It
+declares its own `base_url` (https only — Ravn never sends a key anywhere else), the auth
+header the key goes in (`key_env` names the env variable / Docker secret holding the key), the
+IoC types it answers, a `path_template` for the GET request (or `method: POST` with a
+`body_json`/`body_form` template), and how to read a verdict out of the JSON response
+(`verdict_path` + `verdict_map`/`verdict_thresholds`). A provider whose key or base URL is not
+set answers `status: "not_configured"` and is skipped, never an error.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable, Iterator
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import quote, urlencode, urlsplit
+
+import httpx
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from ravn.core.models import IoC, IoCType, ProviderEntry, Verdict
+from ravn.logging import get_logger
+from ravn.util import load_json_limited, read_secret, utcnow
+
+log = get_logger(__name__)
+
+PROVIDER_NAME_PATTERN = r"^[a-z0-9_-]{1,32}$"
+DEFAULT_TIMEOUT_SECONDS = 10.0
+MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+
+
+class ProviderError(ValueError):
+    """The provider file is not acceptable (bad name, non-https base_url, …)."""
+
+
+class ProviderDef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(pattern=PROVIDER_NAME_PATTERN)
+    description: str = Field(min_length=1, max_length=200)
+    base_url: str = Field(default="", max_length=500)
+    """Literal https base. One of base_url / base_url_env."""
+
+    base_url_env: str | None = Field(default=None, pattern=r"^[A-Z0-9_]{1,100}$")
+    """Env var / Docker secret holding the base URL (self-hosted services, e.g. DependencyTrack).
+    Unset: the provider answers `status: "not_configured"`. Still https-only."""
+
+    method: Literal["GET", "POST"] = "GET"
+    accepts: list[IoCType] = Field(min_length=1)
+    auth_header: str | None = Field(default=None, min_length=1, max_length=100)
+    """The header the API key is sent in, e.g. `X-API-Key`. One of the two auth fields."""
+
+    auth_scheme: str | None = Field(default=None, max_length=20)
+    """Optional scheme prefix for the key, e.g. `Bearer`."""
+
+    auth_query_param: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,50}$")
+    """Query parameter the key is sent as instead of a header (e.g. Shodan's `key`)."""
+
+    key_env: str | None = Field(default=None, pattern=r"^[A-Z0-9_]{1,100}$")
+    """Env variable / Docker secret holding the key, e.g. `RAVN_PROVIDER_VIRUSTOTAL_API_KEY`.
+    Unset: a public provider that needs no key (crt.sh, CAA via DoH, Cert Spotter) — it runs
+    unauthenticated. Set but empty: the provider answers `status: "not_configured"`."""
+
+    path_template: str = Field(min_length=1, max_length=500)
+    """GET path appended to base_url; `{ioc_type}` and `{value}` are substituted (quoted)."""
+
+    path_map: dict[str, str | list[str]] = Field(default_factory=dict)
+    """Per-IoC-type path templates (key = IoC type, e.g. `ipv4`) overriding path_template.
+    A value may be a list: the provider then queries each path and merges the answers into one
+    entry (e.g. HIBP breachedaccount + pastedaccount for one email)."""
+
+    body_json: dict[str, str] | None = Field(default=None)
+    """POST body as a JSON object; keys and values are templates ({ioc_type}, {value})."""
+
+    body_form: dict[str, str] | None = Field(default=None)
+    """POST body as urlencoded form fields; keys and values are templates. Exactly one of
+    body_json / body_form is required when method is POST."""
+
+    verdict_path: str = Field(default="", max_length=200)
+    """Dot path into the JSON response whose value maps to a verdict, e.g. `data.verdict`."""
+
+    verdict_map: dict[str, Verdict] = Field(default_factory=dict)
+    """String response value → verdict. Anything unmapped (or a missing path) is `unknown`."""
+
+    verdict_thresholds: dict[Verdict, float] = Field(default_factory=dict)
+    """Numeric thresholds: when the verdict_path value is a number, the most severe verdict whose
+    threshold it reaches applies (e.g. VirusTotal's malicious-engine count)."""
+
+    timeout_seconds: float = Field(default=DEFAULT_TIMEOUT_SECONDS, gt=0, le=60)
+    source: str = Field(default="", exclude=True)
+
+    @model_validator(mode="after")
+    def _auth_and_path_map(self) -> ProviderDef:
+        if self.auth_header and self.auth_query_param:
+            raise ValueError("auth_header and auth_query_param are mutually exclusive")
+        if (self.auth_header or self.auth_query_param) and not self.key_env:
+            raise ValueError("auth_header/auth_query_param need a key_env to carry")
+        if bool(self.base_url) == bool(self.base_url_env):
+            raise ValueError("exactly one of base_url or base_url_env is required")
+        if self.method == "POST" and bool(self.body_json) == bool(self.body_form):
+            raise ValueError("POST needs exactly one of body_json or body_form")
+        if self.method == "GET" and (self.body_json or self.body_form):
+            raise ValueError("body_json/body_form require method POST")
+        valid_types = {t.value for t in IoCType}
+        for ioc_type in self.path_map:
+            if ioc_type not in valid_types:
+                raise ValueError(f"path_map key {ioc_type!r} is not an IoC type")
+        return self
+
+    def base(self) -> str:
+        """The effective base URL; empty when base_url_env is set but the env var is missing."""
+        if self.base_url:
+            return self.base_url
+        return read_secret(self.base_url_env or "") or ""
+
+    def paths_for(self, ioc: IoC) -> list[str]:
+        """The request paths for this indicator: path_map wins over path_template; a list value
+        means several endpoints are queried and merged into one entry."""
+        raw = self.path_map.get(ioc.type.value, self.path_template)
+        return [raw] if isinstance(raw, str) else list(raw)
+
+    def path_for(self, ioc: IoC) -> str:
+        """The first request path for this indicator."""
+        return self.paths_for(ioc)[0]
+
+    def url_for_path(
+        self, path: str, ioc: IoC, key: str | None = None, base: str | None = None
+    ) -> str:
+        rendered = path.format(ioc_type=ioc.type.value, value=quote(ioc.value, safe=""))
+        if not rendered.startswith("/"):
+            rendered = "/" + rendered
+        url = (base if base is not None else self.base()).rstrip("/") + rendered
+        if self.auth_query_param and key is not None:
+            separator = "&" if "?" in url else "?"
+            url = f"{url}{separator}{self.auth_query_param}={quote(key, safe='')}"
+        return url
+
+    def url_for(self, ioc: IoC, key: str | None = None, base: str | None = None) -> str:
+        return self.url_for_path(self.path_for(ioc), ioc, key, base)
+
+    def body_for(self, ioc: IoC) -> tuple[bytes, str] | None:
+        """The POST body and its content type, templated with {ioc_type}/{value}."""
+        fields = self.body_json or self.body_form
+        if fields is None:
+            return None
+        rendered = {
+            key.format(ioc_type=ioc.type.value, value=ioc.value): value.format(
+                ioc_type=ioc.type.value, value=ioc.value
+            )
+            for key, value in fields.items()
+        }
+        if self.body_json:
+            return json.dumps(rendered).encode(), "application/json"
+        return urlencode(rendered).encode(), "application/x-www-form-urlencoded"
+
+
+class ProviderSet:
+    """The loaded providers by name; a later directory overrides one of the same name."""
+
+    def __init__(self, providers: dict[str, ProviderDef]) -> None:
+        self.providers = providers
+
+    def get(self, name: str) -> ProviderDef | None:
+        return self.providers.get(name)
+
+    def for_type(self, ioc_type: IoCType) -> list[ProviderDef]:
+        """Every provider that answers this indicator type, in a stable (name) order."""
+        return sorted(
+            (p for p in self.providers.values() if ioc_type in p.accepts),
+            key=lambda p: p.name,
+        )
+
+    def __iter__(self) -> Iterator[ProviderDef]:
+        return iter(self.providers.values())
+
+    def __len__(self) -> int:
+        return len(self.providers)
+
+
+def load_providers(directories: Iterable[Path]) -> ProviderSet:
+    """Load provider files; a later directory overrides providers of the same name."""
+    loaded: dict[str, ProviderDef] = {}
+    for directory in directories:
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.yaml")):
+            try:
+                data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+                if not isinstance(data, dict):
+                    raise ValueError("the file must be a mapping")
+                definition = ProviderDef.model_validate({**data, "source": path.name})
+            except (yaml.YAMLError, ValueError) as exc:
+                raise ProviderError(f"{path}: {exc}") from exc
+            if definition.base_url and urlsplit(definition.base_url).scheme != "https":
+                raise ProviderError(f"{path}: base_url must be https:// (keys must never leave it)")
+            loaded[definition.name] = definition
+    return ProviderSet(loaded)
+
+
+def validate_providers(providers: ProviderSet) -> list[str]:
+    """Problems with the loaded providers, as readable messages (empty list = all good)."""
+    problems: list[str] = []
+    for definition in providers:
+        if definition.method == "GET":
+            raw_paths = [definition.path_template]
+            for value in definition.path_map.values():
+                raw_paths.extend(value if isinstance(value, list) else [value])
+            for path in raw_paths:
+                if "{value}" not in path:
+                    problems.append(f"{definition.name}: every path must contain {{value}}")
+                    break
+        else:
+            fields = definition.body_json or definition.body_form or {}
+            if not any("{value}" in v for v in fields.values()):
+                problems.append(f"{definition.name}: a POST body field must contain {{value}}")
+    return problems
+
+
+def _verdict_at(data: Any, dot_path: str) -> tuple[bool, Any]:
+    """Follow a dot path into parsed JSON. Returns (found, value)."""
+    current = data
+    for part in dot_path.split("."):
+        if isinstance(current, dict) and part in current:
+            current = current[part]
+        else:
+            return False, None
+    return True, current
+
+
+class ProviderClient:
+    """Runs one provider query over the shared httpx client. The key never leaves the auth
+    header; errors carry status and a caller-readable message, never the key."""
+
+    def __init__(
+        self, http: httpx.AsyncClient, max_response_bytes: int = MAX_RESPONSE_BYTES
+    ) -> None:
+        self._http = http
+        self._max_bytes = max_response_bytes
+
+    def key_for(self, definition: ProviderDef) -> str | None:
+        """The provider's API key from env or /run/secrets; None = not configured (or public)."""
+        if not definition.key_env:
+            return None
+        return read_secret(definition.key_env)
+
+    async def query(self, definition: ProviderDef, key: str | None, ioc: IoC) -> ProviderEntry:
+        if definition.key_env and key is None:
+            return ProviderEntry(
+                provider=definition.name,
+                ioc=ioc,
+                status="not_configured",
+                verdict=Verdict.UNKNOWN,
+                error=f"{definition.key_env} is not set",
+                fetched_at=utcnow(),
+            )
+        headers = {}
+        if definition.auth_header and key is not None:
+            auth_value = f"{definition.auth_scheme} {key}" if definition.auth_scheme else key
+            headers[definition.auth_header] = auth_value
+        base = definition.base()
+        if not base:
+            return ProviderEntry(
+                provider=definition.name,
+                ioc=ioc,
+                status="not_configured",
+                verdict=Verdict.UNKNOWN,
+                error=f"{definition.base_url_env} is not set",
+                fetched_at=utcnow(),
+            )
+        if urlsplit(base).scheme != "https":
+            return self._entry(definition, ioc, "error", "base_url must be https://")
+        body = definition.body_for(ioc) if definition.method == "POST" else None
+        if body is not None:
+            content, content_type = body
+            headers["Content-Type"] = content_type
+        # one provider may query several endpoints for the same indicator (path_map list);
+        # the answers merge into a single entry keyed by path when there is more than one
+        paths = definition.paths_for(ioc)
+        results: list[tuple[str, str, Any, Verdict, str]] = []  # (path, status, data, verdict, msg)
+        for path in paths:
+            url = definition.url_for_path(path, ioc, key, base=base)
+            try:
+                if body is not None:
+                    response = await self._http.post(
+                        url, headers=headers, content=content, timeout=definition.timeout_seconds
+                    )
+                else:
+                    response = await self._http.get(
+                        url, headers=headers, timeout=definition.timeout_seconds
+                    )
+            except httpx.TimeoutException:
+                results.append((path, "timeout", None, Verdict.UNKNOWN, "timeout"))
+                continue
+            except httpx.HTTPError:
+                results.append((path, "unreachable", None, Verdict.UNKNOWN, "unreachable"))
+                continue
+            if response.status_code >= 400:
+                results.append(
+                    (path, "http", None, Verdict.UNKNOWN, f"HTTP {response.status_code}")
+                )
+                continue
+            try:
+                payload = load_json_limited(response.content, max_bytes=self._max_bytes)
+            except ValueError:
+                results.append((path, "parse", None, Verdict.UNKNOWN, "unreadable response"))
+                continue
+            results.append((path, "ok", payload, self._verdict_of(definition, payload), ""))
+        ok = [r for r in results if r[1] == "ok"]
+        if not ok:
+            _, status, _, _, _ = results[0]
+            detail = "; ".join(f"{path}: {msg}" for path, _, _, _, msg in results)
+            return self._entry(definition, ioc, status, detail)
+        verdict = max((r[3] for r in ok), key=lambda v: v.severity)
+        merged: Any = ok[0][2] if len(ok) == 1 else {path: payload for path, _, payload, _, _ in ok}
+        return ProviderEntry(
+            provider=definition.name,
+            ioc=ioc,
+            status="ok",
+            verdict=verdict,
+            data=merged,
+            fetched_at=utcnow(),
+        )
+
+    @staticmethod
+    def _verdict_of(definition: ProviderDef, data: Any) -> Verdict:
+        """Map one response document to a verdict via verdict_path + map/thresholds."""
+        if not definition.verdict_path:
+            return Verdict.UNKNOWN
+        found, value = _verdict_at(data, definition.verdict_path)
+        if not found or isinstance(value, bool):
+            return Verdict.UNKNOWN
+        if isinstance(value, (int, float)) and definition.verdict_thresholds:
+            reached = [v for v, t in definition.verdict_thresholds.items() if value >= t]
+            if reached:
+                return max(reached, key=lambda v: v.severity)
+            return Verdict.UNKNOWN
+        return definition.verdict_map.get(str(value).lower(), Verdict.UNKNOWN)
+
+    @staticmethod
+    def _entry(definition: ProviderDef, ioc: IoC, status: str, error: str) -> ProviderEntry:
+        return ProviderEntry(
+            provider=definition.name,
+            ioc=ioc,
+            status=status,
+            verdict=Verdict.UNKNOWN,
+            error=error,
+            fetched_at=utcnow(),
+        )
+
+
+def aggregate_verdict(entries: list[ProviderEntry]) -> Verdict:
+    """The worst verdict among the entries that returned data (ADR-0028 §3)."""
+    verdicts = [e.verdict for e in entries if e.status == "ok" and e.data is not None]
+    if not verdicts:
+        return Verdict.UNKNOWN
+    return max(verdicts, key=lambda v: v.severity)

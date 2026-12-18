@@ -1,0 +1,15 @@
+# CriminalIP (ADR-0028). Key: RAVN_CRIMINALIP_API_KEY.
+# Enrichment/scoring data — no verdict is extracted yet; tune verdict_path against a live
+# response before relying on it.
+name: criminalip
+description: "CriminalIP IP/domain report"
+base_url: "https://api.criminalip.io"
+accepts: [ipv4, ipv6, domain]
+auth_header: "x-api-key"
+key_env: "RAVN_CRIMINALIP_API_KEY"
+path_template: "/v1/ip/report/{value}"
+path_map:
+  ipv4: "/v1/ip/report/{value}"
+  ipv6: "/v1/ip/report/{value}"
+  domain: "/v1/domain/report/{value}"
+timeout_seconds: 15

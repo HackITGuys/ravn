@@ -39,12 +39,14 @@ RUN addgroup -S -g 10001 ravn \
  && chown ravn:ravn /data
 COPY --from=build /app/.venv /app/.venv
 COPY lookups /app/lookups
+COPY providers /app/providers
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     RAVN_DATA_DIR=/data \
     RAVN_CONFIG_DIR=/config \
-    RAVN_BUILTIN_LOOKUPS_DIR=/app/lookups
+    RAVN_BUILTIN_LOOKUPS_DIR=/app/lookups \
+    RAVN_BUILTIN_PROVIDERS_DIR=/app/providers
 WORKDIR /app
 USER ravn
 VOLUME ["/data"]

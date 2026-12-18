@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal, get_args
 from urllib.parse import urlsplit
 
+from dotenv import dotenv_values
 from pydantic import BeforeValidator, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -25,6 +27,12 @@ class Settings(BaseSettings):
     config_dir: Path = Path("/config")
     lookups_dir: Path | None = None
     builtin_lookups_dir: Path | None = None
+    providers_dir: Path | None = None
+    """Extra provider directory (ADR-0028); its files override built-in providers by name."""
+
+    builtin_providers_dir: Path | None = None
+    """Where the built-in provider files are read from. Normally unset: the image's
+    providers/ is used, or a checkout's when Ravn runs from the repository."""
     task_max_iocs: int = Field(default=20, ge=1, le=100)
     """Indicators one `POST /v1/tasks` handles; the rest are counted as skipped."""
 
@@ -133,6 +141,16 @@ class Settings(BaseSettings):
                     break
         return [d for d in (builtin, self.lookups_dir) if d is not None]
 
+    def provider_dirs(self) -> list[Path]:
+        """Built-in provider directory first, then RAVN_PROVIDERS_DIR (overrides, ADR-0028)."""
+        builtin = self.builtin_providers_dir
+        if builtin is None:
+            for candidate in (_REPO_ROOT / "providers", Path("/app/providers")):
+                if candidate.is_dir():
+                    builtin = candidate
+                    break
+        return [d for d in (builtin, self.providers_dir) if d is not None]
+
     def secret_values(self) -> list[str]:
         """Every configured secret, for log redaction."""
         values: list[str] = []
@@ -148,4 +166,16 @@ def load_settings(**overrides: Any) -> Settings:
     if SECRETS_DIR.is_dir() and "_secrets_dir" not in overrides:
         overrides["_secrets_dir"] = SECRETS_DIR
     overrides.setdefault("_env_file", ".env")
+    _export_dotenv(".env")
     return Settings(**overrides)
+
+
+def _export_dotenv(path: str) -> None:
+    """Mirror a .env file's RAVN_* values into os.environ (never overriding real env vars) so
+    read_secret() also sees provider keys named by key_env, which are not Settings fields."""
+    env_path = Path(path)
+    if not env_path.is_file():
+        return
+    for key, value in dotenv_values(env_path).items():
+        if key and key.startswith("RAVN_") and value is not None:
+            os.environ.setdefault(key, value)

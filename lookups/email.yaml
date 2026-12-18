@@ -1,0 +1,7 @@
+# Endpoint: POST /v1/lookup/email  {"value": "user@example.com"}
+# Schema: docs/configuration.md#lookup-files
+# Answers breach/infoleak lookups (HIBP breachedaccount + pastedaccount) for the address.
+
+name: email
+description: "Recognise an email address"
+accepts: [email]

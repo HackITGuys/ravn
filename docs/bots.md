@@ -1,12 +1,15 @@
 # Bot applications: the fire-and-forget contract
 
-Since ADR-0022 Ravn has no in-process intelligence sources, no feed ingestion and no
-subscriber sinks — and since ADR-0025 it stores no results by id either. **Bot applications own
-all of that outside this repo**: they ask Ravn over the REST API (TCP, never WebSockets), and
-receive the answers on a signed callback URL. This document is the contract between Ravn and
-a bot. Decision records: [ADR-0022](adr/0022-remove-providers-feeds-subscribers.md),
-[ADR-0025](adr/0025-fire-and-forget-bots-lookup-cache.md). Signed bot tokens and unique webhook
-URLs are implemented — see [ADR-0026](adr/0026-signed-bot-credentials.md) and
+Ravn is the **central gateway to the intelligence services** (ADR-0028, amending ADR-0022):
+it holds the provider API keys (env or `/run/secrets`) and performs the queries itself, so bots
+and MCP clients authenticate to Ravn once and never need their own service keys. Feed ingestion
+and alerting stay with bot applications outside this repo, and since ADR-0025 Ravn stores no
+results by id. Bots ask Ravn over the REST API (TCP, never WebSockets) and receive the answers —
+already enriched by the providers — on a signed callback URL. This document is the contract
+between Ravn and a bot. Decision records:
+[ADR-0025](adr/0025-fire-and-forget-bots-lookup-cache.md),
+[ADR-0028](adr/0028-centralised-providers.md). Signed bot tokens and unique webhook URLs are
+implemented — see [ADR-0026](adr/0026-signed-bot-credentials.md) and
 [PLAN-TOKENIZATION.md](../PLAN-TOKENIZATION.md).
 
 ## 1. Authentication
@@ -57,8 +60,10 @@ POST /v1/tasks
 {"text": "8.8.8.8 example.com", "callback_url": "https://bot.example.com/ravn/hook"}
 ```
 
-`POST /v1/tasks` answers `202` **straight away** with the task document (and `callback_secret`
-when a callback was registered); the task is closed when it reaches `finished` or `failed`.
+`POST /v1/tasks` with a `callback_url` answers `202` **straight away** with the task document
+(and `callback_secret` when a callback was registered); with a blank `callback_url` the
+connection is held and the finished task document is answered on the same session with `200`.
+The task is closed when it reaches `finished` or `failed`.
 `POST /v1/lookup/{function}` answers `200` synchronously with the standard envelope.
 
 ### The lookup cache
@@ -122,9 +127,10 @@ the secret in the URL.
 ## 5. What a bot does with the answers
 
 The task document and the per-target pieces list every indicator Ravn recognised
-(`targets[].value`, `ioc_type`, `lookup`, `result_id`). The bot enriches them with its own
-sources and does whatever it needs — there are no feed-ingest or alerting bots inside Ravn to
-coordinate with; that is the bot application's own business. Progress while a task runs:
+(`targets[].value`, `ioc_type`, `lookup`, `result_id`) **with the provider verdicts already
+attached** (`entries[]` per result, ADR-0028) — the bot does not need its own keys for the
+services Ravn is configured with; it only adds its own extra sources if it has any, and runs its
+own feed ingestion and alerting. Progress while a task runs:
 `GET /v1/tasks/{id}` and `GET /v1/tasks/{id}/events` (long-poll with `?after=&wait=`).
 
 ## 6. MCP (for AI-assistant bots)

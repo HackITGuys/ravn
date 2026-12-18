@@ -104,13 +104,32 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.delenv(key)
 
 
+KEYLESS_PUBLIC_PROVIDERS = {"certsh.yaml", "caa.yaml", "ctlogs.yaml"}
+"""Keyless providers that would make real HTTP calls in tests; covered by dedicated unit
+tests in test_providers.py (which loads the real providers/ dir)."""
+
+
+@pytest.fixture(scope="session")
+def test_providers_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The builtin providers minus the keyless public ones."""
+    import shutil
+
+    src = REPO / "providers"
+    dst = tmp_path_factory.mktemp("providers")
+    for f in src.glob("*.yaml"):
+        if f.name not in KEYLESS_PUBLIC_PROVIDERS:
+            shutil.copy(f, dst / f.name)
+    return dst
+
+
 @pytest.fixture
-def settings_factory(tmp_path: Path) -> Callable[..., Settings]:
+def settings_factory(tmp_path: Path, test_providers_dir: Path) -> Callable[..., Settings]:
     def make(**overrides: Any) -> Settings:
         values: dict[str, Any] = {
             "data_dir": tmp_path / "data",
             "config_dir": tmp_path / "config",
             "builtin_lookups_dir": REPO / "lookups",
+            "builtin_providers_dir": test_providers_dir,
             "api_token": "test-token",
             "admin_secret": "test-admin",
             "callback_master_secret": "test-callback-master",

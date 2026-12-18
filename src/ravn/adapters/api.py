@@ -296,7 +296,7 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
 
     def register_callback(callback_url: str | None, call_id: str) -> str | None:
         """Convert a callback registration into its shared secret (returned once)."""
-        if callback_url is None:
+        if not callback_url:
             return None
         try:
             return services.callbacks.register(callback_url, call_id)
@@ -386,7 +386,7 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
             raise _invalid(exc) from exc
         secret = register_callback(body.callback_url, request.lookup)
         response = response_of(results, callback_secret=secret)
-        if body.callback_url is not None and secret is not None:
+        if body.callback_url and secret is not None:
             deliver_later(body.callback_url, secret, response.model_dump(mode="json"))
         return response
 
@@ -401,12 +401,18 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
     # --- asynchronous tasks
 
     @app.post("/v1/tasks", dependencies=[Auth], status_code=status.HTTP_202_ACCEPTED)
-    async def start_task(body: TaskInput) -> TaskAccepted:
-        """Start a bulk task and return its UUIDv4 at once (FR-ENG-07).
+    async def start_task(body: TaskInput, response: Response) -> TaskAccepted | Job:
+        """Start a bulk task. With `callback_url`: 202 with the UUIDv4 at once, and the finished
+        task document is POSTed there, signed with the returned `callback_secret` (ADR-0022).
 
-        With `callback_url`, the finished task document is POSTed there, signed with the
-        returned `callback_secret` (ADR-0022)."""
-        job, secret = services.runner.create_task(body.text, body.callback_url)
+        Without `callback_url` (blank): the connection is held open and the finished task
+        document is answered on the same session with 200 (ADR-0025)."""
+        callback_url = body.callback_url or None
+        job, secret = services.runner.create_task(body.text, callback_url)
+        if callback_url is None:
+            final = await services.runner.wait_terminal(job, settings.event_wait_max_seconds)
+            response.status_code = status.HTTP_200_OK
+            return final
         return TaskAccepted(**job.model_dump(), callback_secret=secret)
 
     @app.get("/v1/tasks", dependencies=[Auth])
@@ -628,11 +634,11 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
         return await run_lookup_answer(function, body)
 
     @app.post("/bot/tasks", dependencies=[BotAuth], status_code=status.HTTP_202_ACCEPTED)
-    async def bot_start_task(body: TaskInput) -> TaskAccepted:
-        """The bulk fire-and-forget entry point for bots: 202 straight away, signed pieces
-        plus the whole task document on the callback URL (ADR-0025)."""
-        job, secret = services.runner.create_task(body.text, body.callback_url)
-        return TaskAccepted(**job.model_dump(), callback_secret=secret)
+    async def bot_start_task(body: TaskInput, response: Response) -> TaskAccepted | Job:
+        """The bulk entry point for bots. With `callback_url`: 202 straight away, signed pieces
+        plus the whole task document on the callback URL. Blank `callback_url`: the connection
+        is held and the finished task document is answered on the same session (ADR-0025)."""
+        return await start_task(body, response)
 
     @app.post("/bot/hook/{credential}")
     async def bot_hook(credential: str, body: HookInput) -> LookupResponse:

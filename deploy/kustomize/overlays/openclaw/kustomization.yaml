@@ -1,0 +1,29 @@
+# The openclaw cluster overlay: namespace, and the released image pinned by digest (ADR-0021).
+# Pin the digest of the release you deploy, e.g.:
+#   scripts/pin-image-digest.sh sha256:<digest-from-the-CI-release>
+# or: kustomize edit set image ghcr.io/hackitguys/ravn@sha256:<digest>
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: openclaw
+
+resources:
+  - ../../base
+  - pvc.yaml
+
+images:
+  - name: ghcr.io/hackitguys/ravn
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000 # REPLACE with the released digest
+
+patches:
+  # Persist the SQLite database and the generated signing key across restarts:
+  - patch: |-
+      - op: add
+        path: /spec/template/spec/volumes/0
+        value:
+          name: data
+          persistentVolumeClaim:
+            claimName: ravn-data
+    target:
+      kind: Deployment
+      name: ravn

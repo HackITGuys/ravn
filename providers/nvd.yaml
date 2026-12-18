@@ -1,0 +1,10 @@
+# NVD CVE API 2.0 (ADR-0028). Key: RAVN_NVD_API_KEY (optional but strongly recommended —
+# the anonymous rate limit is very low). CVE details only — no verdict is extracted.
+name: nvd
+description: "NVD CVE 2.0 API"
+base_url: "https://services.nvd.nist.gov"
+accepts: [cve]
+auth_header: "apiKey"
+key_env: "RAVN_NVD_API_KEY"
+path_template: "/rest/json/cves/2.0?cveId={value}"
+timeout_seconds: 30

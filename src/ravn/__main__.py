@@ -38,6 +38,12 @@ def _check(settings: Settings) -> None:
     try:
         parse_level(settings.log_level)
         functions = load_and_validate_lookups(settings)
+        from ravn.core.providers import load_providers, validate_providers
+
+        providers = load_providers(settings.provider_dirs())
+        problems = validate_providers(providers)
+        if problems:
+            raise ConfigError("\n".join(problems))
     except (ConfigError, ValueError) as exc:
         raise SystemExit(f"configuration error: {exc}") from exc
     if settings.api_token is None and settings.admin_secret is None:
@@ -65,7 +71,7 @@ def _check(settings: Settings) -> None:
             "warning: RAVN_REDIS_URL is not set; the task event log falls back to the SQLite"
             " task_events table (ADR-0015)"
         )
-    print(f"ok: {len(functions)} lookup functions")
+    print(f"ok: {len(functions)} lookup functions, {len(providers)} providers")
 
 
 async def _housekeeping(services: Services) -> None:

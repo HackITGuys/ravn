@@ -61,3 +61,11 @@ Streamable HTTP, and bots never use WebSockets — they use the REST API.
   tested. Choosing WebSocket for MCP would contradict the 2026-07-28 spec, so it is not done.
 - `docker logs` shows NOTICE-and-below on stdout and WARNING+ on stderr; log shippers should
   read both streams.
+
+## Amendment: same-session answer when no callback is registered
+
+A blank or missing `callback_url` on `POST /v1/tasks` / `POST /bot/tasks` no longer means
+"fire and forget into the void": the connection is held open (`TaskRunner.wait_terminal`,
+woken per event, bounded per poll by `RAVN_EVENT_WAIT_MAX_SECONDS`) and the finished task
+document is returned on the same session with `200`. With a `callback_url` the `202` +
+signed-callback behaviour is unchanged.

@@ -41,7 +41,7 @@ def test_v1_requires_a_bearer_token(client: TestClient) -> None:
 
 def test_list_and_get_lookup_functions(client: TestClient) -> None:
     names = {f["name"] for f in client.get("/v1/lookups", headers=TOKEN).json()}
-    assert names == {"ip", "domain", "url", "hash", "vulnerability"}
+    assert names == {"ip", "domain", "url", "hash", "vulnerability", "email"}
     detail = client.get("/v1/lookup/ip", headers=TOKEN).json()
     assert detail["accepts"] == ["ipv4", "ipv6"]
     assert client.get("/v1/lookup/nope", headers=TOKEN).status_code == 404
@@ -54,6 +54,12 @@ def test_lookup_runs_and_is_cached(client: TestClient) -> None:
     assert body["targets"] == 1
     assert body["results"][0]["ioc"]["value"] == "8.8.8.8"
     assert body["results"][0]["verdict"] == "unknown"
+    # the enriched answer: one entry per provider accepting ipv4 (none have keys set here)
+    by_provider = {e["provider"]: e for e in body["entries"]}
+    assert "example" in by_provider and "virustotal" in by_provider
+    assert by_provider["example"]["status"] == "not_configured"
+    # the entry names the missing env var but never carries a key value
+    assert "RAVN_PROVIDER_EXAMPLE_API_KEY=" not in str(body["entries"])
     assert body["callback_secret"] is None
     # a repeat question is answered from the lookup cache: same result id
     again = client.post("/v1/lookup/ip", headers=TOKEN, json={"value": "8.8.8.8"}).json()
@@ -100,18 +106,26 @@ def test_lookup_callback_must_be_https(client: TestClient) -> None:
 
 
 def test_task_flow(client: TestClient, services: Services) -> None:
-    accepted = client.post("/v1/tasks", headers=TOKEN, json={"text": "8.8.8.8, example.com"})
-    assert accepted.status_code == 202
-    task_id = accepted.json()["id"]
-    assert accepted.json()["callback_secret"] is None
-    client.portal.call(services.runner.drain)
-    task = client.get(f"/v1/tasks/{task_id}", headers=TOKEN).json()
+    # no callback_url: the connection is held and the finished task answered on the same
+    # session with 200 (ADR-0025) — no drain needed, the runner runs concurrently
+    answered = client.post("/v1/tasks", headers=TOKEN, json={"text": "8.8.8.8, example.com"})
+    assert answered.status_code == 200
+    task = answered.json()
     assert task["state"] == "finished"
     assert task["counts"]["finished"] == 2
+    task_id = task["id"]
     events = client.get(f"/v1/tasks/{task_id}/events", headers=TOKEN).json()
     assert events["events"]
     listed = client.get("/v1/tasks?state=all", headers=TOKEN).json()
     assert any(t["id"] == task_id for t in listed)
+
+
+def test_task_with_blank_callback_url_holds_the_session(
+    client: TestClient, services: Services
+) -> None:
+    answered = client.post("/v1/tasks", headers=TOKEN, json={"text": "8.8.8.8", "callback_url": ""})
+    assert answered.status_code == 200
+    assert answered.json()["state"] == "finished"
 
 
 def test_task_with_callback_delivers_signed_document(

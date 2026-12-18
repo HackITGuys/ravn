@@ -64,7 +64,10 @@ The container runs as a non-root user (uid 10001) and works with a read-only roo
 (`--read-only`, with `/tmp` as tmpfs). The image entrypoint is `ENTRYPOINT ["ravn"]` with no
 `CMD`, so arguments pass through: `docker run <image> --check` runs the config check.
 
-Single-host run with a bundled Redis for the event log — [compose.yaml](../compose.yaml):
+On Kubernetes, deploy with the Kustomize layout in [deploy/](../deploy/kustomize/) — see
+[deploy-kubernetes.md](deploy-kubernetes.md) (the prebuilt image is pinned by digest there).
+
+Single-host run with a bundled Redis for the event log — [docker-compose.yaml](../docker-compose.yaml):
 
 ```sh
 cp env.example .env                 # set RAVN_API_TOKEN, RAVN_ADMIN_SECRET, RAVN_CALLBACK_MASTER_SECRET
@@ -111,6 +114,10 @@ are ignored, so an older deployment that still sets a removed variable starts no
 | `RAVN_LOOKUPS_DIR` | — | Extra lookup directory. Its files override built-in functions with the same `name` |
 
 | `RAVN_BUILTIN_LOOKUPS_DIR` | `/app/lookups` in the image | Where the built-in lookup files are |
+
+| `RAVN_PROVIDERS_DIR` | — | Extra provider directory. Its files override built-in providers with the same `name` |
+
+| `RAVN_BUILTIN_PROVIDERS_DIR` | `/app/providers` in the image | Where the built-in provider files are |
 
 | `RAVN_TASK_MAX_IOCS` | `20` | Indicators one `POST /v1/tasks` handles; the rest are counted as `skipped` |
 
@@ -187,9 +194,86 @@ accepts: [ipv4, ipv6]          # IoC types from architecture.md §4
 `ravn --check` validates every file at startup and in CI. A lookup that loads is an MCP tool
 automatically (ADR-0012), so nothing else needs changing.
 
+## Provider files (ADR-0028)
+
+Ravn holds the intelligence-service API keys and performs the queries centrally, so bots never
+need their own service keys. Each provider is one YAML file; built-ins live in `providers/` in
+the image, `RAVN_PROVIDERS_DIR` can add or override them. Example:
+[providers/example.yaml](../providers/example.yaml).
+
+```yaml
+name: virustotal                  # unique; shows up in the answer's entries[]
+description: "VirusTotal"        # max 100 characters
+base_url: "https://www.virustotal.com"   # https only — the key must never leave this host
+accepts: [ipv4, ipv6, domain, url, md5, sha1, sha256, sha512]
+auth_header: "x-apikey"           # header the key is sent in
+# auth_scheme: "Bearer"            # optional prefix for the key value
+key_env: "RAVN_PROVIDER_VT_API_KEY"  # env var or /run/secrets/ravn_provider_vt_api_key
+path_template: "/api/v3/{ioc_type}s/{value}"   # GET; {ioc_type} and {value} are substituted
+verdict_path: "data.attributes.last_analysis_stats.malicious"  # dot path into the JSON response
+verdict_map:                      # provider value -> verdict (malicious|suspicious|harmless|unknown)
+  malicious: malicious
+timeout_seconds: 10
+```
+
+| Key | Required | Meaning |
+
+|---|---|---|
+
+| `name` | yes | Unique; the `provider` field of the answer's `entries[]` |
+
+| `description` | yes | English text (max 100 characters) |
+
+| `base_url` | one of the two | `https://` only; the key is sent to this host and no other |
+
+| `base_url_env` | one of the two | Env var / Docker secret holding the base URL (self-hosted services such as DependencyTrack, still `https://`). Unset: the provider answers `status: "not_configured"` |
+
+| `method` | no | `GET` (default) or `POST` |
+
+| `body_json` | POST only | POST body as a JSON object; keys and values are templates (`{ioc_type}`, `{value}`) |
+
+| `body_form` | POST only | POST body as urlencoded form fields; keys and values are templates. Exactly one of `body_json`/`body_form` when `method: POST` |
+
+| `accepts` | yes | IoC types this provider answers |
+
+| `auth_header` | no | Header carrying the key (needs `key_env`) |
+
+| `auth_scheme` | no | Optional prefix for the key value (e.g. `Bearer`) |
+
+| `auth_query_param` | no | Query parameter carrying the key instead of a header (e.g. Shodan's `key`; needs `key_env`) |
+
+| `key_env` | no | Env var / Docker secret holding the API key; the value is redacted from all logs. Set but empty: `status: "not_configured"`. **Unset: a keyless public provider** (crt.sh, CAA via DoH, Cert Spotter) that runs unauthenticated |
+
+| `path_template` | yes | Request path; `{ioc_type}` and `{value}` are substituted (URL-encoded) |
+
+| `path_map` | no | Per-IoC-type path templates (key = IoC type) overriding `path_template` — for APIs whose endpoint differs per type (VirusTotal: `/ip_addresses` vs `/domains` vs `/files`). A value may be a **list**: each path is queried and the answers merge into one entry with `data` keyed by path (HIBP: `breachedaccount` + `pastedaccount` for one email) |
+
+| `verdict_path` | no | Dot path into the JSON response; empty = enrichment only, verdict stays `unknown` |
+
+| `verdict_map` | no | String response value → verdict mapping; unmapped values become `unknown` |
+
+| `verdict_thresholds` | no | Numeric verdict → minimum value at `verdict_path` (e.g. VirusTotal's malicious-engine count: `malicious: 5, suspicious: 1`); the most severe reached threshold wins |
+
+| `timeout_seconds` | no | Per-request timeout (default 10) |
+
+`ravn --check` validates every provider file at startup and in CI. A lookup's verdict is the
+worst of its providers' verdicts.
+
+Shipped providers (one file each): `abuseipdb`, `ipinfo`, `shodan`, `criminalip`, `c99`,
+`urlscan`, `urlquery`, `virustotal`, `abusech` (ThreatFox), `malwarebazaar`, `malpedia`, `nvd`,
+`vulncheck`, `github` (Advisory Database), `dependencytrack`, `otx`, `hibp` (breach +
+infoleak/paste search in one provider), plus the keyless
+domain checkers `certsh` (crt.sh), `caa` (CAA records via DNS-over-HTTPS) and `ctlogs` (Cert
+Spotter CT logs), and the inert `example` template. **MISP, FreshRSS, CIRCL and Mnemonic are
+removed as providers** (TODO lists them as future providers) — feed sources / dropped. c99,
+urlquery, malpedia, vulncheck and DependencyTrack have best-effort endpoint shapes or empty
+keys — verify against the live APIs before relying on their data (a wrong endpoint shows up as
+an `http` status entry, never as a failed lookup).
+
 ## Removed configuration
 
-Gone with ADR-0022/0023: the provider credentials (`RAVN_<PROVIDER>_API_KEY` and friends —
-bots keep their own), `feeds.yaml`, `subscribers.yaml`, the reply cache settings
-(`RAVN_CACHE_TTL`, …), the circuit breaker, the provider reachability probe and the per-provider
-overrides. Unknown `RAVN_*` variables are ignored, so an old `.env` still starts.
+Gone with ADR-0022/0023 and **not coming back**: `feeds.yaml`, `subscribers.yaml`, the reply cache
+settings (`RAVN_CACHE_TTL`, …), the circuit breaker, the provider reachability probe and the
+per-provider overrides — feed ingestion and alerting live in the bot applications. Provider
+credentials are **not** removed anymore (ADR-0028): they come from each provider file's `key_env`.
+Unknown `RAVN_*` variables are ignored, so an old `.env` still starts.

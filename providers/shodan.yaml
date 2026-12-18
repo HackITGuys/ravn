@@ -1,0 +1,11 @@
+# Shodan (ADR-0028). Key: RAVN_SHODAN_API_KEY.
+# Shodan only accepts the key as the `key` query parameter, hence auth_query_param.
+# Enrichment only (open ports, banners, CVEs on the host) — no verdict is extracted.
+name: shodan
+description: "Shodan host lookup"
+base_url: "https://api.shodan.io"
+accepts: [ipv4, ipv6]
+auth_query_param: "key"
+key_env: "RAVN_SHODAN_API_KEY"
+path_template: "/shodan/host/{value}"
+timeout_seconds: 15

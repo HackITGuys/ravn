@@ -1,13 +1,15 @@
 """The lookup engine (docs/architecture.md §6). Every interface runs lookups through here.
 
-Since ADR-0022 Ravn has no in-process sources: a lookup recognises the indicator(s) and the
-enrichment is delivered to the call's callback by a bot. There is no access control beyond
-the bearer token (ADR-0006): everyone who can call the API may run every function.
+Since ADR-0028 Ravn is the centralised lookup gateway again: a lookup recognises the indicator,
+queries every configured provider that accepts its type (the service keys stay in Ravn's
+env/`/run/secrets`, ADR-0028), aggregates the worst verdict and caches the enriched answer.
+Bots and MCP clients only authenticate to Ravn; they never see a key. There is no access
+control beyond the bearer token (ADR-0006).
 
 Since ADR-0025 every answer is cached per indicator (`LookupCache`), and lookups of one
 function run **serialized** — a per-function lock — so the same type never runs twice
-concurrently and the cache is always the first place a repeat question is answered from. Lookups
-of different functions run in parallel.
+concurrently and the cache is always the first place a repeat question is answered from.
+Lookups of different functions run in parallel.
 """
 
 from __future__ import annotations
@@ -20,10 +22,11 @@ from collections.abc import Sequence
 from ravn.config import Settings
 from ravn.core.ioc import parse_ioc, parse_ip_targets
 from ravn.core.lookups import LookupDef, LookupSet
-from ravn.core.models import IP_TYPES, IoC, LookupResult, Request, Verdict
+from ravn.core.models import IP_TYPES, IoC, LookupResult, ProviderEntry, Request
+from ravn.core.providers import ProviderClient, ProviderSet, aggregate_verdict
 from ravn.core.stores import LookupCache
 from ravn.logging import get_logger
-from ravn.metrics import LOOKUP_CACHE, LOOKUP_DURATION, LOOKUP_RUNS, REFUSALS
+from ravn.metrics import LOOKUP_CACHE, LOOKUP_DURATION, LOOKUP_RUNS, PROVIDER_RUNS, REFUSALS
 from ravn.util import utcnow
 
 log = get_logger(__name__)
@@ -40,10 +43,19 @@ class LookupRefusedError(Exception):
 
 
 class Engine:
-    def __init__(self, settings: Settings, functions: LookupSet, cache: LookupCache) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        functions: LookupSet,
+        cache: LookupCache,
+        providers: ProviderSet,
+        client: ProviderClient,
+    ) -> None:
         self.settings = settings
         self.functions = functions
         self.cache = cache
+        self.providers = providers
+        self.client = client
         self._locks: dict[str, asyncio.Lock] = {}
         """One lock per lookup function: same-type lookups are serialized (ADR-0025)."""
 
@@ -103,12 +115,14 @@ class Engine:
                 return cached
             LOOKUP_CACHE.labels(outcome="miss").inc()
             started, clock = utcnow(), time.monotonic()
+            entries = await self._query_providers(ioc)
             result = LookupResult(
                 id=str(uuid.uuid7()),
                 lookup=definition.name,
                 ioc=ioc,
                 request=request,
-                verdict=Verdict.UNKNOWN,
+                verdict=aggregate_verdict(entries),
+                entries=entries,
                 started_at=started,
                 finished_at=utcnow(),
             )
@@ -126,6 +140,26 @@ class Engine:
             )
             log.info("lookup indicator", extra={"result_id": result.id, "ioc": ioc.value})
             return result
+
+    async def _query_providers(self, ioc: IoC) -> list[ProviderEntry]:
+        """Ask every provider that accepts this indicator type. One failing provider never
+        fails the lookup: it becomes an entry with a status and an error (ADR-0028)."""
+        entries: list[ProviderEntry] = []
+        for definition in self.providers.for_type(ioc.type):
+            key = self.client.key_for(definition)
+            entry = await self.client.query(definition, key, ioc)
+            PROVIDER_RUNS.labels(provider=definition.name, status=entry.status).inc()
+            if entry.status != "ok":
+                log.info(
+                    "provider did not answer cleanly",
+                    extra={
+                        "provider": definition.name,
+                        "status": entry.status,
+                        "ioc_type": ioc.type.value,
+                    },
+                )
+            entries.append(entry)
+        return entries
 
     @staticmethod
     def _refuse(message: str, reason: str, **params: str) -> LookupRefusedError:

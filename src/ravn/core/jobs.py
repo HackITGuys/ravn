@@ -371,6 +371,10 @@ class TaskRunner:
                     started_at=result.started_at,
                     finished_at=result.finished_at,
                 ).model_dump(mode="json"),
+                # the enriched answer (per-provider entries, never any API key — ADR-0028)
+                "entries": []
+                if result is None
+                else [e.model_dump(mode="json") for e in result.entries],
             }
             self._deliver_piece(job, piece)
 
@@ -407,6 +411,20 @@ class TaskRunner:
         self._wakeups.setdefault(task_id, asyncio.Event()).set()
 
     # --- reading one
+
+    async def wait_terminal(self, job: Job, poll_wait: float = 30.0) -> Job:
+        """Hold until the task reaches a terminal state (ADR-0025 same-session answer); woken
+        by each new event instead of busy-polling. Starts from the given job, so the window
+        before the runner's first save cannot end the wait early."""
+        after = 0
+        while job.state.open:
+            events = await self.events(job.id, after, poll_wait)
+            if events:
+                after = events[-1].seq
+            fresh = await self.store.get(job.id)
+            if fresh is not None:
+                job = fresh
+        return job
 
     async def events(self, task_id: str, after: int = 0, wait: float = 0.0) -> list[TaskEvent]:
         """Events after `after`, waiting up to `wait` seconds for one to arrive."""

@@ -1,0 +1,12 @@
+# ipinfo (ADR-0028). Key: RAVN_IPINFO_TOKEN. Tier (RAVN_IPINFO_TIER) selects the paid endpoint;
+# the free endpoint below is used here. Enrichment only (ASN, org, country, privacy) —
+# no verdict is extracted.
+name: ipinfo
+description: "ipinfo IP geolocation/ASN"
+base_url: "https://ipinfo.io"
+accepts: [ipv4, ipv6]
+auth_header: "Authorization"
+auth_scheme: "Bearer"
+key_env: "RAVN_IPINFO_TOKEN"
+path_template: "/{value}/json"
+timeout_seconds: 10

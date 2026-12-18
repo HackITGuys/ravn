@@ -1,0 +1,14 @@
+# urlscan.io search (ADR-0028). Key: RAVN_URLSCAN_API_KEY.
+# Search results (scans of the domain/URL) — no verdict is extracted; the raw answer rides in
+# entries[].data. Default visibility for scans started via the API: RAVN_URLSCAN_DEFAULT_VISIBILITY.
+name: urlscan
+description: "urlscan.io search"
+base_url: "https://urlscan.io"
+accepts: [domain, url]
+auth_header: "API-Key"
+key_env: "RAVN_URLSCAN_API_KEY"
+path_template: "/api/v1/search/?q=domain:{value}"
+path_map:
+  domain: "/api/v1/search/?q=domain:{value}"
+  url: "/api/v1/search/?q=page.url:{value}"
+timeout_seconds: 15

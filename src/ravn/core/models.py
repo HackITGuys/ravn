@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
@@ -68,6 +69,22 @@ class Request(BaseModel):
     """The lookup function that answers it, e.g. ``ip``."""
 
 
+class ProviderEntry(BaseModel):
+    """One provider's answer about one indicator (ADR-0028). Never carries the API key."""
+
+    provider: str
+    ioc: IoC
+    status: str
+    """`ok`, `not_configured`, `http`, `timeout`, `unreachable`, `parse` or `error`."""
+
+    verdict: Verdict = Verdict.UNKNOWN
+    data: Any = None
+    """The provider's raw JSON answer, bounded at read time."""
+
+    error: str | None = None
+    fetched_at: datetime
+
+
 class LookupResult(BaseModel):
     id: str
     """UUIDv7; identifies the cached lookup entry in the lookup cache (ADR-0025)."""
@@ -76,7 +93,10 @@ class LookupResult(BaseModel):
     ioc: IoC
     request: Request
     verdict: Verdict
-    """Always `unknown` in-process: enrichment is the bots' job (ADR-0022)."""
+    """The aggregated worst verdict across the provider entries (ADR-0028)."""
+
+    entries: list[ProviderEntry] = []
+    """One entry per provider that was queried for this indicator."""
 
     started_at: datetime
     finished_at: datetime

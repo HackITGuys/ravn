@@ -25,6 +25,8 @@ A lookup function is one YAML file in `lookups/` and one endpoint
 
 | `vulnerability` | `POST /v1/lookup/vulnerability` | CVE IDs, Microsoft KB numbers |
 
+| `email` | `POST /v1/lookup/email` | Email addresses (breach/paste lookups via HIBP) |
+
 `GET /v1/lookups` lists them; `GET /v1/lookup/{function}` returns one function's definition.
 
 ### `POST /v1/lookup/{function}`
@@ -34,9 +36,11 @@ A lookup function is one YAML file in `lookups/` and one endpoint
 ```
 
 Answers `200` with the standard envelope: `lookup`, `targets`, `results[]` (`id`, `ioc`,
-`verdict` — `unknown` in-process, ADR-0022 —, timestamps) and, when a
-`callback_url` was registered, `callback_secret` (returned once). With a `callback_url`,
-the same envelope is also POSTed to the URL, signed (docs/bots.md).
+`verdict` — the aggregated worst of the provider verdicts, `unknown` when no provider answered —,
+timestamps), a flat `entries[]` with one `ProviderEntry` per queried provider (`provider`,
+`status`, `verdict`, timings; ADR-0028) and, when a `callback_url` was registered,
+`callback_secret` (returned once). With a `callback_url`, the same envelope is also POSTed to
+the URL, signed (docs/bots.md).
 
 Repeat questions are answered from the **lookup cache** (ADR-0025): one entry per
 `"<function>|<ioc type>|<value>"` (IP, hash, domain/FQDN, URL, …) with the same result `id`,
@@ -51,8 +55,11 @@ Example:
   "targets": 1,
   "results": [
     {"id": "018f…", "ioc": {"type": "ipv4", "value": "8.8.8.8", "original": "8.8.8.8"},
-     "verdict": "unknown",
+     "verdict": "malicious",
      "started_at": "…", "finished_at": "…"}
+  ],
+  "entries": [
+    {"provider": "virustotal", "status": "ok", "verdict": "malicious", "started_at": "…", "finished_at": "…"}
   ],
   "callback_secret": null
 }
@@ -67,9 +74,11 @@ Example:
  "callback_url": "https://bot.example.com/ravn/hook"}
 ```
 
-Answers `202` straight away with the task document: `id` (UUIDv4), `state`, `targets[]`
-(each with its own UUIDv4, `value`, `ioc_type`, `lookup`, `state`), `skipped`, and
-`callback_secret` when a callback was registered. Indicators beyond `RAVN_TASK_MAX_IOCS` are
+With a `callback_url`: answers `202` straight away with the task document: `id` (UUIDv4),
+`state`, `targets[]` (each with its own UUIDv4, `value`, `ioc_type`, `lookup`, `state`),
+`skipped`, and `callback_secret`. With a **blank or missing `callback_url`**: the connection
+is held open and the finished task document is answered on the same session with `200`
+(ADR-0025) — no callback, no polling. Indicators beyond `RAVN_TASK_MAX_IOCS` are
 counted in `skipped`; indicators no function accepts are targets in state `unsupported`.
 
 Dispatch is asynchronous (ADR-0025): lookups of different functions run in parallel (at most 3
@@ -128,14 +137,14 @@ signed bot token (`BotAuth`) — except the webhook URL, which is its own creden
 
 - `GET /bot/lookups` — the bot-callable lookup functions.
 - `POST /bot/lookup/{function}` `{"value": "8.8.8.8", "callback_url": …}` — one question, answered synchronously (repeat values come from the lookup cache with the same result id).
-- `POST /bot/ip` `/bot/domain` `/bot/url` `/bot/hash` `/bot/vulnerability` — per-type shortcuts mapping to the function of the same name (`404` for anything else).
-- `POST /bot/tasks` — the bulk entry point: `202` straight away, then signed piece-by-piece deliveries plus the whole task document on the `callback_url`.
+- `POST /bot/ip` `/bot/domain` `/bot/url` `/bot/hash` `/bot/vulnerability` `/bot/email` — per-type shortcuts mapping to the function of the same name (`404` for anything else).
+- `POST /bot/tasks` — the bulk entry point: with a `callback_url`, `202` straight away, then signed piece-by-piece deliveries plus the whole task document on the URL; blank `callback_url` holds the session and answers `200` with the finished task.
 - `POST /bot/hook/<id>.<sig>` `{"lookup": "ip", "value": "8.8.8.8", "callback_url": …}` — webhook-authenticated single question; `401` on a bad signature, expired or revoked URL.
 
 ## MCP
 
 `POST /mcp` speaks MCP over Streamable HTTP with the same bearer token: one tool per lookup
-function (`lookup_ip`, `lookup_domain`, `lookup_url`, `lookup_hash`, `lookup_vulnerability`),
+function (`lookup_ip`, `lookup_domain`, `lookup_url`, `lookup_hash`, `lookup_vulnerability`, `lookup_email`),
 each returning the same envelope as the REST lookup (ADR-0012). The 2026-07-28 MCP spec has no
 WebSocket transport (stdio and Streamable HTTP only), so `/mcp` stays on Streamable HTTP and
 bots use REST, not WebSockets (ADR-0025). A client may send several tool calls simultaneously;

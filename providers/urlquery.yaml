@@ -1,0 +1,13 @@
+# urlquery.net (ADR-0028). Key: RAVN_URLQUERY_API_KEY.
+# Endpoint shape is best-effort — verify against the live API before relying on the data.
+name: urlquery
+description: "urlquery.net URL/domain report"
+base_url: "https://urlquery.net"
+accepts: [url, domain]
+auth_header: "X-API-Key"
+key_env: "RAVN_URLQUERY_API_KEY"
+path_template: "/report.php?url={value}"
+path_map:
+  url: "/report.php?url={value}"
+  domain: "/report.php?domain={value}"
+timeout_seconds: 15

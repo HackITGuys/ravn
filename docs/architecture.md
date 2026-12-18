@@ -89,13 +89,25 @@ Naming rule (ADR-0009, amended by 0022): a **lookup function** is one question
 (`POST /v1/lookup/{name}`); a **task** is an asynchronous job (`POST /v1/tasks`). There is no
 third kind.
 
-## 5. Providers, feeds and subscribers: removed
+## 5. Providers, feeds and subscribers
 
-ADR-0022 removed `src/ravn/providers/`, the feed ingestion and the subscriber sinks. Ravn no
-longer calls intelligence sources, ingests TAXII/MISP feeds, or fans results out to sinks.
-Bot applications do that, driven by the signed callbacks of §6. The consequence for the data
-model: a `LookupResult` carries no per-source entries; its verdict is `unknown` until a bot
-answers via callback.
+**Providers are back and centralised (ADR-0028, amending ADR-0022):** Ravn holds the service
+API keys (env or `/run/secrets`, redacted from logs) and performs the queries to the
+intelligence services itself, so bots and MCP clients only authenticate to Ravn. A provider is
+one YAML file in `providers/*.yaml` (`src/ravn/core/providers.py`): `base_url` (https only),
+`accepts`, the auth header + `key_env`, `path_template`, and the `verdict_path`/`verdict_map`
+that turn the response JSON into a verdict. A provider without a key answers
+`status: "not_configured"`. Shipped providers: `abuseipdb`, `ipinfo`, `shodan`, `criminalip`,
+`c99`, `urlscan`, `urlquery`, `virustotal`, `abusech`, `malwarebazaar`, `malpedia`, `nvd`,
+`vulncheck`, `github`, `dependencytrack`, `otx`, `hibp` (breaches **and** infoleak/paste
+search — one provider querying both endpoints per email), plus the keyless domain checkers
+`certsh` (crt.sh), `caa` (CAA via DoH) and `ctlogs` (Cert Spotter) — **MISP, FreshRSS, CIRCL and
+Mnemonic are removed as providers** (future providers, see TODO.md). Feed
+ingestion and alerting sinks stay with
+bot applications (ADR-0022 unchanged there), driven by the signed callbacks of §6. The data
+model consequence: a
+`LookupResult` carries one `ProviderEntry` per queried provider and its `verdict` is the
+aggregated worst of them.
 
 ## 6. Lookups, tasks and callbacks
 
@@ -105,9 +117,12 @@ answers via callback.
 parsed against the function's `accepts` (an `ip` function also expands a CIDR block or `a-b`
 range, capped at `RAVN_CIDR_MAX_ADDRESSES`). One result per distinct target is returned in the
 standard envelope (`ravn.core.output.LookupResponse`): `lookup`, `targets`,
-`results[]` with `id`, `ioc`, `verdict`, timestamps — and
-`callback_secret` when a callback was registered. With a `callback_url`, the same envelope is
-also POSTed there, signed (below).
+`results[]` with `id`, `ioc`, `verdict`, timestamps, plus a flat `entries[]` list with one
+`ProviderEntry` per queried provider (`provider`, `status`, `verdict`, timings — the raw
+service response is not echoed), and `callback_secret` when a callback was registered. With a
+`callback_url`, the same envelope is also POSTed there, signed (below). The engine fans the lookup
+out to every configured provider accepting the IoC type (`_query_providers`), each under the
+per-function lock, and aggregates the worst verdict.
 
 Since ADR-0025 every answer is first looked up in the **lookup cache**
 (`"<function>|<ioc type>|<normalised value>"`, TTL `RAVN_RESULT_RETENTION`) — a recently asked
@@ -118,12 +133,15 @@ Whole responses are not cached, and results are not stored by id (no `GET /v1/re
 
 ### The task
 
-`POST /v1/tasks` takes `{"text": …, "callback_url": …}`, answers `202` straight away with the
-task id (and `callback_secret` when registered), extracts every indicator in the text (up to
-`RAVN_TASK_MAX_IOCS`; the rest are counted as `skipped`), maps each to the lookup function
-that accepts its type, and dispatches the lookups asynchronously: at most 3 at a time, with
-same-type lookups serialized as above. Progress is in
-`GET /v1/tasks/{id}`; every step is appended to the event log (`GET /v1/tasks/{id}/events?after=&wait=`).
+`POST /v1/tasks` takes `{"text": …, "callback_url": …}`. With a `callback_url` it answers
+`202` straight away with the task id (and `callback_secret` when registered); with a blank one
+it **holds the connection open** and answers `200` with the finished task document on the same
+session (`TaskRunner.wait_terminal`, woken by each event rather than polling). Either way it
+extracts every indicator in the text (up to `RAVN_TASK_MAX_IOCS`; the rest are counted as
+`skipped`), maps each to the lookup function that accepts its type, and dispatches the
+lookups asynchronously: at most 3 at a time, with same-type lookups serialized as above.
+Progress is in `GET /v1/tasks/{id}`; every step is appended to the event log
+(`GET /v1/tasks/{id}/events?after=&wait=`).
 When the task reaches `finished` or `failed`, its `callback_url` receives the answer
 fire-and-forget: one signed POST per finished target as it completes, then the whole task
 document, signed.
@@ -186,7 +204,7 @@ Gone with the chat interfaces (ADR-0008). Ravn writes English only.
 | Threat | Control |
 |---|---|
 | **Leaked tokens/secrets** | Tokens are hashed (SHA-256) at rest and shown once; the admin and callback master secrets come from env or `/run/secrets` only; a log filter redacts every configured secret; error responses carry no secrets |
-| **SSRF via callbacks** | `callback_url` must be https with no embedded credentials; Ravn never follows redirects on delivery and never fetches any other caller-supplied URL (NFR-SEC-02) |
+| **SSRF via callbacks** | `callback_url` must be https with no embedded credentials; Ravn never follows redirects on delivery and never fetches any other caller-supplied URL |
 | **Forged callbacks** | Every delivery is HMAC-signed with the per-call shared secret; bots verify with `verify_signature` before reading the body |
 | **Untrusted data** | Indicator values are length-limited and returned as JSON; the API sends `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` |
 | **Access** | Ravn shows every result to every token holder (ADR-0006 as amended by 0024), so the boundary is the token |
@@ -230,7 +248,7 @@ callbacks — never WebSockets.
 
 One envelope for `POST /v1/lookup/{function}` and every MCP tool
 (`ravn.core.output.LookupResponse`): `lookup`, `targets`, `results[]` (id, ioc, verdict,
-started_at, finished_at), and `callback_secret` when the call registered a
-callback. Results are not stored by id anymore (ADR-0025): the `id` is the lookup-cache entry's
-id. (The old per-(service, indicator) `entries` list of ADR-0013 went away with the
-in-process sources, ADR-0022; the TLP fields went away with ADR-0024.)
+started_at, finished_at), a flat `entries[]` list of `ProviderEntry` (one per queried provider;
+ADR-0028), and `callback_secret` when the call registered a callback. Results are not stored by
+id anymore (ADR-0025): the `id` is the lookup-cache entry's id. The TLP fields went away with
+ADR-0024.
