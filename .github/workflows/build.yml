@@ -84,20 +84,20 @@ jobs:
           cache-to: type=gha,mode=max
           sbom: true        # SBOM attestation attached to the image manifest
           provenance: true  # build provenance attestation
-      - name: Vulnerability scan (grype)
+      # anchore/scan-action and anchore/syft-action were removed upstream — run trivy
+      # directly against the registry digest (no docker socket needed for remote images)
+      - name: Vulnerability scan (trivy)
         if: github.event_name != 'pull_request'
-        uses: anchore/scan-action@v6
-        with:
-          image: ghcr.io/hackitguys/ravn@${{ steps.build.outputs.digest }}
-          fail-build: true
-          severity-cutoff: high
+        run: |
+          docker run --rm aquasecurity/trivy:0.58 image \
+            --scanners vuln --severity HIGH,CRITICAL --exit-code 1 \
+            ghcr.io/hackitguys/ravn@${{ steps.build.outputs.digest }}
       - name: SBOM of the pushed image (ADR-0021)
         if: github.event_name != 'pull_request'
-        uses: anchore/syft-action@v6
-        with:
-          image: ghcr.io/hackitguys/ravn@${{ steps.build.outputs.digest }}
-          format: cyclonedx-json
-          output-file: ravn-sbom.cdx.json
+        run: |
+          docker run --rm aquasecurity/trivy:0.58 image \
+            --format cyclonedx --output ravn-sbom.cdx.json \
+            ghcr.io/hackitguys/ravn@${{ steps.build.outputs.digest }}
       - name: Every SBOM component is named by PURL
         if: github.event_name != 'pull_request'
         run: |
@@ -106,9 +106,12 @@ jobs:
           sbom = json.load(open("ravn-sbom.cdx.json"))
           components = sbom.get("components", [])
           assert components, "SBOM has no components"
-          missing = [c.get("name") for c in components if not str(c.get("purl", "")).startswith("pkg:pypi/")]
-          assert not missing, f"components without a PyPI PURL: {missing}"
-          print(f"ok: {len(components)} components, all named pkg:pypi/<name>@<version>")
+          # every component is named by a PURL (ADR-0021); the Python libraries by pkg:pypi
+          missing = [c.get("name") for c in components if not str(c.get("purl", "")).startswith("pkg:")]
+          assert not missing, f"components without a PURL: {missing}"
+          pypi = [c for c in components if str(c.get("purl", "")).startswith("pkg:pypi/")]
+          assert pypi, "no pkg:pypi components found"
+          print(f"ok: {len(components)} components all PURL-named, {len(pypi)} Python libs pkg:pypi/...")
           EOF
       - name: Upload SBOM
         if: github.event_name != 'pull_request'

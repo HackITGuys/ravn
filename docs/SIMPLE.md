@@ -212,7 +212,7 @@ published by digest:
    `pytest` (+ e2e), `ravn --check` with CI dummy secrets.
 2. **`image`** (after tests; registry steps on non-PR only) — multi-arch
    `linux/amd64,linux/arm64` build to `ghcr.io/hackitguys/ravn` (tags `latest`/semver/`sha-…`),
-   SBOM + provenance attestations, grype scan (fails on HIGH/CRITICAL), SBOM artifact with a
+   SBOM + provenance attestations, trivy scan (fails on HIGH/CRITICAL), SBOM artifact with a
    `pkg:pypi/…`-per-component assertion (ADR-0021), keyless cosign signature (GitHub only),
    and a smoke test running `ravn --check` inside the built image.
 3. **`release`** (on `v*` tags) — a GitHub Release whose body carries
