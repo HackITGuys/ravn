@@ -77,6 +77,22 @@ event log) · ruff + mypy (strict) + pytest + respx · `python:3.14-alpine` imag
 consumed by digest (ADR-0021). CI (`.github/workflows/build.yml`) runs lint/types/tests and
 builds a signed, SBOM-attested multi-arch image to GHCR.
 
+## Release flow
+
+Automated bump + tag (the version is never hardcoded — it is read back from uv into `$VERSION`):
+
+```sh
+scripts/release.sh minor "short summary"   # patch | minor | major
+# runs tests/lint/types, `uv version --bump`, `uv lock`, commits "release v$VERSION",
+# pushes develop, then tags and pushes v$VERSION
+```
+
+Then in the GitHub web UI: Pull requests → New → base `main`, compare `develop` → merge.
+The main push runs the release job, which finds `v$VERSION` (`git tag --merged HEAD`) and
+publishes the release with `ghcr.io/hackitguys/ravn@sha256:<digest>` in the body. Pin that
+digest with `scripts/pin-image-digest.sh sha256:<digest>` and deploy with kustomize (step 5 of
+[docs/SIMPLE.md](docs/SIMPLE.md)). Full detail: [docs/deploy-kubernetes.md](docs/deploy-kubernetes.md).
+
 ## Contributing
 
 Read [CLAUDE.md](CLAUDE.md) first: it is written for human contributors as much as for AI
