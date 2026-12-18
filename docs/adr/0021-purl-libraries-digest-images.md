@@ -11,9 +11,9 @@ ADR-0003 set the SDK policy and `docs/architecture.md` §12 claimed "images pinn
 
 ## Decision
 
-1. **Every third-party library is identified by its PURL.** `uv.lock` already records each package's name and version; the SBOM the CI attaches to every built image (CycloneDX/SPDX via buildx `sbom: true`, scanned with grype) carries the PURL of every component. CI additionally verifies the pushed image's SBOM attestation contains `pkg:pypi/` entries, so a build without PURL-named components fails.
+1. **Every third-party library is identified by its PURL.** `uv.lock` already records each package's name and version; the SBOM the CI attaches to every built image (CycloneDX/SPDX via buildx `sbom: true`, scanned with trivy) carries the PURL of every component. CI additionally verifies the pushed image's SBOM attestation contains `pkg:pypi/` entries, so a build without PURL-named components fails.
 2. **Every container image is consumed by digest in production.** Releases are pulled as `ghcr.io/hackitguys/ravn@sha256:<digest>` (the digest is printed by CI and recorded in the release). The Dockerfile keeps minor-pinned tags so Dependabot can update the base images weekly; the digest is the identity, the tag is only how the base gets built.
-3. **The SBOM is the component inventory of record.** Vulnerability scanning (grype) and the PURL check both run against the pushed digest, so what is scanned is exactly what runs.
+3. **The SBOM is the component inventory of record.** Vulnerability scanning (trivy) and the PURL check both run against the pushed digest, so what is scanned is exactly what runs.
 
 ## Consequences
 

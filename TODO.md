@@ -34,7 +34,7 @@ amending ADR-0022); feeds and subscribers stay with bot applications
 - [X] Events logged to stdout (below WARNING) and stderr (WARNING+) so `docker logs` catches
   everything (ADR-0025)
 - [X] Supply chain by PURL and digest: libraries named `pkg:pypi/…` in `uv.lock` and the image
-  SBOM (CI verifies), images consumed by digest, SBOM + provenance attestation, grype scan and
+  SBOM (CI verifies), images consumed by digest, SBOM + provenance attestation, trivy scan and
   keyless cosign signature on pushed images (ADR-0021)
 - [X] TLP dropped: `ravn.intel.tlp`, the `tlp` request fields, `RAVN_DEFAULT_QUERY_TLP` and the
   result labels are gone; Ravn just fetches and returns lookups (ADR-0024)
@@ -61,7 +61,7 @@ amending ADR-0022); feeds and subscribers stay with bot applications
 
 ## Not verified yet
 
-- [ ] First CI run of the current build: multi-arch image build, SBOM PURL check, grype scan,
+- [ ] First CI run of the current build: multi-arch image build, SBOM PURL check, trivy scan,
   cosign signature and GHCR push. The Dockerfile's build steps were verified locally by
   replaying them with uv (locked wheels, non-editable project install, `ravn --check` from the
   resulting venv), but no container runtime was available in the dev environment
