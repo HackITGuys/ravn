@@ -84,20 +84,19 @@ jobs:
           cache-to: type=gha,mode=max
           sbom: true        # SBOM attestation attached to the image manifest
           provenance: true  # build provenance attestation
+      # anchore/scan-action and anchore/syft-action were removed upstream — run the
+      # official grype/syft images directly against the registry digest (no docker
+      # socket needed for remote images)
       - name: Vulnerability scan (grype)
         if: github.event_name != 'pull_request'
-        uses: anchore/scan-action@v6
-        with:
-          image: ghcr.io/hackitguys/ravn@${{ steps.build.outputs.digest }}
-          fail-build: true
-          severity-cutoff: high
+        run: |
+          docker run --rm anchore/grype:v0 \
+            ghcr.io/hackitguys/ravn@${{ steps.build.outputs.digest }} --fail-on high
       - name: SBOM of the pushed image (ADR-0021)
         if: github.event_name != 'pull_request'
-        uses: anchore/syft-action@v6
-        with:
-          image: ghcr.io/hackitguys/ravn@${{ steps.build.outputs.digest }}
-          format: cyclonedx-json
-          output-file: ravn-sbom.cdx.json
+        run: |
+          docker run --rm anchore/syft:v1 \
+            ghcr.io/hackitguys/ravn@${{ steps.build.outputs.digest }} -o cyclonedx-json > ravn-sbom.cdx.json
       - name: Every SBOM component is named by PURL
         if: github.event_name != 'pull_request'
         run: |
