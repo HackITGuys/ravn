@@ -56,6 +56,13 @@ Notes:
 
 ## CI/CD release pipeline
 
+**Git flow (branch protection):** `main` is protected — no creations, no deletions, no force
+pushes, pull request required before merging. New branches may only be created as `feature/*`.
+So: work on `feature/<name>`, open a PR, and when the change is a release, tag it `vX.Y.Z`
+(`git tag -a vX.Y.Z`) and merge the PR — the main-push pipeline then publishes the GitHub
+Release for that tag (see below). Tags are the only release trigger; nothing is pushed to
+`main` directly.
+
 `.github/workflows/build.yml` runs on pushes to `main`, `v*` tags and pull requests (standard
 Actions syntax, so Forgejo Actions runs it too):
 
