@@ -378,3 +378,17 @@ async def test_query_multi_path_all_fail_reports_status(prov_services: Services)
         entry = await client.query(definition, key, ioc)
     assert entry.status == "http"
     assert entry.verdict == Verdict.UNKNOWN
+
+
+def test_hibp_answers_email_and_domain() -> None:
+    """One provider, both lookups: email -> breaches + pastes, domain -> site breaches."""
+    providers = load_providers([REPO / "providers"])
+    hibp = providers.get("hibp")
+    assert hibp is not None
+    assert set(hibp.accepts) == {IoCType.EMAIL, IoCType.DOMAIN}
+    email = IoC(type=IoCType.EMAIL, value="user@example.com", original="user@example.com")
+    domain = IoC(type=IoCType.DOMAIN, value="example.com", original="example.com")
+    assert hibp.paths_for(email) == ["/breachedaccount/{value}", "/pastedaccount/{value}"]
+    assert hibp.paths_for(domain) == ["/breaches?domain={value}"]
+    assert "hibp" in {p.name for p in providers.for_type(IoCType.EMAIL)}
+    assert "hibp" in {p.name for p in providers.for_type(IoCType.DOMAIN)}
