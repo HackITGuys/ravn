@@ -56,6 +56,13 @@ Notes:
 
 ## CI/CD release pipeline
 
+**Git flow (branch protection):** `main` is protected — no creations, no deletions, no force
+pushes, pull request required before merging. New branches may only be created as `feature/*`.
+So: work on `feature/<name>`, open a PR, and when the change is a release, tag it `vX.Y.Z`
+(`git tag -a vX.Y.Z`) and merge the PR — the main-push pipeline then publishes the GitHub
+Release for that tag (see below). Tags are the only release trigger; nothing is pushed to
+`main` directly.
+
 `.github/workflows/build.yml` runs on pushes to `main`, `v*` tags and pull requests (standard
 Actions syntax, so Forgejo Actions runs it too):
 
@@ -66,9 +73,12 @@ Actions syntax, so Forgejo Actions runs it too):
    SBOM + provenance attestations, trivy scan (fails on HIGH/CRITICAL), CycloneDX SBOM artifact
    asserted to name every component `pkg:pypi/…` (ADR-0021), keyless cosign signature
    (GitHub only), and a smoke test: `docker run … <image@digest> --check`.
-3. **`release`** (on `v*` tag pushes only) — publishes a GitHub Release whose body carries the
-   image digest: `ghcr.io/hackitguys/ravn@sha256:<digest>`. That digest is the release artifact
-   to pin with `scripts/pin-image-digest.sh`.
+3. **`release`** (when a `v*` tag is **merged into `main`**) — publishes a GitHub Release whose
+   body carries the image digest: `ghcr.io/hackitguys/ravn@sha256:<digest>`. That digest is the
+   release artifact to pin with `scripts/pin-image-digest.sh`. `main` is protected (PRs only,
+   no direct pushes), so the release fires on the main push that brings the tag in — the job
+   picks the newest `v*` tag reachable from HEAD (`git tag --merged HEAD`); tag pushes alone
+   build and scan the image but do not publish a release.
 
 Locally: `scripts/build-image.sh` builds the same image; `docker compose up -d --build` runs
 it single-host with a bundled Redis ([docker-compose.yaml](../docker-compose.yaml)).

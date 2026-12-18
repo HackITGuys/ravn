@@ -215,9 +215,14 @@ published by digest:
    SBOM + provenance attestations, trivy scan (fails on HIGH/CRITICAL), SBOM artifact with a
    `pkg:pypi/…`-per-component assertion (ADR-0021), keyless cosign signature (GitHub only),
    and a smoke test running `ravn --check` inside the built image.
-3. **`release`** (on `v*` tags) — a GitHub Release whose body carries
+3. **`release`** (when a `v*` tag is **merged into main**) — a GitHub Release whose body carries
    `ghcr.io/hackitguys/ravn@sha256:<digest>`; pin that digest in the kustomize overlay with
    `scripts/pin-image-digest.sh` (step 5).
+
+`main` is protected: no direct pushes, PRs only. The release is therefore triggered by the
+merge of a tagged version into main — the `release` job runs on `main` pushes and picks the
+newest `v*` tag reachable from HEAD (`git tag --merged HEAD`); tag pushes alone build the
+image but do not publish a release.
 
 Locally: `scripts/build-image.sh` builds the same image (`--push` for multi-arch).
 Renovate (`renovate.json`) and Dependabot keep the Actions and base-image tags current.
