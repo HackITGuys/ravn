@@ -1,6 +1,6 @@
-# Quality gates, then the release image on GHCR, then (on v* tags) a GitHub Release that
-# carries the image digest — the release artifact operators pin in their kustomize overlay
-# with scripts/pin-image-digest.sh (ADR-0021).
+# Quality gates, then the release image on GHCR, then (when a v* tag is merged into main)
+# a GitHub Release that carries the image digest — the release artifact operators pin in
+# their kustomize overlay with scripts/pin-image-digest.sh (ADR-0021).
 # Uses only standard GitHub Actions syntax so it also runs on Forgejo Actions.
 # The vulnerability scan and the keyless signature run on pushed builds; the signature
 # needs GitHub's OIDC token, so it is limited to github.com.
@@ -132,21 +132,37 @@ jobs:
             -e RAVN_API_TOKEN=ci -e RAVN_ADMIN_SECRET=ci -e RAVN_CALLBACK_MASTER_SECRET=ci \
             ghcr.io/hackitguys/ravn@${{ steps.build.outputs.digest }} --check
 
-  # The release: on v* tags, publish a GitHub Release whose body carries the image digest.
+  # The release: when a v* tag is merged into main (a push to main whose history contains
+  # a tag), publish a GitHub Release for that tag whose body carries the image digest.
   # Operators deploy that digest (scripts/pin-image-digest.sh, ADR-0021).
   release:
     needs: image
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # full history + tags, to find the tag merged into main
+      - name: Find the newest v* tag merged into main
+        id: tag
+        run: |
+          git fetch --tags --force
+          tag=$(git tag --merged HEAD --list 'v*' | sort -V | tail -1)
+          if [ -z "$tag" ]; then
+            echo "no v* tag merged into main; skipping release"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+          else
+            echo "releasing $tag"
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
       - name: Publish the release with the image digest
+        if: steps.tag.outputs.tag != ''
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
-          name: Ravn ${{ github.ref_name }}
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: Ravn ${{ steps.tag.outputs.tag }}
           body: |
             Release image: `ghcr.io/hackitguys/ravn@${{ needs.image.outputs.digest }}`
 
