@@ -89,13 +89,13 @@ jobs:
       - name: Vulnerability scan (trivy)
         if: github.event_name != 'pull_request'
         run: |
-          docker run --rm aquasecurity/trivy:0.77.0 image \
+          docker run --rm ghcr.io/aquasecurity/trivy:0.77.0 image \
             --scanners vuln --severity HIGH,CRITICAL --exit-code 1 \
             ghcr.io/hackitguys/ravn@${{ steps.build.outputs.digest }}
       - name: SBOM of the pushed image (ADR-0021)
         if: github.event_name != 'pull_request'
         run: |
-          docker run --rm aquasecurity/trivy:0.77.0 image \
+          docker run --rm ghcr.io/aquasecurity/trivy:0.77.0 image \
             --format cyclonedx --output ravn-sbom.cdx.json \
             ghcr.io/hackitguys/ravn@${{ steps.build.outputs.digest }}
       - name: Every SBOM component is named by PURL
