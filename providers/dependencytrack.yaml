@@ -1,0 +1,11 @@
+# DependencyTrack (ADR-0028) — self-hosted, so the host comes from RAVN_DEPENDENCYTRACK_URL
+# (env or /run/secrets/ravn_dependencytrack_url), not from this file; still https-only.
+# Unset URL or key -> not_configured. CVE lookups against the local DT instance.
+name: dependencytrack
+description: "DependencyTrack CVE lookup (self-hosted)"
+base_url_env: "RAVN_DEPENDENCYTRACK_URL"
+accepts: [cve]
+auth_header: "X-Api-Key"
+key_env: "RAVN_DEPENDENCYTRACK_API_KEY"
+path_template: "/api/v1/vulnerability/cve/{value}"
+timeout_seconds: 15

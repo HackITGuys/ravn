@@ -1,8 +1,15 @@
-"""The task engine (docs/architecture.md §6). Every interface runs tasks through here.
+"""The lookup engine (docs/architecture.md §6). Every interface runs lookups through here.
 
-There is no access control (ADR-0006): everyone who can reach Ravn may run every task and
-sees every finding, whatever its TLP. The query TLP still keeps sensitive questions away
-from services that publish what they are asked.
+Since ADR-0028 Ravn is the centralised lookup gateway again: a lookup recognises the indicator,
+queries every configured provider that accepts its type (the service keys stay in Ravn's
+env/`/run/secrets`, ADR-0028), aggregates the worst verdict and caches the enriched answer.
+Bots and MCP clients only authenticate to Ravn; they never see a key. There is no access
+control beyond the bearer token (ADR-0006).
+
+Since ADR-0025 every answer is cached per indicator (`LookupCache`), and lookups of one
+function run **serialized** — a per-function lock — so the same type never runs twice
+concurrently and the cache is always the first place a repeat question is answered from.
+Lookups of different functions run in parallel.
 """
 
 from __future__ import annotations
@@ -10,44 +17,23 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Sequence
 
 from ravn.config import Settings
-from ravn.core.ioc import extract_iocs, parse_ioc
-from ravn.core.models import Finding, IoC, IoCType, Request, TaskResult, Verdict
-from ravn.core.stores import ResultStore
-from ravn.core.tasks import SYSTEM_COMMANDS, TaskDef, VerdictConfig
-from ravn.intel.tlp import TLP
+from ravn.core.ioc import parse_ioc, parse_ip_targets
+from ravn.core.lookups import LookupDef, LookupSet
+from ravn.core.models import IP_TYPES, IoC, LookupResult, ProviderEntry, Request
+from ravn.core.providers import ProviderClient, ProviderSet, aggregate_verdict
+from ravn.core.stores import LookupCache
 from ravn.logging import get_logger
-from ravn.metrics import REFUSALS, TASK_DURATION, TASK_RUNS
-from ravn.providers.base import BaseProvider
+from ravn.metrics import LOOKUP_CACHE, LOOKUP_DURATION, LOOKUP_RUNS, PROVIDER_RUNS, REFUSALS
 from ravn.util import utcnow
 
 log = get_logger(__name__)
 
-SUBMIT_BLOCKED_FROM = TLP.AMBER
-"""Queries at this TLP or higher never reach submit tasks or `discloses_query` sources."""
 
-EXTRACT_TASKS = {
-    IoCType.IPV4: "ip",
-    IoCType.IPV6: "ip",
-    IoCType.DOMAIN: "domain",
-    IoCType.URL: "url",
-    IoCType.MD5: "hash",
-    IoCType.SHA1: "hash",
-    IoCType.SHA256: "hash",
-    IoCType.SHA512: "hash",
-    IoCType.CVE: "cve",
-    IoCType.ATTACK: "attack",
-    IoCType.EMAIL: "email",
-    IoCType.BTC: "btc",
-}
-EXTRACT_CONCURRENCY = 3
-
-
-class TaskRefusedError(Exception):
-    """The request cannot run (unknown task, OPSEC). `message` is for the caller."""
+class LookupRefusedError(Exception):
+    """The request cannot run (unknown function). `message` is for the caller."""
 
     def __init__(self, message: str, reason: str, **params: str) -> None:
         super().__init__(message)
@@ -56,207 +42,126 @@ class TaskRefusedError(Exception):
         self.params = params
 
 
-@dataclass(frozen=True)
-class Prepared:
-    task: TaskDef
-    ioc: IoC
-    request: Request
-
-
-def result_tlp(findings: Iterable[Finding]) -> TLP:
-    """The label of the whole result: the most restrictive TLP among findings with data.
-
-    An empty "no data" row carries no source information, so its TLP does not count.
-    """
-    return TLP.most_restrictive((f.tlp for f in findings if f.status == "ok"), TLP.CLEAR)
-
-
-def aggregate_verdict(findings: Iterable[Finding], config: VerdictConfig) -> Verdict:
-    """One verdict for the task (FR-ENG-04). Only successful findings count."""
-    ok = [f for f in findings if f.status == "ok"]
-    if not ok:
-        return Verdict.UNKNOWN
-    if config.strategy == "worst":
-        return max((f.verdict for f in ok), key=lambda v: v.severity)
-    weighted = [
-        (config.weights.get(f.provider, 1.0), f.verdict)
-        for f in ok
-        if f.verdict is not Verdict.UNKNOWN
-    ]
-    total = sum(weight for weight, _ in weighted)
-    if total <= 0:
-        return Verdict.UNKNOWN
-    score = sum(weight * verdict.severity for weight, verdict in weighted) / total
-    if score >= 2.5:
-        return Verdict.MALICIOUS
-    if score >= 1.5:
-        return Verdict.SUSPICIOUS
-    return Verdict.HARMLESS
-
-
-@dataclass
-class ExtractResult:
-    results: list[TaskResult]
-    skipped: int
-    """IoCs beyond RAVN_EXTRACT_MAX_IOCS."""
-    unsupported: list[IoC]
-    """IoCs for which there is no lookup task (e.g. phase-2 types)."""
-
-
 class Engine:
     def __init__(
         self,
         settings: Settings,
-        tasks: Mapping[str, TaskDef],
-        providers: Mapping[str, BaseProvider],
-        results: ResultStore,
+        functions: LookupSet,
+        cache: LookupCache,
+        providers: ProviderSet,
+        client: ProviderClient,
     ) -> None:
         self.settings = settings
-        self.tasks = dict(tasks)
-        self.providers = dict(providers)
-        self.results = results
+        self.functions = functions
+        self.cache = cache
+        self.providers = providers
+        self.client = client
+        self._locks: dict[str, asyncio.Lock] = {}
+        """One lock per lookup function: same-type lookups are serialized (ADR-0025)."""
 
-    def known(self, name: str) -> bool:
-        return name in self.tasks or name in SYSTEM_COMMANDS
+    def definition(self, request: Request) -> LookupDef:
+        """The function the request names, or a refusal (raises)."""
+        definition = self.functions.get(request.lookup)
+        if definition is None:
+            raise self._refuse("Unknown lookup function.", "unknown")
+        return definition
 
-    def query_tlp(self, requested: str | None) -> TLP:
-        """The TLP of a question: the requested label, else RAVN_DEFAULT_QUERY_TLP."""
-        if requested:
-            return TLP.parse(requested)
-        return self.settings.default_query_tlp
+    def targets(self, definition: LookupDef, raw_value: str) -> list[IoC]:
+        """One indicator, or every address of a CIDR block or range (FR-IOC-06).
 
-    # --- running tasks
+        Raises `IoCError` when the value is unusable or expands past the configured cap.
+        """
+        if set(definition.accepts) & IP_TYPES:
+            return parse_ip_targets(raw_value, self.settings.cidr_max_addresses)
+        return [parse_ioc(raw_value, definition.accepts)]
 
-    def prepare(self, request: Request, raw_value: str) -> Prepared:
-        """Check OPSEC and input before any work starts (raises on refusal)."""
-        task = self.tasks.get(request.task)
-        if task is None:
-            raise self._refuse("Unknown command.", "unknown")
-        if task.kind == "submit" and request.query_tlp >= SUBMIT_BLOCKED_FROM:
-            raise self._refuse(
-                "Queries labelled {tlp} or higher are never submitted to other services.",
-                "opsec",
-                tlp=SUBMIT_BLOCKED_FROM.label,
-            )
-        ioc = parse_ioc(raw_value, task.accepts)
-        return Prepared(task=task, ioc=ioc, request=request)
+    async def run(self, request: Request, raw_value: str) -> LookupResult:
+        definition = self.definition(request)
+        ioc = parse_ioc(raw_value, definition.accepts)
+        return await self.execute(definition, ioc, request)
 
-    async def run(self, request: Request, raw_value: str) -> TaskResult:
-        return await self.execute(self.prepare(request, raw_value))
-
-    async def execute(self, prepared: Prepared) -> TaskResult:
-        task, ioc, request = prepared.task, prepared.ioc, prepared.request
-        started, clock = utcnow(), time.monotonic()
-        findings = await self._fan_out(prepared)
-        result = TaskResult(
-            id=str(uuid.uuid7()),
-            task=task.name,
-            ioc=ioc,
-            request=request,
-            findings=findings,
-            verdict=aggregate_verdict(findings, task.verdict),
-            tlp=result_tlp(findings),
-            started_at=started,
-            finished_at=utcnow(),
-        )
-        await self.results.save(result)
-        TASK_RUNS.labels(task=task.name, verdict=result.verdict.value).inc()
-        TASK_DURATION.labels(task=task.name).observe(time.monotonic() - clock)
-        log.notice(
-            "task executed",
-            extra={
-                "task": task.name,
-                "ioc_type": ioc.type.value,
-                "verdict": result.verdict.value,
-                "result_id": result.id,
-            },
-        )
-        log.info("task indicator", extra={"result_id": result.id, "ioc": ioc.value})
-        return result
-
-    async def _fan_out(self, prepared: Prepared) -> list[Finding]:
-        """Ask every provider of the task in parallel, keeping the task's order (FR-ENG-02/03)."""
-        task, ioc, request = prepared.task, prepared.ioc, prepared.request
-        slots: list[list[Finding] | tuple[BaseProvider, asyncio.Task[list[Finding]]]] = []
-        for ref in task.providers:
-            provider = self.providers.get(ref.name)
-            if provider is None:
-                if not ref.optional:
-                    slots.append([_disabled(ref.name, ioc)])
+    async def run_targets(self, request: Request, targets: Sequence[IoC]) -> list[LookupResult]:
+        """One result per distinct target, e.g. every address in a CIDR block (FR-IOC-06)."""
+        definition = self.definition(request)
+        results: list[LookupResult] = []
+        seen: set[tuple[str, str]] = set()
+        for ioc in targets:
+            if (ioc.type.value, ioc.value) in seen:
                 continue
-            if not provider.supports(ioc.type):
-                continue
-            if not provider.is_configured():
-                if not ref.optional:
-                    slots.append([provider.skipped(ioc, provider.unconfigured_reason())])
-                continue
-            if provider.discloses_query and request.query_tlp >= SUBMIT_BLOCKED_FROM:
-                slots.append([provider.skipped(ioc, "skipped because of the query's TLP")])
-                continue
-            slots.append((provider, asyncio.create_task(provider.run(ioc, ref.params))))
+            seen.add((ioc.type.value, ioc.value))
+            results.append(await self.execute(definition, ioc, request))
+        return results
 
-        running = [slot[1] for slot in slots if isinstance(slot, tuple)]
-        if running:
-            timeout = task.timeout_seconds or self.settings.task_timeout_seconds
-            await asyncio.wait(running, timeout=timeout)
-        findings: list[Finding] = []
-        for slot in slots:
-            if isinstance(slot, list):
-                findings.extend(slot)
-                continue
-            provider, job = slot
-            if not job.done():
-                job.cancel()
-                findings.append(provider.timeout_finding(ioc))
-            elif job.exception() is not None:
-                log.error(
-                    "provider raised", extra={"provider": provider.name}, exc_info=job.exception()
+    async def execute(self, definition: LookupDef, ioc: IoC, request: Request) -> LookupResult:
+        """Answer one indicator: from the cache when present, else run the lookup and cache it.
+
+        The per-function lock serializes same-type lookups, so two concurrent calls for the
+        same function cannot both miss the cache and run the lookup twice (ADR-0025).
+        """
+        lock = self._locks.setdefault(definition.name, asyncio.Lock())
+        async with lock:
+            cached = await self.cache.get(definition.name, ioc)
+            if cached is not None:
+                LOOKUP_CACHE.labels(outcome="hit").inc()
+                log.info(
+                    "lookup served from cache",
+                    extra={
+                        "lookup": definition.name,
+                        "ioc_type": ioc.type.value,
+                        "result_id": cached.id,
+                    },
                 )
-                findings.append(provider.error(ioc, "internal error"))
-            else:
-                findings.extend(job.result())
-        return findings
-
-    async def extract(self, request: Request, text: str) -> ExtractResult:
-        """Find every IoC in a text and run the matching lookup task for each (FR-IOC-05)."""
-        iocs, skipped = extract_iocs(text, self.settings.extract_max_iocs)
-        prepared: list[Prepared] = []
-        unsupported: list[IoC] = []
-        for ioc in iocs:
-            name = EXTRACT_TASKS.get(ioc.type)
-            task = self.tasks.get(name) if name else None
-            if task is None or task.kind != "lookup":
-                unsupported.append(ioc)
-                continue
-            prepared.append(
-                Prepared(
-                    task=task,
-                    ioc=ioc,
-                    request=request.model_copy(update={"task": task.name}),
-                )
+                log.info("lookup indicator", extra={"result_id": cached.id, "ioc": ioc.value})
+                return cached
+            LOOKUP_CACHE.labels(outcome="miss").inc()
+            started, clock = utcnow(), time.monotonic()
+            entries = await self._query_providers(ioc)
+            result = LookupResult(
+                id=str(uuid.uuid7()),
+                lookup=definition.name,
+                ioc=ioc,
+                request=request,
+                verdict=aggregate_verdict(entries),
+                entries=entries,
+                started_at=started,
+                finished_at=utcnow(),
             )
-        semaphore = asyncio.Semaphore(EXTRACT_CONCURRENCY)
+            await self.cache.put(result)
+            LOOKUP_RUNS.labels(lookup=definition.name, verdict=result.verdict.value).inc()
+            LOOKUP_DURATION.labels(lookup=definition.name).observe(time.monotonic() - clock)
+            log.notice(
+                "lookup executed",
+                extra={
+                    "lookup": definition.name,
+                    "ioc_type": ioc.type.value,
+                    "verdict": result.verdict.value,
+                    "result_id": result.id,
+                },
+            )
+            log.info("lookup indicator", extra={"result_id": result.id, "ioc": ioc.value})
+            return result
 
-        async def run_one(item: Prepared) -> TaskResult:
-            async with semaphore:
-                return await self.execute(item)
-
-        results = list(await asyncio.gather(*(run_one(p) for p in prepared)))
-        return ExtractResult(results=results, skipped=skipped, unsupported=unsupported)
+    async def _query_providers(self, ioc: IoC) -> list[ProviderEntry]:
+        """Ask every provider that accepts this indicator type. One failing provider never
+        fails the lookup: it becomes an entry with a status and an error (ADR-0028)."""
+        entries: list[ProviderEntry] = []
+        for definition in self.providers.for_type(ioc.type):
+            key = self.client.key_for(definition)
+            entry = await self.client.query(definition, key, ioc)
+            PROVIDER_RUNS.labels(provider=definition.name, status=entry.status).inc()
+            if entry.status != "ok":
+                log.info(
+                    "provider did not answer cleanly",
+                    extra={
+                        "provider": definition.name,
+                        "status": entry.status,
+                        "ioc_type": ioc.type.value,
+                    },
+                )
+            entries.append(entry)
+        return entries
 
     @staticmethod
-    def _refuse(message: str, reason: str, **params: str) -> TaskRefusedError:
+    def _refuse(message: str, reason: str, **params: str) -> LookupRefusedError:
         REFUSALS.labels(reason=reason).inc()
-        return TaskRefusedError(message, reason, **params)
-
-
-def _disabled(name: str, ioc: IoC) -> Finding:
-    return Finding(
-        provider=name,
-        provider_name=name,
-        ioc=ioc,
-        status="skipped",
-        error="disabled by configuration",
-        tlp=TLP.CLEAR,
-        fetched_at=utcnow(),
-    )
+        return LookupRefusedError(message, reason, **params)

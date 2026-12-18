@@ -1,0 +1,12 @@
+# VulnCheck (ADR-0028). Key: RAVN_VULNCHECK_API_KEY.
+# CVE lookups (KEV/exploit data) — no verdict mapping yet; the raw answer rides in
+# entries[].data. Endpoint shape is best-effort — verify against the live API docs.
+name: vulncheck
+description: "VulnCheck CVE lookup"
+base_url: "https://api.vulncheck.com"
+accepts: [cve]
+auth_header: "Authorization"
+auth_scheme: "Bearer"
+key_env: "RAVN_VULNCHECK_API_KEY"
+path_template: "/v1/cve/{value}"
+timeout_seconds: 15

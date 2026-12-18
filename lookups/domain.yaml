@@ -1,0 +1,6 @@
+# Endpoint: POST /v1/lookup/domain  {"value": "example.com"}
+# Schema: docs/configuration.md#lookup-files
+
+name: domain
+description: "Recognise a domain"
+accepts: [domain]

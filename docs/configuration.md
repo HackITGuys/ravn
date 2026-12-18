@@ -1,217 +1,279 @@
 # Configuration
 
-Ravn is configured in three places:
+Ravn is configured in these places:
 
-- **Environment variables** (`RAVN_*`): settings and credentials.
-- **A YAML file** in `RAVN_CONFIG_DIR` (default `/config`): `feeds.yaml`.
-- **Task files** in `tasks/`, plus any extra directory you set in `RAVN_TASKS_DIR`.
+- **Environment variables** (`RAVN_*`): settings and the managed secrets.
+- **Lookup files** in `lookups/`, plus any extra directory you set in `RAVN_LOOKUPS_DIR`.
+- **A dotenv file** `.env` in the working directory: for running from a checkout only.
+
+`ravn` reads `.env` when you start it from a checkout, which is what makes `uv run ravn --check`
+see your secrets. A real environment variable always outranks it, and the container never reads
+the file: there the values come from the environment or from `/run/secrets`. Copy
+[env.example](../env.example) to `.env` to start; never commit it, and it is excluded from
+the image.
+
+A blank value counts as unset, so `RAVN_API_TOKEN=` leaves the API refusing every unauthorised
+call and a blank managed secret disables its feature, exactly as if the variable were absent.
 
 ## Entrypoint
 
 The console script `ravn` (`src/ravn/__main__.py:main`) has two modes:
 
 | Invocation | What it does |
-|---|---|
-| `ravn` | Serves the REST API, the feed poller and housekeeping |
-| `ravn --check` | Validates the environment variables, the task files and `feeds.yaml`, then exits. Exits non-zero and explains the problem if anything is wrong |
 
-`python -m ravn` is equivalent to `ravn`. `ravn --check` is what CI runs. There are no subcommands.
+|---|---|
+
+| `ravn` | Serves the REST API, the MCP endpoint and housekeeping |
+
+| `ravn --check` | Validates the environment variables and the lookup files, warns about unset secrets, then exits. Exits non-zero and explains the problem if anything is wrong |
+
+`python -m ravn` is equivalent to `ravn`. `ravn --check` is what CI runs. There are no
+subcommands.
 
 ## The image
 
-GitHub Actions builds Ravn and pushes it to **`ghcr.io/hackitguys/ravn`** for `linux/amd64` and `linux/arm64`.
+GitHub Actions builds Ravn and pushes it to **`ghcr.io/hackitguys/ravn`** for `linux/amd64`
+and `linux/arm64`. Every pushed image carries an SBOM (every component named by its
+`pkg:pypi/…` PURL, ADR-0021) and a provenance attestation, is scanned with grype (the build
+fails on HIGH/CRITICAL findings) and is signed keyless with cosign (`.github/workflows/build.yml`).
+Locally you build the same image with `scripts/build-image.sh` or `docker compose up --build`.
+**In production, reference the image by digest** — `ghcr.io/hackitguys/ravn@sha256:<digest>` —
+not by tag (ADR-0021).
 
 | Tag | Meaning |
+
 |---|---|
+
 | `latest` | Latest build of `main` |
+
 | `X.Y.Z`, `X.Y` | Releases (git tags `vX.Y.Z`) |
+
 | `sha-<short>` | A specific commit |
 
 | Path / port | Purpose |
-|---|---|
-| `/data` | **Writable volume.** Holds the SQLite database (provider cache, intel store, results) and log files |
-| `/config` | `feeds.yaml` (mount read-only) |
-| `/run/secrets` | Docker secrets (optional, see below) |
-| `8080/tcp` | REST API, `/healthz`, `/readyz`, `/metrics` (when enabled) |
 
-The container runs as a non-root user and works with a read-only root filesystem (`--read-only`, with `/tmp` as tmpfs). The image entrypoint is `ENTRYPOINT ["ravn"]` with no `CMD`.
+|---|---|
+
+| `/data` | **Writable volume.** The SQLite database (lookup cache, tasks, tokens) and log files |
+
+| `/run/secrets` | Docker secrets (optional, see below) |
+
+| `8080/tcp` | REST API (`/v1`), the MCP endpoint (`/mcp`), `/health`, `/healthz`, `/readyz`, `/metrics` (when enabled) |
+
+The container runs as a non-root user (uid 10001) and works with a read-only root filesystem
+(`--read-only`, with `/tmp` as tmpfs). The image entrypoint is `ENTRYPOINT ["ravn"]` with no
+`CMD`, so arguments pass through: `docker run <image> --check` runs the config check.
+
+On Kubernetes, deploy with the Kustomize layout in [deploy/](../deploy/kustomize/) — see
+[deploy-kubernetes.md](deploy-kubernetes.md) (the prebuilt image is pinned by digest there).
+
+Single-host run with a bundled Redis for the event log — [docker-compose.yaml](../docker-compose.yaml):
+
+```sh
+cp env.example .env                 # set RAVN_API_TOKEN, RAVN_ADMIN_SECRET, RAVN_CALLBACK_MASTER_SECRET
+docker compose up -d                # published image + Redis
+docker compose up -d --build        # build the image from the Dockerfile first
+docker compose run --rm ravn --check  # validate the configuration, then exit
+```
+
+or with plain docker:
 
 ```sh
 docker run -d --name ravn --read-only --tmpfs /tmp \
-  --env-file ravn.env \
-  -v ravn-data:/data -v ./config:/config:ro \
+  --env-file .env \
+  -e RAVN_REDIS_URL=redis://your-redis:6379/0 \
+  -v ravn-data:/data \
   -p 8080:8080 \
-  ghcr.io/hackitguys/ravn:latest
+  ghcr.io/hackitguys/ravn@sha256:<digest>
 ```
 
 ## Secrets
 
-Every setting can come from an environment variable or from a file in `/run/secrets/`. The file is named after the variable, case-insensitively: for example `/run/secrets/ravn_virustotal_api_key`. Ravn reads these through pydantic-settings' `secrets_dir`. Secret values are redacted from all log output.
+Every setting can come from an environment variable or from a file in `/run/secrets/`. The
+file is named after the variable, case-insensitively: for example
+`/run/secrets/ravn_admin_secret`. Ravn reads these through pydantic-settings' `secrets_dir`.
+Secret values are redacted from all log output.
 
 ## Environment variables
 
-Unknown `RAVN_*` variables are ignored, so an older deployment that still sets a removed variable (for example `RAVN_DISCORD_TOKEN`) starts normally.
+Every variable is prefixed `RAVN_`, and the prefix stays: in docker compose, Kubernetes or CI,
+generic names such as `PORT` or `API_TOKEN` are exactly what other services set, and without a
+prefix Ravn would silently read them (ADR-0018 keeps the reasoning). Unknown `RAVN_*` variables
+are ignored, so an older deployment that still sets a removed variable starts normally.
 
 ### Core
 
 | Variable | Default | Description |
-|---|---|---|
-| `RAVN_DATA_DIR` | `/data` | Database and log location |
-| `RAVN_CONFIG_DIR` | `/config` | Location of `feeds.yaml` |
-| `RAVN_TASKS_DIR` | — | Extra task directory. Its files override built-in tasks with the same `name` |
-| `RAVN_BUILTIN_TASKS_DIR` | `/app/tasks` in the image | Where the built-in task files are (rarely changed) |
-| `RAVN_DEFAULT_QUERY_TLP` | `green` | Default `tlp` of a query when the request sets none |
-| `RAVN_EXTRACT_MAX_IOCS` | `20` | Maximum IoCs handled by one `extract` |
-| `RAVN_TASK_TIMEOUT_SECONDS` | `15` | Overall timeout for one task |
-| `RAVN_PROVIDER_TIMEOUT_SECONDS` | `10` | Default timeout per provider call |
-| `RAVN_RESULT_RETENTION` | `24h` | How long results are kept for `GET /v1/results/{id}/{fmt}` |
-| `RAVN_IMPORT_MAX_BYTES` | `5242880` | Maximum size of one imported file (5 MiB) |
-| `RAVN_IMPORT_MAX_OBJECTS` | `10000` | Maximum objects per imported file |
-| `RAVN_PROVIDERS_DISABLED` | — | Comma-separated provider names to switch off even if configured |
-| `RAVN_CIRCUIT_FAILURES` / `RAVN_CIRCUIT_COOLDOWN_SECONDS` | `5` / `60` | Circuit breaker threshold and cooldown |
 
-### API
+|---|---|---|
+
+| `RAVN_DATA_DIR` | `/data` | Database and log location |
+
+| `RAVN_CONFIG_DIR` | `/config` | Reserved for operator-mounted configuration |
+
+| `RAVN_LOOKUPS_DIR` | — | Extra lookup directory. Its files override built-in functions with the same `name` |
+
+| `RAVN_BUILTIN_LOOKUPS_DIR` | `/app/lookups` in the image | Where the built-in lookup files are |
+
+| `RAVN_PROVIDERS_DIR` | — | Extra provider directory. Its files override built-in providers with the same `name` |
+
+| `RAVN_BUILTIN_PROVIDERS_DIR` | `/app/providers` in the image | Where the built-in provider files are |
+
+| `RAVN_TASK_MAX_IOCS` | `20` | Indicators one `POST /v1/tasks` handles; the rest are counted as `skipped` |
+
+| `RAVN_CIDR_MAX_ADDRESSES` | `16` | Addresses one `/v1/lookup/ip` request may expand a CIDR block or range to (max 256) |
+
+| `RAVN_EVENT_WAIT_MAX_SECONDS` | `30` | Longest `GET /v1/tasks/{id}/events?wait=` holds the request open |
+
+| `RAVN_RESULT_RETENTION` | `24h` | How long cached lookups, tasks and their events are kept (ADR-0025) |
+
+| `RAVN_REDIS_URL` | — | Redis connection for the task event log (ADR-0015), e.g. `redis://localhost:6379/0` (`redis://`/`rediss://` only). Unset: the event log falls back to the SQLite `task_events` table |
+
+| `RAVN_REDIS_KEY_PREFIX` | `ravn` | Prefix of every key Ravn writes to Redis |
+
+### API, tokens and callbacks (ADR-0022, ADR-0023)
 
 | Variable | Default | Description |
+
 |---|---|---|
+
 | `RAVN_API_HOST` / `RAVN_API_PORT` | `0.0.0.0` / `8080` | HTTP listener |
-| `RAVN_API_TOKEN` | — | Bearer token for the REST API (secret). Anyone with it can run every task ([ADR-0006](adr/0006-open-access.md)). Not set = every `/v1` call is refused |
+
+| `RAVN_API_TOKEN` | — | Bootstrap bearer token for the API and `/mcp` (secret). Unset: only tokens from `/v1/tokens` authenticate |
+
+| `RAVN_ADMIN_SECRET` | — | Managed administrator secret: the bearer credential on `POST/GET/DELETE /v1/tokens` and the `/v1/bot/*` issuance endpoints, which generate and revoke API tokens and signed bot credentials (docs/api-tokens.md, ADR-0026). Unset: those endpoints refuse every call |
+
+| `RAVN_BOT_SIGNING_KEY` | — | Managed ML-DSA-65 (post-quantum, FIPS 204) private key (PEM) that signs bot tokens and webhooks (ADR-0026). Unset: a key is generated once and persisted under `RAVN_DATA_DIR/bot_signing_key.pem` (0600) with a warning; the public half is served at `GET /v1/bot/jwks` |
+
+| `RAVN_CALLBACK_MASTER_SECRET` | — | Managed master secret every per-call callback shared secret is derived from (ADR-0022). Unset: calls with a `callback_url` are refused with 422 |
+
+| `RAVN_CALLBACK_TIMEOUT_SECONDS` | `10` | Per-attempt timeout of a callback delivery |
+
 | `RAVN_METRICS_ENABLED` | `false` | Serve Prometheus metrics at `/metrics` |
 
 ### Logging
 
 | Variable | Default | Description |
+
 |---|---|---|
-| `RAVN_LOG_LEVEL` | `NOTICE` | `0`–`7` or `EMERGENCY`, `ALERT`, `CRITICAL`, `ERROR`, `WARNING`, `NOTICE`, `INFO`, `DEBUG`. See [architecture.md §13](architecture.md#13-logging) |
+
+| `RAVN_LOG_LEVEL` | `NOTICE` | `0`–`7` or `EMERGENCY` … `DEBUG` (architecture.md §13) |
+
 | `RAVN_LOG_FILE` | — | Path of the JSONL log file, e.g. `/data/logs/ravn.jsonl`. Not set = no file |
+
 | `RAVN_LOG_FILE_MAX_BYTES` | `10485760` | Rotate at this size (10 MiB) |
+
 | `RAVN_LOG_FILE_BACKUP_COUNT` | `5` | Rotated files to keep |
-| `RAVN_LOG_STDOUT_FORMAT` | `text` | `text` or `json` (JSONL) |
 
-### Providers
+| `RAVN_LOG_STDOUT_FORMAT` | `text` | `text` or `json` (JSONL) for the stdout/stderr streams (ADR-0025) |
 
-#### Credentials
+Events are written to **stdout** (below WARNING) and **stderr** (WARNING and above), so
+`docker logs` catches everything; the optional `RAVN_LOG_FILE` is always JSONL.
 
-A provider is enabled **only when the settings it needs are present**. Credentials come from the
-environment or from `/run/secrets/` (see [Secrets](#secrets) above); Ravn never writes them
-back. Four cases:
+## Lookup files
 
-- **Needs a credential** — most sources. Without it the provider is disabled: the engine does not
-  call it, no quota is spent, and every row it would have answered carries
-  `not configured: set RAVN_<NAME>`. That is a skip with a reason, not an error, so the task still
-  answers 200 and the remaining sources are unaffected.
-- **Credential raises the quota** (`urlscan`, `nvd`, `free tier` in the report). The source answers
-  without a key at a lower limit, so the provider stays on and uses what it can get. NVD allows 5
-  requests per 30 s without a key and 50 with one.
-- **No credential** (`local_intel`, `attack`, `epss`, `cisa_kev`). Always on; switch off with
-  `RAVN_PROVIDERS_DISABLED`.
-- **Self-hosted** (`misp`) needs an address *and* a key. Either one alone leaves it off, and the
-  report names both.
-
-`ravn --check` prints the resulting matrix and exits:
-
-```
-providers: 6 of 25 enabled
-  on  attack                 ready
-  off misp                   set RAVN_MISP_API_KEY, RAVN_MISP_URL
-  on  nvd                    free tier (no RAVN_NVD_API_KEY)
-warning: task misp has no enabled provider; every row will be skipped
-```
-
-A credential for a source Ravn cannot query yet is read and then ignored: no provider uses it, no
-call is made. In v0.1 that covers CriminalIP, urlquery.net, Malpedia, GitHub Advisory,
-Dependency-Track, CIRCL Passive DNS, mnemonic, Have I Been Pwned and FreshRSS — see the *In code*
-column of [project-description.md §4](project-description.md#4-services).
-
-Every provider also accepts these per-provider overrides (environment only, not secrets files). `<PROVIDER>` is the provider's name from [providers.md](providers.md#names-in-task-files-implemented-in-v01) in upper case, e.g. `RAVN_ABUSECH_THREATFOX_TLP`:
-
-- `RAVN_<PROVIDER>_TLP`: overrides its default TLP.
-- `RAVN_<PROVIDER>_TIMEOUT_SECONDS`: overrides its timeout.
-- `RAVN_<PROVIDER>_CACHE_TTL`: overrides its cache lifetime.
-
-| Variable(s) | Provider |
-|---|---|
-| `RAVN_ABUSEIPDB_API_KEY` | AbuseIPDB |
-| `RAVN_IPINFO_TOKEN`, `RAVN_IPINFO_TIER` (`lite`\|`max`, default `lite`) | ipinfo |
-| `RAVN_SHODAN_API_KEY` | Shodan |
-| `RAVN_CRIMINALIP_API_KEY` | CriminalIP |
-| `RAVN_C99_API_KEY` | c99.nl |
-| `RAVN_URLSCAN_API_KEY`, `RAVN_URLSCAN_DEFAULT_VISIBILITY` (default `private`) | urlscan.io |
-| `RAVN_URLQUERY_API_KEY` | urlquery.net |
-| `RAVN_VIRUSTOTAL_API_KEY`, `RAVN_VIRUSTOTAL_ALLOW_UPLOAD` (default `false`) | VirusTotal |
-| `RAVN_ABUSECH_AUTH_KEY`, `RAVN_ABUSECH_MALWAREBAZAAR_TIER` (`community`\|`business`) | abuse.ch (all platforms) |
-| `RAVN_MALPEDIA_API_KEY` (optional) | Malpedia |
-| `RAVN_NVD_API_KEY` (optional, recommended) | NVD |
-| `RAVN_VULNCHECK_API_KEY` | VulnCheck |
-| `RAVN_GITHUB_TOKEN` (optional) | GitHub Advisory Database |
-| `RAVN_DEPENDENCYTRACK_URL`, `RAVN_DEPENDENCYTRACK_API_KEY`, `RAVN_DEPENDENCYTRACK_VERIFY_TLS` | Dependency-Track |
-| `RAVN_MISP_URL`, `RAVN_MISP_API_KEY`, `RAVN_MISP_VERIFY_TLS` | MISP |
-| `RAVN_OTX_API_KEY` | AlienVault OTX |
-| `RAVN_CIRCL_PDNS_USER`, `RAVN_CIRCL_PDNS_PASSWORD` | CIRCL Passive DNS |
-| `RAVN_MNEMONIC_API_KEY` (optional) | mnemonic PassiveDNS |
-| `RAVN_HIBP_API_KEY` | Have I Been Pwned |
-| `RAVN_FRESHRSS_URL`, `RAVN_FRESHRSS_USER`, `RAVN_FRESHRSS_API_PASSWORD`, `RAVN_FRESHRSS_VERIFY_TLS` | FreshRSS |
-
-`RAVN_MISP_URL` and `RAVN_MISP_API_KEY` are both required for MISP. The entries above that have no provider in v0.1 (CriminalIP, urlquery.net, Malpedia, GitHub, Dependency-Track, CIRCL, mnemonic, HIBP, FreshRSS) are inert until that provider is built.
-
-## `feeds.yaml`
-
-Feeds that fill the local intel store. Example: [config/feeds.example.yaml](../config/feeds.example.yaml).
+Each function is one YAML file. Built-in functions live in `lookups/` in the image;
+`RAVN_LOOKUPS_DIR` can add or override them. Example: [lookups/ip.yaml](../lookups/ip.yaml).
 
 ```yaml
-feeds:
-  - name: mitre-attack-enterprise
-    type: taxii21
-    url: https://attack-taxii.mitre.org/api/v21/
-    collection: "Enterprise ATT&CK"   # collection title or ID
-    purpose: attack                    # loads the ATT&CK knowledge base, not indicators
-    interval: 24h
-    default_tlp: clear
+name: ip                       # 1-32 chars, lowercase, a-z 0-9 - _
+description: "Recognise an IP address, a CIDR block or a range"   # max 100 characters
+accepts: [ipv4, ipv6]          # IoC types from architecture.md §4
 ```
 
 | Key | Required | Meaning |
+
 |---|---|---|
-| `name` | yes | Unique feed name, shown as "seen in feed *name*" |
-| `type` | yes | `taxii21`, `misp_feed` or `misp_api` |
-| `url` | yes | TAXII API root, MISP feed base URL or MISP instance URL |
-| `collection` | `taxii21` | Collection title or ID |
-| `auth` | no (`misp_api`: yes, with `token_env`) | `{type: basic, username_env, password_env}` or `{type: bearer, token_env}` (values come from env or secrets) |
-| `filters` | `misp_api` | E.g. `{published: true, to_ids: true, last: 30d}` |
-| `purpose` | no | `indicators` (default) or `attack` |
-| `interval` | yes | Poll interval: `30m`, `6h`, `24h`, … |
-| `default_tlp` | yes | TLP for objects that carry no marking |
-| `max_age` | no (`90d`) | Indicators older than this expire |
-| `verify_tls` | no (`true`) | Only for self-hosted servers |
 
-## Task files
+| `name` | yes | Unique; the `{function}` of `POST /v1/lookup/{function}` and the MCP tool suffix |
 
-Each task is one YAML file. Built-in tasks live in `tasks/` in the image; `RAVN_TASKS_DIR` can add or override them. Example: [tasks/enrich-ip.yaml](../tasks/enrich-ip.yaml).
+| `description` | yes | English text, returned unchanged (max 100 characters) |
 
-```yaml
-name: ip                       # task name: 1–32 chars, lowercase, a–z 0–9 - _
-kind: lookup                   # lookup | submit
-description: "Enrich an IP address"   # shown as-is; never translated
-accepts: [ipv4, ipv6]          # IoC types
-timeout_seconds: 15
-verdict:
-  strategy: worst              # worst | weighted
-  # weights: {abuseipdb: 2, shodan: 1}   # only for `weighted`
-providers:
-  - name: local_intel
-  - name: abuseipdb
-    params: {max_age_days: 90}
-  - name: shodan
-    optional: true             # silently skip if not configured, instead of listing it as "not configured"
-```
-
-| Key | Required | Meaning |
-|---|---|---|
-| `name` | yes | Unique; the `{task}` of `POST /v1/tasks/{task}` |
-| `kind` | yes | `lookup` may only call `lookup()`. `submit` may call `submit()` and is refused for queries at AMBER or higher |
-| `description` | yes | English text, returned unchanged |
 | `accepts` | yes | One or more IoC types from [architecture.md §4](architecture.md#4-data-model) |
-| `timeout_seconds` | no | Overrides `RAVN_TASK_TIMEOUT_SECONDS` |
-| `verdict.strategy` | no (`worst`) | How provider verdicts are combined |
-| `providers[].name` | yes | A provider name from [providers.md](providers.md) |
-| `providers[].params` | no | Provider-specific parameters |
-| `providers[].optional` | no (`false`) | Hide this provider when it is not configured |
+
+`ravn --check` validates every file at startup and in CI. A lookup that loads is an MCP tool
+automatically (ADR-0012), so nothing else needs changing.
+
+## Provider files (ADR-0028)
+
+Ravn holds the intelligence-service API keys and performs the queries centrally, so bots never
+need their own service keys. Each provider is one YAML file; built-ins live in `providers/` in
+the image, `RAVN_PROVIDERS_DIR` can add or override them. Example:
+[providers/example.yaml](../providers/example.yaml).
+
+```yaml
+name: virustotal                  # unique; shows up in the answer's entries[]
+description: "VirusTotal"        # max 100 characters
+base_url: "https://www.virustotal.com"   # https only — the key must never leave this host
+accepts: [ipv4, ipv6, domain, url, md5, sha1, sha256, sha512]
+auth_header: "x-apikey"           # header the key is sent in
+# auth_scheme: "Bearer"            # optional prefix for the key value
+key_env: "RAVN_PROVIDER_VT_API_KEY"  # env var or /run/secrets/ravn_provider_vt_api_key
+path_template: "/api/v3/{ioc_type}s/{value}"   # GET; {ioc_type} and {value} are substituted
+verdict_path: "data.attributes.last_analysis_stats.malicious"  # dot path into the JSON response
+verdict_map:                      # provider value -> verdict (malicious|suspicious|harmless|unknown)
+  malicious: malicious
+timeout_seconds: 10
+```
+
+| Key | Required | Meaning |
+
+|---|---|---|
+
+| `name` | yes | Unique; the `provider` field of the answer's `entries[]` |
+
+| `description` | yes | English text (max 100 characters) |
+
+| `base_url` | one of the two | `https://` only; the key is sent to this host and no other |
+
+| `base_url_env` | one of the two | Env var / Docker secret holding the base URL (self-hosted services such as DependencyTrack, still `https://`). Unset: the provider answers `status: "not_configured"` |
+
+| `method` | no | `GET` (default) or `POST` |
+
+| `body_json` | POST only | POST body as a JSON object; keys and values are templates (`{ioc_type}`, `{value}`) |
+
+| `body_form` | POST only | POST body as urlencoded form fields; keys and values are templates. Exactly one of `body_json`/`body_form` when `method: POST` |
+
+| `accepts` | yes | IoC types this provider answers |
+
+| `auth_header` | no | Header carrying the key (needs `key_env`) |
+
+| `auth_scheme` | no | Optional prefix for the key value (e.g. `Bearer`) |
+
+| `auth_query_param` | no | Query parameter carrying the key instead of a header (e.g. Shodan's `key`; needs `key_env`) |
+
+| `key_env` | no | Env var / Docker secret holding the API key; the value is redacted from all logs. Set but empty: `status: "not_configured"`. **Unset: a keyless public provider** (crt.sh, CAA via DoH, Cert Spotter) that runs unauthenticated |
+
+| `path_template` | yes | Request path; `{ioc_type}` and `{value}` are substituted (URL-encoded) |
+
+| `path_map` | no | Per-IoC-type path templates (key = IoC type) overriding `path_template` — for APIs whose endpoint differs per type (VirusTotal: `/ip_addresses` vs `/domains` vs `/files`). A value may be a **list**: each path is queried and the answers merge into one entry with `data` keyed by path (HIBP: `breachedaccount` + `pastedaccount` for one email) |
+
+| `verdict_path` | no | Dot path into the JSON response; empty = enrichment only, verdict stays `unknown` |
+
+| `verdict_map` | no | String response value → verdict mapping; unmapped values become `unknown` |
+
+| `verdict_thresholds` | no | Numeric verdict → minimum value at `verdict_path` (e.g. VirusTotal's malicious-engine count: `malicious: 5, suspicious: 1`); the most severe reached threshold wins |
+
+| `timeout_seconds` | no | Per-request timeout (default 10) |
+
+`ravn --check` validates every provider file at startup and in CI. A lookup's verdict is the
+worst of its providers' verdicts.
+
+Shipped providers (one file each): `abuseipdb`, `ipinfo`, `shodan`, `criminalip`, `c99`,
+`urlscan`, `urlquery`, `virustotal`, `abusech` (ThreatFox), `malwarebazaar`, `malpedia`, `nvd`,
+`vulncheck`, `github` (Advisory Database), `dependencytrack`, `otx`, `hibp` (breach +
+infoleak/paste search in one provider), plus the keyless
+domain checkers `certsh` (crt.sh), `caa` (CAA records via DNS-over-HTTPS) and `ctlogs` (Cert
+Spotter CT logs), and the inert `example` template. **MISP, FreshRSS, CIRCL and Mnemonic are
+removed as providers** (TODO lists them as future providers) — feed sources / dropped. c99,
+urlquery, malpedia, vulncheck and DependencyTrack have best-effort endpoint shapes or empty
+keys — verify against the live APIs before relying on their data (a wrong endpoint shows up as
+an `http` status entry, never as a failed lookup).
+
+## Removed configuration
+
+Gone with ADR-0022/0023 and **not coming back**: `feeds.yaml`, `subscribers.yaml`, the reply cache
+settings (`RAVN_CACHE_TTL`, …), the circuit breaker, the provider reachability probe and the
+per-provider overrides — feed ingestion and alerting live in the bot applications. Provider
+credentials are **not** removed anymore (ADR-0028): they come from each provider file's `key_env`.
+Unknown `RAVN_*` variables are ignored, so an old `.env` still starts.

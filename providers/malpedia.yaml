@@ -1,0 +1,11 @@
+# Malpedia (ADR-0028). Key: RAVN_MALPEDIA_API_KEY (empty in .env -> not_configured until set).
+# Endpoint shape is best-effort — verify against the live API before relying on the data.
+name: malpedia
+description: "Malpedia malware sample lookup"
+base_url: "https://malpedia.caad.ub.pt"
+accepts: [md5, sha1, sha256]
+auth_header: "Authorization"
+auth_scheme: "Bearer"
+key_env: "RAVN_MALPEDIA_API_KEY"
+path_template: "/api/get/sample?hash={value}"
+timeout_seconds: 15

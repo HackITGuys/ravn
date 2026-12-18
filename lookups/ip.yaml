@@ -1,0 +1,7 @@
+# Endpoint: POST /v1/lookup/ip  {"value": "203.0.113.42"}
+# The value may also be a CIDR block or an a-b range, up to RAVN_CIDR_MAX_ADDRESSES.
+# Schema: docs/configuration.md#lookup-files
+
+name: ip
+description: "Recognise an IP address, a CIDR block or a range"
+accepts: [ipv4, ipv6]

@@ -1,174 +1,86 @@
 # Ravn
 
-**HackITGuys' threat-intelligence enrichment API.** Send Ravn an IP address, domain, URL, file hash, CVE or a block of text. It asks a set of OSINT and commercial intelligence sources in parallel and returns one combined answer over HTTP.
+**HackITGuys' threat-intelligence API core.** Send Ravn an indicator — an IP address (or CIDR
+block/range), a domain, a URL, a file hash, a CVE, a KB number — and it recognises it and answers
+over HTTP. A block of text becomes a task: with a `callback_url` Ravn answers `202` with an id
+straight away and delivers the results signed on the callback; without one it holds the
+connection and answers the finished task on the same session.
 
-> *Ravn* is Norwegian for raven. In Norse myth, Odin's ravens flew out over the world every day and came back to tell him what they had seen. Ravn does the same with indicators of compromise.
+Ravn is the **central gateway to the intelligence services** (ADR-0028): it holds the provider
+API keys (env or `/run/secrets`, redacted from logs) and performs the queries itself, so bots
+and MCP clients authenticate to Ravn once and never need their own service keys. Feed ingestion
+and alerting live in **bot applications** outside Ravn: bots call the API (REST, or MCP for
+assistants) and receive signed answers on a callback URL
+([ADR-0025](docs/adr/0025-fire-and-forget-bots-lookup-cache.md),
+[docs/bots.md](docs/bots.md)).
 
-**Status:** v0.1. Implemented:
+> *Ravn* is Norwegian for raven. In Norse myth, Odin's ravens flew out over the world every day
+> and came back to tell him what they had seen. Ravn does the same with indicators of
+> compromise — the bots are the ravens' wings.
 
-- the FastAPI service: eight lookup tasks over one HTTP API
-- the phase-1 sources
-- STIX/TAXII/MISP support and TLP management
+**Start here:** [docs/SIMPLE.md](docs/SIMPLE.md) — the simple six-step guide: create the
+post-quantum key pair, set the `.env` variables, query manually with curl, connect OpenClaw to
+the MCP endpoint, deploy the service, and what the CI/CD pipeline does.
 
-Ravn has one interface, the HTTP API. It has no chat bot, no CLI and no MCP server, and it writes its own text in English only ([ADR-0008](docs/adr/0008-remove-chat-interfaces.md)). Scope and API references are in [docs/project-description.md](docs/project-description.md). The image build runs in CI and has not been tested outside it yet.
+## What it is
 
----
+- One HTTP service (port 8080): REST API under `/v1`, bot surface under `/bot`, MCP at `/mcp`,
+  health endpoints. Everything but `/healthz`, `/readyz`, `/health` and `/v1/bot/jwks` needs a
+  bearer token.
+- Six lookup functions ship (`ip`, `domain`, `url`, `hash`, `vulnerability`, `email`), defined as YAML
+  in `lookups/` — adding one needs no Python. Each lookup is fanned out to the configured
+  **providers** (YAML in `providers/`, keys held centrally by Ravn, ADR-0028) and the answer
+  carries one `entries[]` verdict per provider. Repeat questions are answered from a
+  per-indicator lookup cache; results are not stored by id (ADR-0025).
+- Fire-and-forget tasks with signed, piece-by-piece callback deliveries (ADR-0022/0025).
+- Managed tokens (`RAVN_ADMIN_SECRET` → `/v1/tokens`) and **signed bot credentials** — ML-DSA-65
+  post-quantum bearer tokens and unique webhook URLs, 1–365 days or forever, verified with the
+  central public key on every request (ADR-0026/0027, [docs/api-tokens.md](docs/api-tokens.md),
+  [PLAN-TOKENIZATION.md](PLAN-TOKENIZATION.md)).
+- MCP over Streamable HTTP for AI assistants (ADR-0012) — the 2026-07-28 MCP spec has no
+  WebSocket transport, so bots use REST, not WebSockets (ADR-0025).
+- Events log to stdout/stderr so `docker logs` catches everything; optional rotating JSONL file.
 
-## Why Ravn exists
-
-- **One API, many sources.** Analysts should not have to open twenty browser tabs to triage one indicator.
-- **One engine, many callers.** The same tasks answer scripts, playbooks and AI assistants over HTTP.
-- **Built to outlive its tools.** Ravn is mostly developed with AI coding assistants. Those tools could become unavailable, restricted or embargoed one day. If that happens, the project must still be easy for humans to read, build, run and extend.
-
-## Design principles
-
-1. **Maintainable without AI.**
-   - Plain, conventional, strictly typed Python.
-   - Every decision recorded as an ADR.
-   - Dependencies locked with hashes.
-   - Tests that never touch live APIs.
-   - No LLM needed at runtime.
-2. **Safe by default.**
-   - Everything a source returns is treated as untrusted: escaped and length-limited.
-   - Ravn never fetches a user-supplied URL itself.
-3. **TLP and OPSEC aware.**
-   - Every result carries a [Traffic Light Protocol](docs/architecture.md#9-traffic-light-protocol-tlp) label, so analysts know how far they may share it.
-   - Sensitive queries are never sent to services that publish them.
-4. **Configuration over code.** Enrichment tasks are YAML files. Adding a task that combines existing sources needs no Python.
-5. **Open source.** Ravn is MIT-licensed, and every library it depends on is open source or free to use ([ADR-0003](docs/adr/0003-sdk-policy.md)).
-
-## Features (v1)
-
-- **One API:**
-  - `GET /v1/tasks` lists the tasks, their kind and what each one accepts.
-  - `POST /v1/tasks/{task}` runs one task against one indicator.
-  - `POST /v1/extract` pulls every IoC out of a text (up to `RAVN_EXTRACT_MAX_IOCS`) and enriches each one.
-  - `GET /v1/results/{id}/{fmt}` returns a stored result as STIX or MISP.
-  - Bearer token on every `/v1` call ([ADR-0006](docs/adr/0006-open-access.md)).
-- **IoC handling:**
-  - Recognises and refangs IPv4/IPv6 addresses, domains, URLs, MD5/SHA1/SHA256/SHA512 hashes, email addresses, CVE IDs, ASNs, Bitcoin addresses and ATT&CK IDs.
-  - Rejects private and reserved addresses.
-- **Enrichment:**
-  - Sources are queried in parallel, each with its own timeout.
-  - You get a summary verdict, one entry per source and links to the provider's own web UI.
-  - If a source fails, the answer is partial and says which sources failed.
-- **Threat-intel formats:**
-  - STIX 2.1 import and export.
-  - TAXII 2.1 feed polling.
-  - MISP search, import and export.
-  - A local intel store that every lookup checks first.
-- **Open to the whole team:** the API token is the only gate. Anyone who holds it can run every task and read every result, TLP:RED included ([ADR-0006](docs/adr/0006-open-access.md)).
-- **TLP management:** every result is labelled with its TLP, queries can be labelled for OPSEC, and exports carry TLP markings.
-- **Operations:**
-  - RFC 5424 log levels 0–7, default NOTICE, with JSONL log files.
-  - `/healthz` and `/readyz` endpoints.
-  - Optional Prometheus metrics on `/metrics`.
-
-## Tasks and endpoints
-
-Every task is a YAML file in `tasks/`. There are eight, and each is a lookup.
-
-| Task | Endpoint | What it answers |
-|---|---|---|
-| `attack` | `POST /v1/tasks/attack` | MITRE ATT&CK technique, tactic, group or software |
-| `c99` | `POST /v1/tasks/c99` | c99.nl: subdomains, WHOIS, WAF, reverse IP, Tor, reputation and phone lookups |
-| `cve` | `POST /v1/tasks/cve` | CVSS, EPSS, KEV status and exploit intel for a CVE |
-| `domain` | `POST /v1/tasks/domain` | Reputation, scan reports and prior sightings for a domain |
-| `hash` | `POST /v1/tasks/hash` | Malware reports and YARA matches for a file hash |
-| `ip` | `POST /v1/tasks/ip` | Reputation, network owner, open services and abuse reports for an IP |
-| `misp` | `POST /v1/tasks/misp` | Search our MISP instance |
-| `url` | `POST /v1/tasks/url` | Reputation and existing scan reports for a URL |
-
-The full catalogue, including the sources behind each task and how TLP applies, is in [docs/commands.md](docs/commands.md).
-
-## Running Ravn
-
-Ravn ships as one multi-arch (amd64/arm64) Docker image, built by GitHub Actions and published to GitHub Container Registry. The entrypoint is the server itself, so there is no subcommand.
+## Run it
 
 ```sh
-docker run -d --name ravn \
-  -e RAVN_API_TOKEN=... \
-  -e RAVN_ABUSECH_AUTH_KEY=... \
-  -v ravn-data:/data \
-  -v ./config:/config:ro \
-  -p 8080:8080 \
-  ghcr.io/hackitguys/ravn:latest
+cp env.example .env          # set RAVN_API_TOKEN, RAVN_ADMIN_SECRET, RAVN_CALLBACK_MASTER_SECRET
+docker compose run --rm ravn --check   # validate the configuration
+docker compose up -d --build          # or: docker compose up -d with the published image
 ```
 
-- `/data` holds the SQLite cache, the intel store and log files.
-- `/config` holds `feeds.yaml` (TAXII/MISP feeds). An example is in [config/](config/).
-- Port 8080 serves the API and the health endpoints. All provider and feed traffic is outbound.
-
-To validate a configuration without starting anything:
-
-```sh
-uv run ravn --check
-```
-
-That checks the environment variables, the task files and `feeds.yaml`, then exits. CI runs the same command. `python -m ravn` is equivalent to `ravn`.
-
-## Configuration
-
-All settings are `RAVN_*` environment variables. Each one can also be supplied as a Docker secret file in `/run/secrets/`. Settings for a removed feature are ignored, so an older deployment file still starts ([ADR-0008](docs/adr/0008-remove-chat-interfaces.md)).
-
-| Setting | Default | Purpose |
-|---|---|---|
-| `RAVN_API_TOKEN` | — | Bearer token for the API. Unset, every `/v1` call is refused |
-| `RAVN_<PROVIDER>_API_KEY` | — | Credentials for a source. A source without its credentials is disabled automatically |
-| `RAVN_LOG_LEVEL` | `NOTICE` | 0–7 or a name (`EMERGENCY` … `DEBUG`) |
-| `RAVN_LOG_FILE` | — | Path to a rotating JSONL log file |
-| `RAVN_METRICS_ENABLED` | `false` | Expose Prometheus `/metrics` |
-
-The full reference, including the YAML schemas, is in [docs/configuration.md](docs/configuration.md). A starting template is in [env.example](env.example).
-
-## Tech stack
-
-| Area | Choice |
-|---|---|
-| Language | Python 3.14, managed with **uv** (`uv.lock` committed) |
-| API / config | FastAPI · Pydantic + pydantic-settings · uvicorn |
-| HTTP / quotas | httpx · aiolimiter |
-| Threat-intel formats | stix2 · taxii2-client · MISP REST API (httpx) |
-| Quality | ruff · mypy (strict) · pytest · respx |
-| Image | `python:3.14-alpine`, non-root |
+Development from a checkout: `uv sync`, `uv run pytest`, `uv run ruff check .`, `uv run mypy`,
+`uv run ravn --check`, `uv run ravn`. See [docs/SIMPLE.md](docs/SIMPLE.md) for all of it, including
+Kubernetes and CI/CD.
 
 ## Documentation
 
 | Document | Contents |
 |---|---|
-| [docs/project-description.md](docs/project-description.md) | Current scope: the API as the product, the service catalogue with public API references, Microsoft CVE and KB lookups |
-| [docs/requirements.md](docs/requirements.md) | Numbered functional and non-functional requirements with acceptance criteria |
-| [docs/architecture.md](docs/architecture.md) | Components, data model, TLP, security model, logging |
-| [docs/providers.md](docs/providers.md) | Every intelligence source: capabilities, auth, cost, rate limits, TLP, phase |
-| [docs/commands.md](docs/commands.md) | Task catalogue and example output |
-| [docs/configuration.md](docs/configuration.md) | Environment variables, secrets, `feeds.yaml`, task files |
+| [docs/SIMPLE.md](docs/SIMPLE.md) | The simple guide: keys, .env, manual queries, OpenClaw MCP, deploy, CI/CD |
+| [docs/deploy-kubernetes.md](docs/deploy-kubernetes.md) | Kustomize deployment on Kubernetes (`deploy/kustomize/`) loading the prebuilt CI image by digest, and the CI release pipeline |
+| [docs/commands.md](docs/commands.md) | Endpoint catalogue with example payloads |
+| [docs/configuration.md](docs/configuration.md) | Environment variables, secrets, lookup files, the image |
+| [docs/bots.md](docs/bots.md) | The bot contract: callbacks, signatures, `/bot/*` |
+| [docs/api-tokens.md](docs/api-tokens.md) | Token and signed bot credential management |
+| [docs/architecture.md](docs/architecture.md) | Components, data model, security model, logging |
 | [docs/adr/](docs/adr/) | Architecture decision records |
-| [TODO.md](TODO.md) | Missing and planned work, in brief |
+| [PLAN-TOKENIZATION.md](PLAN-TOKENIZATION.md) | The signed bot access plan (implemented, ADR-0026/0027) |
+| [TODO.md](TODO.md) | Open and planned work |
 | [CLAUDE.md](CLAUDE.md) | Conventions for contributors and AI assistants |
 
-## Roadmap
+## Tech stack
 
-- **v1:**
-  - The REST API and the eight lookup tasks in [docs/commands.md](docs/commands.md), with the phase-1 sources from [providers.md](docs/providers.md).
-  - STIX/TAXII/MISP support and TLP management.
-- **v1.x:**
-  - Phase-2 sources and submit tasks (URL scans, MISP/ThreatFox submissions).
-
-Open and planned work, in brief, is tracked in [TODO.md](TODO.md).
+Python 3.14 + uv (locked, PURL-named in the SBOM) · FastAPI + Pydantic + uvicorn · the official
+`mcp` SDK (Streamable HTTP) · ML-DSA-65 via `cryptography` · SQLite (+ optional Redis for the
+event log) · ruff + mypy (strict) + pytest + respx · `python:3.14-alpine` image, non-root,
+consumed by digest (ADR-0021). CI (`.github/workflows/build.yml`) runs lint/types/tests and
+builds a signed, SBOM-attested multi-arch image to GHCR.
 
 ## Contributing
 
-Read [CLAUDE.md](CLAUDE.md) first: it is written for human contributors as much as for AI assistants. The repository also ships Claude Code helpers in [.claude/](.claude/):
-
-- **Agents:**
-  - `vulnerability-investigator`: security review of code and design
-  - `docs-keeper`: keeps the docs in sync with the code
-  - `test-engineer`: fixture-based tests
-- **Skills:**
-  - `add-provider`: adds a new intelligence source end to end
-  - `add-task`: adds a new enrichment task
-
-None of these helpers are needed to work on the project. Every procedure they follow is also written down in the docs.
+Read [CLAUDE.md](CLAUDE.md) first: it is written for human contributors as much as for AI
+assistants.
 
 ## License
 

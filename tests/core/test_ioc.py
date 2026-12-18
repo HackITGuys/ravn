@@ -12,6 +12,7 @@ from ravn.core.ioc import (
     extract_iocs,
     normalise,
     parse_ioc,
+    parse_ip_targets,
     refang,
 )
 from ravn.core.models import IoC, IoCType
@@ -46,6 +47,8 @@ BECH32_BTC = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"
         ("+3161234567890123456", None),
         (GENESIS_BTC, IoCType.BTC),
         (BECH32_BTC, IoCType.BTC),
+        ("KB5034441", IoCType.KB),
+        ("kb5034441", IoCType.KB),
         ("hello", None),
         ("invoice", None),
     ],
@@ -219,3 +222,222 @@ def test_extract_ignores_file_names_unless_defanged() -> None:
 )
 def test_normalise(ioc_type: IoCType, raw: str, expected: str | None) -> None:
     assert normalise(ioc_type, raw) == expected
+
+
+def test_kb_numbers_are_recognised_and_upper_cased() -> None:
+    """`/v1/lookup/vulnerability` takes KB numbers as well as CVEs."""
+    assert parse_ioc("kb5034441").value == "KB5034441"
+    assert parse_ioc("KB5034441").type is IoCType.KB
+    assert normalise(IoCType.KB, "KB5034441") == "KB5034441"
+    assert normalise(IoCType.KB, "KB12") is None  # too short to be a real article
+
+
+# --- ip targets: one address, a CIDR block, a range ----------------------------------------
+
+
+def test_a_single_address_is_one_target() -> None:
+    targets = parse_ip_targets("8.8.8[.]8", limit=16)
+    assert [t.value for t in targets] == ["8.8.8.8"]
+
+
+def test_a_cidr_block_expands_to_its_usable_hosts() -> None:
+    assert [t.value for t in parse_ip_targets("8.8.8.0/30", limit=16)] == ["8.8.8.1", "8.8.8.2"]
+    assert [t.value for t in parse_ip_targets("8.8.8.8/32", limit=16)] == ["8.8.8.8"]
+    assert [t.value for t in parse_ip_targets("2606:4700::/127", limit=16)] == [
+        "2606:4700::",
+        "2606:4700::1",
+    ]
+
+
+def test_a_range_expands_inclusively() -> None:
+    targets = parse_ip_targets("8.8.8.1-8.8.8.3", limit=16)
+    assert [t.value for t in targets] == ["8.8.8.1", "8.8.8.2", "8.8.8.3"]
+    assert [t.value for t in parse_ip_targets("2606:4700::1-2606:4700::3", limit=16)] == [
+        "2606:4700::1",
+        "2606:4700::2",
+        "2606:4700::3",
+    ]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "8.8.8.0/24",  # more than the limit
+        "2606:4700::/64",  # vast, and must not be materialised
+        "8.8.8.9-8.8.8.1",  # backwards
+        "8.8.8.1-2606:4700::1",  # mixed families
+        "8.8.8.1-9",  # shorthand is not accepted
+        "10.0.0.0/30",  # private, so refused like a single private address
+        "8.8.8.0/33",  # not a prefix length
+        "8.8.8.8-",  # missing end
+        "-8.8.8.8",  # missing start
+        "",  # empty
+    ],
+)
+def test_oversized_or_invalid_targets_are_refused(value: str) -> None:
+    with pytest.raises(IoCError):
+        parse_ip_targets(value, limit=16)
+
+
+# --- edge cases: lengths, refang variants, hash/IP/domain corners, target boundaries -----
+
+
+def test_the_value_length_limit_is_2048_and_inclusive() -> None:
+    """MAX_VALUE_LENGTH: 2048 characters are accepted, 2049 are refused as too long."""
+    base = "http://example.com/"
+    assert len(parse_ioc(base + "a" * (2048 - len(base))).value) == 2048
+    with pytest.raises(IoCError, match="too long"):
+        parse_ioc(base + "a" * (2049 - len(base)))
+
+
+@pytest.mark.parametrize(
+    ("defanged", "refanged"),
+    [
+        ("h**ps://example[.]com", "https://example.com"),
+        ("example{dot}com", "example.com"),
+        ("user(at)example{at}example[.]com".replace("(at)example{at}", "[@]"), "user@example.com"),
+        ("fxp[://]example[.]com/f", "ftp://example.com/f"),
+        ("HXXP[://]EXAMPLE[.]COM", "http://EXAMPLE.COM"),
+        ("hxxp", "hxxp"),  # a bare scheme word without :// is left alone
+    ],
+)
+def test_refang_more_variants(defanged: str, refanged: str) -> None:
+    """FR-IOC-02: hxxp, [.], (.), {..}, [dot], [:], [@], fxp and escaped dots."""
+    assert refang(defanged) == refanged
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["a" * 31, "a" * 33, "a" * 39, "a" * 41, "a" * 63, "a" * 65, "a" * 127, "a" * 129, "g" * 32],
+)
+def test_hashes_of_the_wrong_length_are_not_hashes(value: str) -> None:
+    """FR-IOC-03: only 32/40/64/128 hex characters are hashes; anything else is not one."""
+    assert detect(value) is None
+
+
+def test_an_uppercase_hash_is_normalised_to_lowercase() -> None:
+    ioc = parse_ioc("A" * 64)
+    assert ioc.type is IoCType.SHA256 and ioc.value == "a" * 64
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("2606:4700::1", IoCType.IPV6),
+        ("2606:4700:0:0:0:0:0:1", IoCType.IPV6),  # long form
+        ("2606:4700::0001", IoCType.IPV6),  # zero-padded
+        ("1.2.3.4.5", None),  # too many octets, and not a domain
+        ("256.1.1.1", None),
+        ("c0ffee", None),  # hex but not a hash length, not an IP, no dot
+        ("deadbeef" * 4, IoCType.MD5),  # 32 hex chars are an MD5, not a name
+    ],
+)
+def test_detect_ip_and_ambiguous_edges(value: str, expected: IoCType | None) -> None:
+    assert detect(value) is expected
+
+
+def test_ipv6_normalisation_and_public_check() -> None:
+    assert parse_ioc("2606:4700:0000::0001").value == "2606:4700::1"
+    assert parse_ioc("[2606:4700::1]").value == "2606:4700::1"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2001:db8::1",  # documentation range
+        "::ffff:10.0.0.1",  # v4-mapped private
+        "ff02::1",  # multicast
+        "::",  # unspecified
+        "240.0.0.1",  # reserved (240.0.0.0/4)
+        "255.255.255.255",  # broadcast
+        "198.18.0.1",  # benchmarking range
+    ],
+)
+def test_non_public_ips_are_rejected(value: str) -> None:
+    """FR-IOC-03: reserved, multicast, mapped-private and documentation addresses stay out."""
+    with pytest.raises(IoCError, match=r"Private, reserved|Private|reserved"):
+        parse_ioc(value)
+
+
+def test_idn_domains_become_punycode_and_broken_idns_are_rejected() -> None:
+    assert parse_ioc("Bücher.Example").value == "xn--bcher-kva.example"
+    with pytest.raises(IoCError):
+        parse_ioc("exämple!.com")
+    with pytest.raises(IoCError):
+        parse_ioc("a" * 64 + ".example.com")  # one label longer than 63 characters
+    with pytest.raises(IoCError):
+        parse_ioc("example." + "a" * 250 + ".com")  # longer than 253 characters in total
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("http://example.com:8080/x", "http://example.com:8080/x"),
+        ("HTTP://EXAMPLE.COM/Path", "http://example.com/Path"),
+        ("http://[2606:4700::1]/x", "http://[2606:4700::1]/x"),
+        ("ftp://example.com/f", "ftp://example.com/f"),
+        ("http://example.com:99999/", None),  # port out of range
+        ("http://example.com:abc/", None),  # port not a number
+        ("javascript:alert(1)", None),  # not a fetchable scheme
+        ("file:///etc/passwd", None),  # never a URL we would look up
+        ("http://", None),  # no host
+    ],
+)
+def test_url_edges(raw: str, expected: str | None) -> None:
+    assert normalise(IoCType.URL, raw) == expected
+    if expected is None:
+        with pytest.raises(IoCError):
+            parse_ioc(raw)
+
+
+def test_email_domain_must_be_public() -> None:
+    with pytest.raises(IoCError):
+        parse_ioc("user@printer.lan")
+    assert parse_ioc("User@Example.COM").value == "user@example.com"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("KB12345", "KB12345"),  # five digits: the shortest KB number
+        ("KB123456789", None),  # nine digits: too long
+        ("CVE-2021-442", None),  # three digits after the dash
+        ("CVE-2021-44228", "CVE-2021-44228"),  # four or more digits are fine
+        ("CVE-12345-123456", None),  # five-digit year
+        ("AS0", "AS0"),
+        ("AS4294967296", None),  # 2**32 and above are not real ASNs
+        ("as15169", "AS15169"),
+    ],
+)
+def test_identifier_boundaries(raw: str, expected: str | None) -> None:
+    """FR-IOC-01/07: KB/CVE/ASN shapes have hard edges; outside them the input is unusable."""
+    if expected is None:
+        with pytest.raises(IoCError):
+            parse_ioc(raw)
+    else:
+        assert parse_ioc(raw).value == expected
+
+
+def test_cidr_and_range_limits_are_inclusive() -> None:
+    """FR-IOC-06: exactly `limit` addresses are fine, one more is a refusal."""
+    assert len(parse_ip_targets("8.8.8.0/29", limit=6)) == 6  # /29 has 6 usable hosts
+    with pytest.raises(IoCError) as info:
+        parse_ip_targets("8.8.8.0/29", limit=5)
+    assert info.value.params == {"count": "6", "limit": "5"}
+    assert len(parse_ip_targets("8.8.8.1-8.8.8.16", limit=16)) == 16
+    with pytest.raises(IoCError) as info:
+        parse_ip_targets("8.8.8.1-8.8.8.16", limit=15)
+    assert info.value.params == {"count": "16", "limit": "15"}
+    assert len(parse_ip_targets("8.8.8.0/31", limit=2)) == 2  # a point-to-point link
+
+
+def test_a_huge_cidr_is_refused_before_it_is_materialised() -> None:
+    """FR-IOC-06: the count is checked first, so a /8 answers immediately with the count."""
+    with pytest.raises(IoCError) as info:
+        parse_ip_targets("8.0.0.0/8", limit=16)
+    assert info.value.params["count"] == str(2**24 - 2)  # hosts of a /8, never materialised
+
+
+def test_extract_with_limit_zero_returns_everything_as_skipped() -> None:
+    iocs, skipped = extract_iocs("8.8.8.8 1.1.1.1", limit=0)
+    assert iocs == [] and skipped == 2

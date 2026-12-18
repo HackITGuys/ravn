@@ -1,0 +1,39 @@
+# Ravn base manifest. The image is the prebuilt release image from GHCR; the base pins the
+# `latest` tag and every overlay MUST pin the released digest instead (ADR-0021) —
+# see deploy/kustomize/overlays/openclaw and scripts/pin-image-digest.sh.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - deployment.yaml
+  - service.yaml
+
+images:
+  - name: ghcr.io/hackitguys/ravn
+    newTag: latest
+
+# Non-secret settings.
+configMapGenerator:
+  - name: ravn-config
+    literals:
+      - RAVN_API_HOST=0.0.0.0
+      - RAVN_API_PORT=8080
+      - RAVN_DATA_DIR=/data
+      - RAVN_CONFIG_DIR=/config
+      - RAVN_LOG_LEVEL=NOTICE
+      - RAVN_LOG_STDOUT_FORMAT=text
+      - RAVN_METRICS_ENABLED=false
+      - RAVN_TASK_MAX_IOCS=20
+      - RAVN_CIDR_MAX_ADDRESSES=16
+      - RAVN_RESULT_RETENTION=24h
+      # RAVN_REDIS_URL is set here only for a cluster-internal Redis; overlays override it.
+      - RAVN_REDIS_URL=redis://redis:6379/0
+
+# Secrets: copy ravn-secrets.env.example to ravn-secrets.env (gitignored) and fill it in.
+secretGenerator:
+  - name: ravn-secrets
+    envs:
+      - ravn-secrets.env
+
+generatorOptions:
+  disableNameSuffixHash: true

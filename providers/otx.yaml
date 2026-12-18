@@ -1,0 +1,18 @@
+# AlienVault OTX (ADR-0028). Key: RAVN_OTX_API_KEY.
+# Pulse/indicator data — no verdict is extracted; the raw answer rides in entries[].data.
+name: otx
+description: "AlienVault OTX indicator general section"
+base_url: "https://otx.alienvault.com"
+accepts: [ipv4, ipv6, domain, url, md5, sha1, sha256]
+auth_header: "X-OTX-API-KEY"
+key_env: "RAVN_OTX_API_KEY"
+path_template: "/api/v1/indicators/domain/{value}/general"
+path_map:
+  ipv4: "/api/v1/indicators/IPv4/{value}/general"
+  ipv6: "/api/v1/indicators/IPv6/{value}/general"
+  domain: "/api/v1/indicators/domain/{value}/general"
+  url: "/api/v1/indicators/url/{value}/general"
+  md5: "/api/v1/indicators/file/{value}/general"
+  sha1: "/api/v1/indicators/file/{value}/general"
+  sha256: "/api/v1/indicators/file/{value}/general"
+timeout_seconds: 15

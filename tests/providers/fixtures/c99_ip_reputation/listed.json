@@ -1,6 +1,0 @@
-{
-  "_comment": "Synthesised c99 ipreputation response for a listed address. Shape unverified against a live key; API docs: https://api.c99.nl/",
-  "success": true,
-  "ip": "203.0.113.10",
-  "detections": ["Example Blocklist", "Another Blocklist"]
-}

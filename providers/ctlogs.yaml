@@ -1,0 +1,9 @@
+# Certificate Transparency logs via the Cert Spotter API (ADR-0028) — public, no API key
+# (keyless provider). Answers domains/FQDNs with recent issuances; the raw list rides in
+# entries[].data.
+name: ctlogs
+description: "CT logs via Cert Spotter issuances API"
+base_url: "https://api.certspotter.com"
+accepts: [domain]
+path_template: "/v1/issuances?domain={value}&include_subdomains=true&expand=dns_names"
+timeout_seconds: 30

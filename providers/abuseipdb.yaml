@@ -1,0 +1,13 @@
+# AbuseIPDB (ADR-0028). Key: RAVN_ABUSEIPDB_API_KEY (env or /run/secrets/ravn_abuseipdb_api_key).
+name: abuseipdb
+description: "AbuseIPDB IP reputation"
+base_url: "https://api.abuseipdb.com"   # https only: the key must never leave this host
+accepts: [ipv4, ipv6]
+auth_header: "Key"                      # AbuseIPDB v2 sends the key in the `Key` header
+key_env: "RAVN_ABUSEIPDB_API_KEY"
+path_template: "/api/v2/check?ipAddress={value}"
+verdict_path: "data.abuseConfidenceScore"   # 0-100 confidence score
+verdict_thresholds:
+  malicious: 75
+  suspicious: 1                          # any positive score means the IP was reported
+timeout_seconds: 10

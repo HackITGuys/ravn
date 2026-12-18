@@ -1,6 +1,8 @@
 # syntax=docker/dockerfile:1
 # Ravn container image (docs/configuration.md#the-image).
-# Base images use tags here; Dependabot keeps them current (.github/dependabot.yml).
+# Base images use minor-pinned tags; Dependabot keeps them current (.github/dependabot.yml).
+# Build locally with scripts/build-image.sh, or let CI build and push to GHCR
+# (.github/workflows/build.yml): linux/amd64 + linux/arm64, SBOM-attested, signed.
 
 FROM ghcr.io/astral-sh/uv:0.13 AS uv
 
@@ -12,28 +14,39 @@ ENV UV_COMPILE_BYTECODE=1 \
     UV_PROJECT_ENVIRONMENT=/app/.venv
 WORKDIR /src
 
-# 1. Third-party dependencies, wheels only (NFR-MAINT-02): fails if anything needs a build.
+# 1. Third-party dependencies (NFR-MAINT-02): every package in the lock installs as a
+# pre-built wheel. Each is identified by its PURL (pkg:pypi/<name>@<version>) in uv.lock and in
+# the SBOM the CI attaches to the image (ADR-0021).
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project --no-build
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --no-install-project
 
-# 2. Ravn itself.
+# 2. Ravn itself, installed non-editable, so the image carries no source checkout.
 COPY README.md LICENSE ./
 COPY src ./src
-RUN uv sync --frozen --no-dev --no-editable
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --no-editable
 
-FROM python:3.14-alpine
+FROM python:3.14-alpine AS runtime
+LABEL org.opencontainers.image.title="ravn" \
+      org.opencontainers.image.description="HackITGuys' threat-intelligence enrichment API" \
+      org.opencontainers.image.source="https://github.com/HackITGuys/ravn" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.vendor="HackITGuys"
 RUN addgroup -S -g 10001 ravn \
  && adduser -S -D -H -u 10001 -G ravn -h /app ravn \
  && mkdir -p /data /config \
  && chown ravn:ravn /data
 COPY --from=build /app/.venv /app/.venv
-COPY tasks /app/tasks
+COPY lookups /app/lookups
+COPY providers /app/providers
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     RAVN_DATA_DIR=/data \
     RAVN_CONFIG_DIR=/config \
-    RAVN_BUILTIN_TASKS_DIR=/app/tasks
+    RAVN_BUILTIN_LOOKUPS_DIR=/app/lookups \
+    RAVN_BUILTIN_PROVIDERS_DIR=/app/providers
 WORKDIR /app
 USER ravn
 VOLUME ["/data"]

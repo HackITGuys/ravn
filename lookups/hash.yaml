@@ -1,0 +1,6 @@
+# Endpoint: POST /v1/lookup/hash  {"value": "<md5|sha1|sha256|sha512>"}
+# Schema: docs/configuration.md#lookup-files
+
+name: hash
+description: "Recognise a file hash"
+accepts: [md5, sha1, sha256, sha512]

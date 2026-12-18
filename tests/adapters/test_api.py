@@ -1,122 +1,189 @@
-"""REST API (FR-IF-03, NFR-OPS-03/04) and the configuration check used by CI."""
+"""The REST API: auth, lookups, tasks, callbacks, tokens (src/ravn/adapters/api.py)."""
 
 from __future__ import annotations
 
-import shutil
-from collections.abc import Callable, Mapping
-from pathlib import Path
-from typing import Any, ClassVar
+import asyncio
+from collections.abc import Iterator
 
 import httpx
 import pytest
+import respx
+from starlette.testclient import TestClient
 
-from ravn.__main__ import _check
 from ravn.adapters.api import create_app
-from ravn.config import Settings
-from ravn.core.models import Finding, IoC, IoCType, Verdict
-from ravn.providers.base import BaseProvider, fact
+from ravn.core import callbacks as cb
+from ravn.core.callbacks import verify_signature
 from ravn.services import Services, build_services
 
-REPO = Path(__file__).resolve().parents[2]
-TOKEN = "api-token-for-tests"
-
-
-class _StubProvider(BaseProvider):
-    name: ClassVar[str] = "abuseipdb"
-    display_name: ClassVar[str] = "Stub"
-    ioc_types: ClassVar[frozenset[IoCType]] = frozenset({IoCType.IPV4})
-
-    async def lookup(self, ioc: IoC, params: Mapping[str, Any]) -> Finding:
-        return self.finding(ioc, verdict=Verdict.MALICIOUS, facts=[fact("Score", "99")])
+ADMIN = {"Authorization": "Bearer test-admin"}
+TOKEN = {"Authorization": "Bearer test-token"}
 
 
 @pytest.fixture
-def services(settings_factory: Callable[..., Settings]) -> Services:
-    built = build_services(settings_factory(api_token=TOKEN), database=":memory:")
-    stub = _StubProvider(built.settings, built.http)
-    built.engine.providers = {"abuseipdb": stub}
-    return built
+def client(services: Services) -> Iterator[TestClient]:
+    with TestClient(create_app(services)) as c:
+        yield c
 
 
-def _client(app: Any) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://ravn")
+def test_health_endpoints_are_open(client: TestClient) -> None:
+    assert client.get("/healthz").status_code == 200
+    assert client.get("/readyz").status_code == 200
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.json()["event_log"] == "redis"  # the fixture wires FakeRedis
 
 
-async def test_health_and_auth(services: Services) -> None:
-    async with _client(create_app(services)) as client:
-        assert (await client.get("/healthz")).json() == {"status": "ok"}
-        assert (await client.get("/readyz")).status_code == 200
-        assert (await client.get("/v1/tasks")).status_code == 401
-        bad = await client.get("/v1/tasks", headers={"Authorization": "Bearer nope"})
-        assert bad.status_code == 401
-        ok = await client.get("/v1/tasks", headers={"Authorization": f"Bearer {TOKEN}"})
-        names = {t["name"] for t in ok.json()}
-        assert {"ip", "hash", "cve", "misp"} <= names  # every task, no filter
-        assert (await client.get("/metrics")).status_code == 404  # off by default
+def test_v1_requires_a_bearer_token(client: TestClient) -> None:
+    assert client.get("/v1/lookups").status_code == 401
+    assert client.get("/v1/lookups", headers=TOKEN).status_code == 200
+    assert client.get("/v1/lookups", headers={"Authorization": "Bearer wrong"}).status_code == 401
 
 
-async def test_run_task_and_export(services: Services) -> None:
-    auth = {"Authorization": f"Bearer {TOKEN}"}
-    async with _client(create_app(services)) as client:
-        response = await client.post("/v1/tasks/ip", json={"value": "8.8.8.8"}, headers=auth)
-        assert response.status_code == 200
-        body = response.json()
-        assert body["verdict"] == "malicious"
-        assert set(body["request"]) == {"task", "query_tlp"}  # no caller context
-        stix = await client.get(f"/v1/results/{body['id']}/stix", headers=auth)
-        assert stix.status_code == 200 and stix.json()["type"] == "bundle"
-        unknown = await client.post("/v1/tasks/nosuch", json={"value": "x"}, headers=auth)
-        assert unknown.status_code == 403
-        invalid = await client.post("/v1/tasks/ip", json={"value": "10.0.0.1"}, headers=auth)
-        assert invalid.status_code == 422
+def test_list_and_get_lookup_functions(client: TestClient) -> None:
+    names = {f["name"] for f in client.get("/v1/lookups", headers=TOKEN).json()}
+    assert names == {"ip", "domain", "url", "hash", "vulnerability", "email"}
+    detail = client.get("/v1/lookup/ip", headers=TOKEN).json()
+    assert detail["accepts"] == ["ipv4", "ipv6"]
+    assert client.get("/v1/lookup/nope", headers=TOKEN).status_code == 404
 
 
-async def test_api_without_a_token_refuses_every_call(
-    settings_factory: Callable[..., Settings],
-) -> None:
-    """FR-ACC-08: without RAVN_API_TOKEN there is no API access at all (fail closed)."""
-    built = build_services(settings_factory(), database=":memory:")
-    try:
-        async with _client(create_app(built)) as client:
-            assert (await client.get("/healthz")).status_code == 200
-            assert (await client.get("/v1/tasks")).status_code == 401
-            response = await client.get("/v1/tasks", headers={"Authorization": "Bearer x"})
-            assert response.status_code == 401
-    finally:
-        await built.aclose()
-
-
-async def test_metrics_can_be_enabled(services: Services) -> None:
-    services.settings.metrics_enabled = True
-    async with _client(create_app(services)) as client:
-        response = await client.get("/metrics")
-    assert response.status_code == 200 and "ravn_task_runs_total" in response.text
-
-
-def test_check_validates_the_example_configuration(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """`ravn --check` is what CI runs against config/feeds.example.yaml."""
-    shutil.copy(REPO / "config" / "feeds.example.yaml", tmp_path / "feeds.yaml")
-    settings = Settings(config_dir=tmp_path, builtin_tasks_dir=REPO / "tasks")
-    _check(settings)
-    output = capsys.readouterr().out
-    assert "8 tasks, 4 feeds" in output
-    assert "RAVN_API_TOKEN is not set" in output
-
-    _check(settings.model_copy(update={"api_token": TOKEN}))
-    assert "RAVN_API_TOKEN" not in capsys.readouterr().out
-
-
-def test_check_rejects_a_broken_task_file(tmp_path: Path) -> None:
-    tasks = tmp_path / "tasks"
-    tasks.mkdir()
-    (tasks / "bad.yaml").write_text(
-        "name: bad\nkind: lookup\ndescription: broken\naccepts: [ipv4]\n"
-        "providers:\n  - name: no_such_provider\n",
-        encoding="utf-8",
+def test_lookup_runs_and_is_cached(client: TestClient) -> None:
+    response = client.post("/v1/lookup/ip", headers=TOKEN, json={"value": "8.8.8.8"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["targets"] == 1
+    assert body["results"][0]["ioc"]["value"] == "8.8.8.8"
+    assert body["results"][0]["verdict"] == "unknown"
+    # the enriched answer: one entry per provider accepting ipv4 (none have keys set here)
+    by_provider = {e["provider"]: e for e in body["entries"]}
+    assert "example" in by_provider and "virustotal" in by_provider
+    assert by_provider["example"]["status"] == "not_configured"
+    # the entry names the missing env var but never carries a key value
+    assert "RAVN_PROVIDER_EXAMPLE_API_KEY=" not in str(body["entries"])
+    assert body["callback_secret"] is None
+    # a repeat question is answered from the lookup cache: same result id
+    again = client.post("/v1/lookup/ip", headers=TOKEN, json={"value": "8.8.8.8"}).json()
+    assert again["results"][0]["id"] == body["results"][0]["id"]
+    # results are not stored by id anymore (ADR-0025)
+    assert (
+        client.get(f"/v1/results/{body['results'][0]['id']}/json", headers=TOKEN).status_code == 404
     )
-    settings = Settings(config_dir=tmp_path, builtin_tasks_dir=tasks, tasks_dir=None)
-    with pytest.raises(SystemExit) as exit_info:
-        _check(settings)
-    assert "no_such_provider" in str(exit_info.value)
+    assert client.post("/v1/lookup/ip", headers=TOKEN, json={"value": "nope"}).status_code == 422
+
+
+def test_lookup_with_callback_returns_secret_and_delivers(
+    client: TestClient, services: Services, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cb, "_RETRY_DELAY_SECONDS", 0)
+    with respx.mock:
+        route = respx.post("https://bot.example.com/hook").mock(return_value=httpx.Response(200))
+        response = client.post(
+            "/v1/lookup/domain",
+            headers=TOKEN,
+            json={"value": "example.com", "callback_url": "https://bot.example.com/hook"},
+        )
+        assert response.status_code == 200
+        secret = response.json()["callback_secret"]
+        assert secret
+        client.portal.call(asyncio.sleep, 0.2)  # let the background delivery run
+    assert route.called
+    request = route.calls[0].request
+    assert verify_signature(
+        secret,
+        request.headers["X-Ravn-Timestamp"],
+        request.content,
+        request.headers["X-Ravn-Signature"],
+    )
+
+
+def test_lookup_callback_must_be_https(client: TestClient) -> None:
+    response = client.post(
+        "/v1/lookup/ip",
+        headers=TOKEN,
+        json={"value": "8.8.8.8", "callback_url": "http://bot.example.com/hook"},
+    )
+    assert response.status_code == 422
+
+
+def test_task_flow(client: TestClient, services: Services) -> None:
+    # no callback_url: the connection is held and the finished task answered on the same
+    # session with 200 (ADR-0025) — no drain needed, the runner runs concurrently
+    answered = client.post("/v1/tasks", headers=TOKEN, json={"text": "8.8.8.8, example.com"})
+    assert answered.status_code == 200
+    task = answered.json()
+    assert task["state"] == "finished"
+    assert task["counts"]["finished"] == 2
+    task_id = task["id"]
+    events = client.get(f"/v1/tasks/{task_id}/events", headers=TOKEN).json()
+    assert events["events"]
+    listed = client.get("/v1/tasks?state=all", headers=TOKEN).json()
+    assert any(t["id"] == task_id for t in listed)
+
+
+def test_task_with_blank_callback_url_holds_the_session(
+    client: TestClient, services: Services
+) -> None:
+    answered = client.post("/v1/tasks", headers=TOKEN, json={"text": "8.8.8.8", "callback_url": ""})
+    assert answered.status_code == 200
+    assert answered.json()["state"] == "finished"
+
+
+def test_task_with_callback_delivers_signed_document(
+    client: TestClient, services: Services, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cb, "_RETRY_DELAY_SECONDS", 0)
+    with respx.mock:
+        route = respx.post("https://bot.example.com/hook").mock(return_value=httpx.Response(200))
+        accepted = client.post(
+            "/v1/tasks",
+            headers=TOKEN,
+            json={"text": "8.8.8.8", "callback_url": "https://bot.example.com/hook"},
+        )
+        assert accepted.status_code == 202
+        secret = accepted.json()["callback_secret"]
+        client.portal.call(services.runner.drain)
+        client.portal.call(asyncio.sleep, 0.2)
+    assert route.called
+    request = route.calls[0].request
+    assert verify_signature(
+        secret,
+        request.headers["X-Ravn-Timestamp"],
+        request.content,
+        request.headers["X-Ravn-Signature"],
+    )
+
+
+# --- token management (ADR-0023)
+
+
+def test_token_endpoints_need_the_admin_secret(client: TestClient) -> None:
+    assert client.get("/v1/tokens").status_code == 401
+    assert client.get("/v1/tokens", headers=TOKEN).status_code == 401  # a normal token is not admin
+    assert client.get("/v1/tokens", headers=ADMIN).status_code == 200
+
+
+def test_create_use_and_revoke_a_token(client: TestClient) -> None:
+    created = client.post("/v1/tokens", headers=ADMIN, json={"description": "slack-bot"})
+    assert created.status_code == 201
+    body = created.json()
+    assert body["access_key"].startswith("ravn_ak_")
+    token = body["token"]
+    assert token.startswith("ravn_tok_")
+    headers = {"Authorization": f"Bearer {token}"}
+    assert client.get("/v1/lookups", headers=headers).status_code == 200
+    listed = client.get("/v1/tokens", headers=ADMIN).json()
+    assert listed[0]["description"] == "slack-bot"
+    assert token not in str(listed)
+    assert client.delete(f"/v1/tokens/{body['access_key']}", headers=ADMIN).status_code == 204
+    assert client.get("/v1/lookups", headers=headers).status_code == 401
+    assert client.delete(f"/v1/tokens/{body['access_key']}", headers=ADMIN).status_code == 204
+    assert client.delete("/v1/tokens/ravn_ak_unknown", headers=ADMIN).status_code == 404
+
+
+def test_admin_endpoints_fail_closed_without_admin_secret(settings_factory, db, fake_redis) -> None:
+    settings = settings_factory(admin_secret=None)
+    svc = build_services(settings, database=db, redis_client=fake_redis)
+    with TestClient(create_app(svc)) as c:
+        assert c.get("/v1/tokens", headers=ADMIN).status_code == 401
+        assert c.get("/v1/lookups", headers=TOKEN).status_code == 200  # bootstrap still guards /v1
+    svc.db.close()

@@ -1,0 +1,9 @@
+# crt.sh certificate search (ADR-0028) — public CT-log database, no API key (keyless provider).
+# Answers domains (and FQDNs) with the certificates seen for them; the raw list rides in
+# entries[].data. The `%.` wildcard is literal in the template; only {value} is quoted.
+name: certsh
+description: "crt.sh certificate transparency search"
+base_url: "https://crt.sh"
+accepts: [domain]
+path_template: "/?q=%.{value}&output=json"
+timeout_seconds: 30

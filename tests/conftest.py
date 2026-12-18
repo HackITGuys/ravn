@@ -2,22 +2,81 @@
 
 from __future__ import annotations
 
-import json
 import socket
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 
 from ravn.config import Settings
 from ravn.core.db import Database
-from ravn.intel.store import IntelStore
-from ravn.providers.base import BaseProvider
+from ravn.services import Services, build_services
 
-FIXTURES = Path(__file__).parent / "providers" / "fixtures"
 REPO = Path(__file__).resolve().parents[1]
+
+
+class FakeRedis:
+    """In-memory stand-in for `redis.asyncio.Redis`: the subset `EventLog` uses.
+
+    Honours `ex`/`expire` against the wall clock, so TTL behaviour is testable without a
+    server. Set `fail` to simulate an outage.
+    """
+
+    def __init__(self) -> None:
+        self.store: dict[str, str] = {}
+        self.lists: dict[str, list[str]] = {}
+        self.expires: dict[str, float] = {}
+        self.fail = False
+
+    def _alive(self, name: str) -> bool:
+        deadline = self.expires.get(name)
+        return deadline is None or deadline > time.time()
+
+    def _check(self) -> None:
+        if self.fail:
+            raise ConnectionError("redis is down")
+
+    async def rpush(self, name: str, *values: str) -> int:
+        self._check()
+        self.lists.setdefault(name, []).extend(values)
+        return len(self.lists[name])
+
+    async def lrange(self, name: str, start: int, stop: int) -> list[str]:
+        self._check()
+        if not self._alive(name):
+            return []
+        items = self.lists.get(name, [])
+        count = len(items)
+        if start < 0:
+            start = max(0, count + start)
+        if stop < 0:
+            stop = count + stop
+        if stop < start:
+            return []
+        return items[start : stop + 1]
+
+    async def expire(self, name: str, seconds: int) -> None:
+        self._check()
+        if name in self.store or name in self.lists:
+            self.expires[name] = time.time() + seconds
+
+    async def delete(self, *names: str) -> None:
+        self._check()
+        for name in names:
+            self.store.pop(name, None)
+            self.lists.pop(name, None)
+            self.expires.pop(name, None)
+
+    async def ping(self) -> bool:
+        self._check()
+        return True
+
+    async def aclose(self) -> None:
+        pass
+
+
 _LOOPBACK = ("127.0.0.1", "::1", "localhost")
 
 
@@ -45,13 +104,35 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.delenv(key)
 
 
+KEYLESS_PUBLIC_PROVIDERS = {"certsh.yaml", "caa.yaml", "ctlogs.yaml"}
+"""Keyless providers that would make real HTTP calls in tests; covered by dedicated unit
+tests in test_providers.py (which loads the real providers/ dir)."""
+
+
+@pytest.fixture(scope="session")
+def test_providers_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The builtin providers minus the keyless public ones."""
+    import shutil
+
+    src = REPO / "providers"
+    dst = tmp_path_factory.mktemp("providers")
+    for f in src.glob("*.yaml"):
+        if f.name not in KEYLESS_PUBLIC_PROVIDERS:
+            shutil.copy(f, dst / f.name)
+    return dst
+
+
 @pytest.fixture
-def settings_factory(tmp_path: Path) -> Callable[..., Settings]:
+def settings_factory(tmp_path: Path, test_providers_dir: Path) -> Callable[..., Settings]:
     def make(**overrides: Any) -> Settings:
         values: dict[str, Any] = {
             "data_dir": tmp_path / "data",
             "config_dir": tmp_path / "config",
-            "builtin_tasks_dir": REPO / "tasks",
+            "builtin_lookups_dir": REPO / "lookups",
+            "builtin_providers_dir": test_providers_dir,
+            "api_token": "test-token",
+            "admin_secret": "test-admin",
+            "callback_master_secret": "test-callback-master",
         }
         values.update(overrides)
         return Settings(**values)
@@ -72,34 +153,11 @@ def db() -> Iterator[Database]:
 
 
 @pytest.fixture
-def store(db: Database) -> IntelStore:
-    return IntelStore(db)
+def fake_redis() -> FakeRedis:
+    return FakeRedis()
 
 
 @pytest.fixture
-async def http_client() -> Any:
-    async with httpx.AsyncClient(follow_redirects=False) as client:
-        yield client
-
-
-@pytest.fixture
-def make_provider(
-    settings_factory: Callable[..., Settings], http_client: httpx.AsyncClient, store: IntelStore
-) -> Callable[..., BaseProvider]:
-    """A provider with test settings, the shared client, the in-memory store and no waits."""
-
-    def make(cls: type[BaseProvider], **setting_values: Any) -> BaseProvider:
-        return cls(settings_factory(**setting_values), http_client, store=store, wait_scale=0)
-
-    return make
-
-
-@pytest.fixture
-def fixture_json() -> Callable[[str, str], Any]:
-    def load(provider: str, case: str) -> Any:
-        data = json.loads((FIXTURES / provider / f"{case}.json").read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            data.pop("_comment", None)
-        return data
-
-    return load
+def services(settings_factory: Callable[..., Settings], db: Database, fake_redis: Any) -> Services:
+    settings = settings_factory(redis_url="redis://fake:6379/0")
+    return build_services(settings, database=db, redis_client=fake_redis)

@@ -8,7 +8,7 @@ import re
 from collections.abc import Collection
 from urllib.parse import urlsplit, urlunsplit
 
-from ravn.core.models import HASH_TYPES, IoC, IoCType
+from ravn.core.models import HASH_TYPES, IP_TYPES, IoC, IoCType
 
 MAX_VALUE_LENGTH = 2048
 
@@ -45,6 +45,7 @@ def refang(text: str) -> str:
 # --- detection and normalisation ---------------------------------------------------------
 
 _CVE = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
+_KB = re.compile(r"^KB\d{5,8}$", re.IGNORECASE)
 _ATTACK = re.compile(r"^(?:T\d{4}(?:\.\d{3})?|TA\d{4}|G\d{4}|S\d{4}|M\d{4}|C\d{4}|DS\d{4})$", re.I)
 _ASN = re.compile(r"^AS(\d{1,10})$", re.IGNORECASE)
 _PHONE_INPUT = re.compile(r"^(?:\+|00)[0-9][0-9\s().-]{6,19}$")
@@ -81,6 +82,8 @@ def detect(value: str) -> IoCType | None:
     """Detect the indicator type of a refanged, stripped value."""
     if _CVE.match(value):
         return IoCType.CVE
+    if _KB.match(value):
+        return IoCType.KB
     if _ATTACK.match(value):
         return IoCType.ATTACK
     if _ASN.match(value):
@@ -110,7 +113,7 @@ def normalise(ioc_type: IoCType, value: str) -> str | None:
     """
     value = value.strip()
     match ioc_type:
-        case IoCType.CVE | IoCType.ATTACK:
+        case IoCType.CVE | IoCType.KB | IoCType.ATTACK:
             return value.upper() if detect(value) is ioc_type else None
         case IoCType.ASN:
             asn = _ASN.match(value) or re.match(r"^(\d{1,10})$", value)
@@ -293,6 +296,72 @@ def _check_public_domain(domain: str) -> None:
         raise IoCError("Internal and special-use names are not looked up.")
 
 
+# --- targets: one address, a CIDR block or a range ----------------------------------------
+
+
+def parse_ip_targets(raw: str, limit: int) -> list[IoC]:
+    """Every public address in a single address, a CIDR block or an a-b range (FR-IOC-06).
+
+    `limit` caps how many addresses one request may expand to, so that a /8 cannot turn into a
+    hundred million lookups. Raises IoCError when the input is unusable or too large.
+    """
+    text = refang(raw.strip()).strip().strip("<>\"'`")
+    if not text:
+        raise IoCError("Please give an address, a CIDR block or a range to look up.")
+    if "/" in text:
+        addresses = _cidr_addresses(text, limit)
+    elif "-" in text:
+        addresses = _range_addresses(text, limit)
+    else:
+        return [parse_ioc(text, IP_TYPES)]
+    return [_address(value, raw) for value in addresses]
+
+
+def _address(value: str, original: str) -> IoC:
+    ioc_type = IoCType.IPV6 if ":" in value else IoCType.IPV4
+    normalised = normalise(ioc_type, value)
+    if normalised is None:
+        raise IoCError("This is not a valid address: {value}.", value=value)
+    _check_public(ioc_type, normalised)
+    return IoC(type=ioc_type, value=normalised, original=original)
+
+
+def _too_many(count: int, limit: int) -> IoCError:
+    return IoCError(
+        "That expands to {count} addresses; one lookup handles at most {limit}.",
+        count=str(count),
+        limit=str(limit),
+    )
+
+
+def _cidr_addresses(text: str, limit: int) -> list[str]:
+    try:
+        network = ipaddress.ip_network(text, strict=False)
+    except ValueError as exc:
+        raise IoCError("This is not a valid CIDR block.") from exc
+    # Guard before materialising: hosts() on an IPv6 /64 would never finish.
+    if network.num_addresses > limit + 2:
+        raise _too_many(max(1, network.num_addresses - 2), limit)
+    addresses = [str(ip) for ip in network.hosts()]
+    if len(addresses) > limit:
+        raise _too_many(len(addresses), limit)
+    return addresses
+
+
+def _range_addresses(text: str, limit: int) -> list[str]:
+    head, _, tail = text.partition("-")
+    start, end = _parse_ip(head.strip()), _parse_ip(tail.strip())
+    if start is None or end is None or start.version != end.version:
+        raise IoCError("A range must be two addresses of one family, such as 192.0.2.1-192.0.2.9.")
+    first, last = int(start), int(end)
+    if last < first:
+        raise IoCError("The end of the range comes before its start.")
+    if last - first + 1 > limit:
+        raise _too_many(last - first + 1, limit)
+    factory = ipaddress.IPv4Address if start.version == 4 else ipaddress.IPv6Address
+    return [str(factory(value)) for value in range(first, last + 1)]
+
+
 # --- defanging --------------------------------------------------------------------------
 
 _URL_IN_TEXT = re.compile(r"\b(?:https?|ftp)://[^\s<>\"'`]+", re.IGNORECASE)
@@ -446,5 +515,6 @@ __all__ = [
     "extract_iocs",
     "normalise",
     "parse_ioc",
+    "parse_ip_targets",
     "refang",
 ]

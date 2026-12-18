@@ -10,62 +10,69 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS cache (
+CREATE TABLE IF NOT EXISTS lookup_cache (
     key TEXT PRIMARY KEY,
-    value TEXT NOT NULL,
-    expires_at REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS results (
-    id TEXT PRIMARY KEY,
     created_at REAL NOT NULL,
     payload TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS results_created ON results (created_at);
-CREATE TABLE IF NOT EXISTS intel_indicators (
-    feed TEXT NOT NULL,
-    ioc_type TEXT NOT NULL,
-    value TEXT NOT NULL,
-    tlp TEXT NOT NULL,
-    verdict TEXT NOT NULL,
-    label TEXT NOT NULL,
-    source_ref TEXT,
-    valid_until REAL,
-    first_seen REAL NOT NULL,
-    PRIMARY KEY (feed, ioc_type, value)
+CREATE INDEX IF NOT EXISTS lookup_cache_created ON lookup_cache (created_at);
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    state TEXT NOT NULL,
+    payload TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS intel_lookup ON intel_indicators (ioc_type, value);
-CREATE TABLE IF NOT EXISTS intel_objects (
-    feed TEXT NOT NULL,
-    id TEXT NOT NULL,
-    type TEXT NOT NULL,
-    external_id TEXT,
-    name TEXT,
-    tlp TEXT NOT NULL,
+CREATE INDEX IF NOT EXISTS tasks_state ON tasks (state, created_at);
+CREATE TABLE IF NOT EXISTS task_events (
+    task_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    at REAL NOT NULL,
+    kind TEXT NOT NULL,
     payload TEXT NOT NULL,
-    PRIMARY KEY (feed, id)
+    PRIMARY KEY (task_id, seq)
 );
-CREATE INDEX IF NOT EXISTS intel_objects_external ON intel_objects (external_id);
-CREATE INDEX IF NOT EXISTS intel_objects_name ON intel_objects (name COLLATE NOCASE);
-CREATE TABLE IF NOT EXISTS feed_state (
-    name TEXT PRIMARY KEY,
-    last_sync REAL,
-    cursor TEXT,
-    object_count INTEGER NOT NULL DEFAULT 0,
-    last_error TEXT
+CREATE TABLE IF NOT EXISTS api_tokens (
+    access_key TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL,
+    description TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    revoked_at REAL,
+    last_used_at REAL
+);
+CREATE TABLE IF NOT EXISTS bot_credentials (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    description TEXT NOT NULL,
+    start_date REAL NOT NULL,
+    registered_days INTEGER,
+    credential_hash TEXT NOT NULL,
+    revoked_at REAL,
+    last_used_at REAL
 );
 """
 
+_SCHEMA_VERSION = 6
+"""4 removed the provider cache, the intel store and the feed state with ADR-0022 and added
+`api_tokens` (ADR-0023). 5 replaced the stored results with the per-indicator lookup cache
+(ADR-0025): results are not stored by id anymore, only individual lookups are cached. 6 added
+`bot_credentials` for signed bot tokens and webhooks (ADR-0026)."""
 
-def _drop_legacy(conn: sqlite3.Connection) -> None:
-    """Drop tables whose shape predates the API-only scope (ADR-0008).
 
-    Results live for `RAVN_RESULT_RETENTION` (24 h by default) and per-user preferences are
-    gone with the chat interfaces, so recreating them is cheaper than migrating them.
-    """
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(results)")}
-    if columns and "platform" in columns:
-        conn.execute("DROP TABLE results")
-    conn.execute("DROP TABLE IF EXISTS user_prefs")
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Drop tables whose shape predates the current scope; their data is disposable."""
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if version < _SCHEMA_VERSION:
+        for table in (
+            "cache",
+            "intel_indicators",
+            "intel_objects",
+            "feed_state",
+            "user_prefs",
+            "results",
+        ):
+            conn.execute(f"DROP TABLE IF EXISTS {table}")
+        conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
 
 
 class Database:
@@ -80,7 +87,7 @@ class Database:
         with self._lock:
             if str(path) != ":memory:":
                 self._conn.execute("PRAGMA journal_mode=WAL")
-            _drop_legacy(self._conn)
+            _migrate(self._conn)
             self._conn.executescript(SCHEMA)
 
     def run_sync[T](self, fn: Callable[[sqlite3.Connection], T]) -> T:

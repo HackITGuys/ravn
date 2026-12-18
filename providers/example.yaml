@@ -1,0 +1,18 @@
+# Example centralised provider (ADR-0028). Copy this file, rename it, and point it at a
+# real service; the API key lives in the env var / Docker secret named by `key_env`, never
+# in this file. Delete or keep this file — without RAVN_PROVIDER_EXAMPLE_API_KEY set it simply
+# answers status "not_configured".
+name: example
+description: "Example intelligence provider (template — replace with a real service)"
+base_url: "https://api.example.com"     # https only: the key must never leave this host
+accepts: [ipv4, ipv6, domain, url, md5, sha1, sha256, sha512]
+auth_header: "X-API-Key"                  # header the key is sent in
+# auth_scheme: "Bearer"                  # optional prefix for the key value
+key_env: "RAVN_PROVIDER_EXAMPLE_API_KEY" # env var or /run/secrets/ravn_provider_example_api_key
+path_template: "/v1/{ioc_type}/{value}"   # GET; {ioc_type} and {value} are substituted
+verdict_path: "data.verdict"              # dot path into the JSON response
+verdict_map:
+  malicious: malicious
+  suspicious: suspicious
+  clean: harmless
+timeout_seconds: 10

@@ -1,0 +1,15 @@
+# c99.nl (ADR-0028). Key: RAVN_C99_API_KEY (empty in .env -> not_configured until set).
+# c99 sends the key as the `key` query parameter. Endpoint shape is best-effort — verify
+# against the live API docs before relying on the data.
+name: c99
+description: "c99.nl IP/domain info"
+base_url: "https://api.c99.nl"
+accepts: [ipv4, ipv6, domain]
+auth_query_param: "key"
+key_env: "RAVN_C99_API_KEY"
+path_template: "/v1.0/ipinfo?ip={value}"
+path_map:
+  ipv4: "/v1.0/ipinfo?ip={value}"
+  ipv6: "/v1.0/ipinfo?ip={value}"
+  domain: "/v1.0/domaininfo?domain={value}"
+timeout_seconds: 15

@@ -1,97 +1,158 @@
-# Task catalogue
+# Commands and endpoints
 
-Every task is a **task file**: a YAML file in `tasks/` ([configuration.md](configuration.md#task-files)). Tasks are not commands. Ravn has one interface: the REST API. A task is the `{task}` in `POST /v1/tasks/{task}`.
+The API surface of Ravn (ADR-0007, amended by ADR-0022, ADR-0025 and ADR-0026). Everything under
+`/v1` and `/mcp` needs a bearer token (ADR-0006, ADR-0023); the token endpoints need the admin
+secret. Bots are fire-and-forget clients: they ask over REST and receive the answer on a signed
+`callback_url` (docs/bots.md), authenticated with a signed bot token or a unique webhook URL
+(ADR-0026).
 
-Eight tasks ship with Ravn, all `kind: lookup`: `ip`, `domain`, `url`, `hash`, `cve`, `attack`, `misp` and `c99`. Operators can add or override tasks through `RAVN_TASKS_DIR`. `GET /v1/tasks` lists the tasks that are loaded, with their kind, description and accepted IoC types.
+## Lookup functions
 
-```text
-POST /v1/tasks/ip          {"value": "203.0.113.42", "tlp": "green"}
-Authorization: Bearer $RAVN_API_TOKEN
+A lookup function is one YAML file in `lookups/` and one endpoint
+`POST /v1/lookup/{function}`. Five ship today:
+
+| Function | Endpoint | Accepts |
+
+|---|---|---|
+
+| `ip` | `POST /v1/lookup/ip` | IPv4/IPv6 addresses, a CIDR block or an `a-b` range (expanded to at most `RAVN_CIDR_MAX_ADDRESSES` addresses) |
+
+| `domain` | `POST /v1/lookup/domain` | Domains |
+
+| `url` | `POST /v1/lookup/url` | URLs |
+
+| `hash` | `POST /v1/lookup/hash` | MD5/SHA1/SHA256/SHA512 file hashes |
+
+| `vulnerability` | `POST /v1/lookup/vulnerability` | CVE IDs, Microsoft KB numbers |
+
+| `email` | `POST /v1/lookup/email` | Email addresses (breach/paste lookups via HIBP) |
+
+`GET /v1/lookups` lists them; `GET /v1/lookup/{function}` returns one function's definition.
+
+### `POST /v1/lookup/{function}`
+
+```json
+{"value": "8.8.8.8", "callback_url": "https://bot.example.com/ravn/hook"}
 ```
 
-The response is a `TaskResult` ([architecture.md §4](architecture.md#4-data-model)):
+Answers `200` with the standard envelope: `lookup`, `targets`, `results[]` (`id`, `ioc`,
+`verdict` — the aggregated worst of the provider verdicts, `unknown` when no provider answered —,
+timestamps), a flat `entries[]` with one `ProviderEntry` per queried provider (`provider`,
+`status`, `verdict`, timings; ADR-0028) and, when a `callback_url` was registered,
+`callback_secret` (returned once). With a `callback_url`, the same envelope is also POSTed to
+the URL, signed (docs/bots.md).
 
-- `id`: UUIDv7, the handle for export
-- `task`, `ioc` (`type`, `value`, `original`), `request` (`task`, `query_tlp`)
-- `findings`: one per provider, plus one per MISP TLP and one per intel feed
-- `verdict`, `tlp`, `started_at`, `finished_at`
+Repeat questions are answered from the **lookup cache** (ADR-0025): one entry per
+`"<function>|<ioc type>|<value>"` (IP, hash, domain/FQDN, URL, …) with the same result `id`,
+kept for `RAVN_RESULT_RETENTION`. Whole responses are not cached and results are not stored
+by id — there is no results endpoint anymore.
 
-**Errors:**
+Example:
 
-| Status | Cause |
+```json
+{
+  "lookup": "ip",
+  "targets": 1,
+  "results": [
+    {"id": "018f…", "ioc": {"type": "ipv4", "value": "8.8.8.8", "original": "8.8.8.8"},
+     "verdict": "malicious",
+     "started_at": "…", "finished_at": "…"}
+  ],
+  "entries": [
+    {"provider": "virustotal", "status": "ok", "verdict": "malicious", "started_at": "…", "finished_at": "…"}
+  ],
+  "callback_secret": null
+}
+```
+
+## Tasks
+
+### `POST /v1/tasks`
+
+```json
+{"text": "8.8.8.8, example.com, CVE-2024-3400",
+ "callback_url": "https://bot.example.com/ravn/hook"}
+```
+
+With a `callback_url`: answers `202` straight away with the task document: `id` (UUIDv4),
+`state`, `targets[]` (each with its own UUIDv4, `value`, `ioc_type`, `lookup`, `state`),
+`skipped`, and `callback_secret`. With a **blank or missing `callback_url`**: the connection
+is held open and the finished task document is answered on the same session with `200`
+(ADR-0025) — no callback, no polling. Indicators beyond `RAVN_TASK_MAX_IOCS` are
+counted in `skipped`; indicators no function accepts are targets in state `unsupported`.
+
+Dispatch is asynchronous (ADR-0025): lookups of different functions run in parallel (at most 3
+at a time), while lookups of the same function are serialized on the engine's per-function
+lock so the lookup cache is never bypassed. No rate limiting is implemented.
+
+With a `callback_url`, Ravn POSTs **piece by piece** — one signed POST per finished target
+(`{"task_id", "target": {…}, "result": {…} | null}`) — and, when the task reaches
+`finished`/`failed`, one final signed POST with the whole task document (ADR-0022, ADR-0025).
+
+- `GET /v1/tasks?state=open|all|queued|running|finished|failed` lists tasks.
+- `GET /v1/tasks/{id}` returns one with per-target state.
+- `GET /v1/tasks/{id}/events?after=&wait=` replays its event log (long-poll up to
+  `RAVN_EVENT_WAIT_MAX_SECONDS`).
+
+Cached lookups, tasks and events are kept for `RAVN_RESULT_RETENTION` (default 24 h).
+
+## API tokens (ADR-0023, docs/api-tokens.md)
+
+The endpoints need `Authorization: Bearer <RAVN_ADMIN_SECRET>` and fail closed when it is unset.
+
+| Endpoint | What it does |
+
 |---|---|
-| 401 | The bearer token is missing or wrong, or `RAVN_API_TOKEN` is not set |
-| 403 | The task name is not a loaded task, or the query TLP refuses a submit task |
-| 422 | The value is not a valid IoC for that task, is a private or reserved IP, or `tlp` is not a TLP label |
 
-## The eight tasks
+| `POST /v1/tokens` `{"description": "slack-bot"}` | `201` with `access_key` (`ravn_ak_…`), `token` (`ravn_tok_…`, shown once), description, `created_at` |
 
-The **Sources** column lists the providers in each task file, in the order they are asked. `local_intel` is the local intel store (TAXII, MISP feeds and imports); `attack` is the ATT&CK knowledge base. Defaults per source, including the TLP of its results, are in [providers.md](providers.md).
+| `GET /v1/tokens` | Every access key with description and timestamps — never the token |
 
-| Task | Accepts | Sources | Kind |
-|---|---|---|---|
-| `ip` | ipv4, ipv6 | local_intel, abuseipdb (`max_age_days` 90), ipinfo, shodan, abusech_threatfox, abusech_urlhaus, otx, misp | lookup |
-| `domain` | domain | local_intel, abusech_urlhaus, abusech_threatfox, virustotal, urlscan, otx, misp | lookup |
-| `url` | url | local_intel, abusech_urlhaus, abusech_threatfox, virustotal, urlscan, otx, misp | lookup |
-| `hash` | md5, sha1, sha256, sha512 | local_intel, virustotal, abusech_malwarebazaar, abusech_yaraify, abusech_threatfox, otx, misp | lookup |
-| `cve` | cve | nvd, cisa_kev, vulncheck, epss, otx, misp, local_intel | lookup |
-| `c99` | domain, ipv4, ipv6, url, phone | c99_subdomains, c99_whois, c99_host2ip, c99_ip2domains, c99_ip_reputation, c99_tor, c99_waf, c99_phone (filtered by indicator type; one credit per call) | lookup |
-| `attack` | attack, text | attack | lookup |
-| `misp` | ipv4, ipv6, domain, url, md5, sha1, sha256, sha512, email, cve, asn, btc | misp | lookup |
+| `DELETE /v1/tokens/{access_key}` | Revoke; `204`, idempotent, `404` for an unknown key |
 
-The task files are `tasks/enrich-ip.yaml`, `enrich-domain.yaml`, `enrich-url.yaml`, `enrich-hash.yaml`, `enrich-cve.yaml`, `attack.yaml` and `misp.yaml`. Each one declares its IoC types, its providers, its verdict strategy (`worst` by default) and its timeout (`RAVN_TASK_TIMEOUT_SECONDS` overall, `RAVN_PROVIDER_TIMEOUT_SECONDS` per provider).
+The returned `token` is a bearer token for every `/v1` and `/mcp` call.
 
-**No submit task ships.** `url-scan`, `email`, `btc`, `ransomware` and `news` do not exist: their providers are not in the registry. Every task is a lookup, so nothing is sent to a source.
+## Signed bot credentials (ADR-0026, PLAN-TOKENIZATION.md)
 
-## The `tlp` field
+Issued centrally by the owner with `Authorization: Bearer <RAVN_ADMIN_SECRET>`; fail closed when
+it is unset. Each credential has a lifetime of `days` (1–365) or forever (`days: null`); the
+claims (start date + registered days) travel inside the credential, signed with the central
+ML-DSA-65 post-quantum private key on issuance and verified with the public key on every request.
 
-Every task request takes an optional `tlp` field. It labels **your question**, not the answer.
+| Endpoint | What it does |
+|---|---|
+| `POST /v1/bot/tokens` `{"description": "…", "days": 30}` | `201` with `access_key`, the signed `token` (`ravn_bt_…`, shown once), `start_date`, `expires_at` (`null` = forever). `days: 0` is a `422` |
+| `POST /v1/bot/webhooks` `{"description": "…", "days": null}` | `201` with `webhook_id` and the unique capability `url` `/bot/hook/<id>.<sig>` (shown once) |
+| `GET /v1/bot/credentials` | Every bot credential: id, kind, description, start/expiry/revoked/last-used — never a token or URL |
+| `DELETE /v1/bot/credentials/{id}` | Revoke; `204`, idempotent, `404` for an unknown id |
+| `GET /v1/bot/jwks` | Open: the central public key in JWKS form, for bots/proxies that verify themselves |
 
-- **CLEAR or GREEN** (the default comes from `RAVN_DEFAULT_QUERY_TLP`, which defaults to `green`): every configured source may be asked.
-- **AMBER, AMBER+STRICT or RED:**
-  - Ravn only uses lookup sources that do not publish what they are asked.
-  - `submit` tasks are refused.
+A signed bot token also works on `/v1` and `/mcp`; the bootstrap `RAVN_API_TOKEN` and the
+`ravn_tok_…` tokens keep working.
 
-  Use this for indicators from an ongoing investigation that must not reach the adversary.
+## The `/bot/*` query surface (ADR-0025, ADR-0026)
 
-**Results carry TLP too.** Each source's results have a TLP label ([providers.md](providers.md)), and every result is returned, TLP:RED included ([ADR-0006](adr/0006-open-access.md)). `TaskResult.tlp` is the most restrictive label among the findings with data, so you can see at a glance how far you may share the result. [architecture.md §9](architecture.md#9-traffic-light-protocol-tlp) explains TLP in full.
+Same engine, lookup cache and fire-and-forget callback semantics as `/v1`, authenticated with a
+signed bot token (`BotAuth`) — except the webhook URL, which is its own credential:
 
-## Extract
+- `GET /bot/lookups` — the bot-callable lookup functions.
+- `POST /bot/lookup/{function}` `{"value": "8.8.8.8", "callback_url": …}` — one question, answered synchronously (repeat values come from the lookup cache with the same result id).
+- `POST /bot/ip` `/bot/domain` `/bot/url` `/bot/hash` `/bot/vulnerability` `/bot/email` — per-type shortcuts mapping to the function of the same name (`404` for anything else).
+- `POST /bot/tasks` — the bulk entry point: with a `callback_url`, `202` straight away, then signed piece-by-piece deliveries plus the whole task document on the URL; blank `callback_url` holds the session and answers `200` with the finished task.
+- `POST /bot/hook/<id>.<sig>` `{"lookup": "ip", "value": "8.8.8.8", "callback_url": …}` — webhook-authenticated single question; `401` on a bad signature, expired or revoked URL.
 
-```text
-POST /v1/extract           {"text": "…", "tlp": "green"}
-```
+## MCP
 
-Finds every IoC in the text (up to `RAVN_EXTRACT_MAX_IOCS`, default 20), runs the matching task for each one and returns:
+`POST /mcp` speaks MCP over Streamable HTTP with the same bearer token: one tool per lookup
+function (`lookup_ip`, `lookup_domain`, `lookup_url`, `lookup_hash`, `lookup_vulnerability`, `lookup_email`),
+each returning the same envelope as the REST lookup (ADR-0012). The 2026-07-28 MCP spec has no
+WebSocket transport (stdio and Streamable HTTP only), so `/mcp` stays on Streamable HTTP and
+bots use REST, not WebSockets (ADR-0025). A client may send several tool calls simultaneously;
+each `POST /mcp` is handled individually and concurrently, with the same per-function
+serialization and lookup cache as the REST API.
 
-- `results`: one `TaskResult` per IoC
-- `skipped`: how many IoCs were dropped because of the `RAVN_EXTRACT_MAX_IOCS` cap
-- `unsupported`: the values no lookup task accepts
+## Health and metrics
 
-## Export
-
-```text
-GET /v1/results/{id}/stix
-GET /v1/results/{id}/misp
-```
-
-Returns the stored result with that ID as a STIX 2.1 bundle or a MISP event. Results are kept for `RAVN_RESULT_RETENTION` (default 24 h). There is no "latest result" route: the ID from the `TaskResult` is the only handle. An unknown ID or format is a 404.
-
-## Example
-
-The address below is a documentation example (RFC 5737). Real private and reserved addresses are rejected.
-
-```text
-POST /v1/tasks/ip  {"value": "203.0.113[.]42", "tlp": "amber"}
-→ 200  id 019a…, task ip, verdict malicious, tlp amber
-       abuseipdb        malicious, score 100, 1254 reports
-       ipinfo           AS64500 ExampleNet, NL
-       shodan           ports 22, 80, 8080, 2 known vulnerabilities
-       abusech_threatfox botnet_cc, Mirai
-       otx              seen in 3 pulses
-       local_intel      seen in feed partner-taxii (TLP:AMBER)
-```
-
-- The IoC is accepted in defanged form and normalised.
-- Each finding keeps its source's TLP; the assembled result is labelled with the most restrictive one.
-- Labels written by Ravn are English. Values returned by a source are returned as received.
+- `GET /healthz` — alive. `GET /readyz` — 503 when the database is unreachable.
+- `GET /health` — open: status, version, uptime, database and event-log state.
+- `GET /metrics` — Prometheus when `RAVN_METRICS_ENABLED=true`.

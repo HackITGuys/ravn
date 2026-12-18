@@ -4,11 +4,9 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
-
-from ravn.intel.tlp import TLP
+from pydantic import BaseModel, ConfigDict
 
 
 class IoCType(StrEnum):
@@ -22,11 +20,15 @@ class IoCType(StrEnum):
     SHA512 = "sha512"
     EMAIL = "email"
     CVE = "cve"
+    KB = "kb"
+    """A Microsoft Knowledge Base article number, e.g. KB5034441."""
+
     ASN = "asn"
     BTC = "btc"
     ATTACK = "attack"
     PHONE = "phone"
     """An international phone number in E.164 form, e.g. +31612345678."""
+
     TEXT = "text"
 
 
@@ -40,6 +42,7 @@ class IoC(BaseModel):
     type: IoCType
     value: str
     """Normalised and refanged, e.g. ``example.com``."""
+
     original: str
     """Exactly what the user sent."""
 
@@ -59,53 +62,41 @@ class Verdict(StrEnum):
 _SEVERITY = {Verdict.UNKNOWN: 0, Verdict.HARMLESS: 1, Verdict.SUSPICIOUS: 2, Verdict.MALICIOUS: 3}
 
 
-class Fact(BaseModel):
-    label: str
-    """English label written by Ravn itself."""
-    value: str
-    """Either Ravn's own text or data from the source: UNTRUSTED, never interpreted."""
+class Request(BaseModel):
+    """One question. There is one caller shape now: the HTTP API."""
+
+    lookup: str
+    """The lookup function that answers it, e.g. ``ip``."""
 
 
-FindingStatus = Literal["ok", "not_found", "error", "timeout", "skipped"]
+class ProviderEntry(BaseModel):
+    """One provider's answer about one indicator (ADR-0028). Never carries the API key."""
 
-
-class Finding(BaseModel):
     provider: str
-    provider_name: str
     ioc: IoC
-    status: FindingStatus
+    status: str
+    """`ok`, `not_configured`, `http`, `timeout`, `unreachable`, `parse` or `error`."""
+
     verdict: Verdict = Verdict.UNKNOWN
-    score: int | None = Field(default=None, ge=0, le=100)
-    facts: list[Fact] = []
-    tags: list[str] = []
-    links: list[str] = []
-    """Links to the provider's own web UI (https only)."""
-    tlp: TLP
-    raw: dict[str, Any] = {}
+    data: Any = None
+    """The provider's raw JSON answer, bounded at read time."""
+
     error: str | None = None
-    """Why the source has no data, for status error/timeout/skipped."""
-    cached: bool = False
     fetched_at: datetime
 
 
-class Request(BaseModel):
-    """One enrichment question. There is one caller shape now: the HTTP API."""
-
-    task: str
-    query_tlp: TLP = TLP.GREEN
-    """OPSEC label of the question, not a label on the answer."""
-
-
-class TaskResult(BaseModel):
+class LookupResult(BaseModel):
     id: str
-    """UUIDv7; used by the export endpoint."""
-    task: str
+    """UUIDv7; identifies the cached lookup entry in the lookup cache (ADR-0025)."""
+
+    lookup: str
     ioc: IoC
     request: Request
-    findings: list[Finding]
-    """Every finding, whatever its TLP (ADR-0006: no output ceiling)."""
     verdict: Verdict
-    tlp: TLP
-    """Highest TLP among the findings with data: how the whole result may be shared."""
+    """The aggregated worst verdict across the provider entries (ADR-0028)."""
+
+    entries: list[ProviderEntry] = []
+    """One entry per provider that was queried for this indicator."""
+
     started_at: datetime
     finished_at: datetime

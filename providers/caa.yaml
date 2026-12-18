@@ -1,0 +1,9 @@
+# CAA records via DNS-over-HTTPS (ADR-0028) — public, no API key (keyless provider).
+# Answers domains/FQDNs with their CAA issuance records (who may issue certs for them);
+# the raw Answer list rides in entries[].data.
+name: caa
+description: "CAA DNS records via DNS-over-HTTPS (dns.google)"
+base_url: "https://dns.google"
+accepts: [domain]
+path_template: "/resolve?name={value}&type=CAA"
+timeout_seconds: 10

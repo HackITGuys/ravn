@@ -1,9 +1,0 @@
-# Built-in task: POST /v1/tasks/misp  {"value": "<value>"}
-# Searches our MISP instance only.
-
-name: misp
-kind: lookup
-description: "Search our MISP instance"
-accepts: [ipv4, ipv6, domain, url, md5, sha1, sha256, sha512, email, cve, asn, btc]
-providers:
-  - name: misp

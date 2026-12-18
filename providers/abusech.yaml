@@ -1,0 +1,14 @@
+# abuse.ch ThreatFox (ADR-0028). Key: RAVN_ABUSECH_AUTH_KEY (shared by all abuse.ch APIs).
+# ThreatFox is POST-only with a JSON body; IOC matches ride in entries[].data.
+name: abusech
+description: "abuse.ch ThreatFox IOC search"
+base_url: "https://threatfox-api.abuse.ch"
+method: POST
+accepts: [ipv4, ipv6, domain, url, md5, sha1, sha256]
+auth_header: "Auth-Key"
+key_env: "RAVN_ABUSECH_AUTH_KEY"
+path_template: "/api/v1/"
+body_json:
+  query: "query_ioc"
+  ioc: "{value}"
+timeout_seconds: 15

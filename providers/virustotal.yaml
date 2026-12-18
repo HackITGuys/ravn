@@ -1,0 +1,23 @@
+# VirusTotal v3 (ADR-0028). Key: RAVN_VIRUSTOTAL_API_KEY.
+# Note: `url` is not accepted — VT identifies URLs by a base64url id, not the raw URL, and the
+# provider schema substitutes the raw value only. IPs, domains and file hashes work directly.
+name: virustotal
+description: "VirusTotal v3 lookups"
+base_url: "https://www.virustotal.com"
+accepts: [ipv4, ipv6, domain, md5, sha1, sha256, sha512]
+auth_header: "x-apikey"
+key_env: "RAVN_VIRUSTOTAL_API_KEY"
+path_template: "/api/v3/files/{value}"   # fallback; path_map below wins per IoC type
+path_map:
+  ipv4: "/api/v3/ip_addresses/{value}"
+  ipv6: "/api/v3/ip_addresses/{value}"
+  domain: "/api/v3/domains/{value}"
+  md5: "/api/v3/files/{value}"
+  sha1: "/api/v3/files/{value}"
+  sha256: "/api/v3/files/{value}"
+  sha512: "/api/v3/files/{value}"
+verdict_path: "data.attributes.last_analysis_stats.malicious"  # number of malicious engines
+verdict_thresholds:
+  malicious: 5
+  suspicious: 1
+timeout_seconds: 15

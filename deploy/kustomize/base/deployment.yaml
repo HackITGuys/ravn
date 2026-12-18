@@ -1,0 +1,69 @@
+# The Ravn container: non-root, read-only root filesystem, only /data (and /tmp tmpfs) writable.
+# The entrypoint is `ravn`, so `args: ["--check"]` runs the config check (used by CI smoke tests).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ravn
+  labels:
+    app: ravn
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ravn
+  template:
+    metadata:
+      labels:
+        app: ravn
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: ravn
+          image: ghcr.io/hackitguys/ravn:latest
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: ravn-config
+            - secretRef:
+                name: ravn-secrets
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+      volumes:
+        - name: data
+          emptyDir: {}  # replace with a PVC for persistence across restarts
+        - name: tmp
+          emptyDir:
+            medium: Memory

@@ -1,0 +1,11 @@
+# Add to resources in kustomization.yaml (together with the patch above) when you want a PVC
+# instead of emptyDir. Adjust storageClassName to your cluster's.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ravn-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi

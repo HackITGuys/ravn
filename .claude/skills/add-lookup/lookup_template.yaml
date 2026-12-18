@@ -1,0 +1,27 @@
+# Lookup function: POST /v1/lookup/<name>
+# Schema: docs/configuration.md#lookup-files · Procedure: .claude/skills/add-lookup/SKILL.md
+# Template: replace every TODO, then delete the comments that no longer help.
+
+name: TODO                     # 1-32 chars, lowercase, a-z 0-9 - _ ; becomes {function} in the URL
+kind: lookup                   # lookup | scan  (a scan is refused for queries at TLP:AMBER or higher)
+description: "TODO"            # English, <= 100 chars; returned unchanged, never translated
+accepts: [TODO]                # ipv4 ipv6 domain url md5 sha1 sha256 sha512 email cve kb asn btc phone attack text
+timeout_seconds: 15
+
+verdict:
+  strategy: worst              # worst | weighted
+  # weights: {provider_a: 2, provider_b: 1}
+
+providers:
+  - name: local_intel          # check our own intel first
+  - name: TODO
+    # params: {key: value}     # provider-specific
+  - name: TODO_phase2_source
+    optional: true             # hidden until configured
+
+# A scan instead of a lookup: same name as an existing lookup, no providers of its own, and
+# only sources that declare supports_submit. Example: lookups/scan-url.yaml
+#
+# kind: scan
+# submit:
+#   - name: TODO_submit_capable_source

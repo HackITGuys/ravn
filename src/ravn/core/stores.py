@@ -1,4 +1,11 @@
-"""Stored task results, so a result can be exported by ID after the call returned."""
+"""The lookup cache: one cached entry per (function, indicator), keyed by core value.
+
+Only individual lookups are cached (ADR-0025): the answer for one indicator — an IP, a hash,
+a domain name/FQDN, a URL, … — is stored under `"<lookup>|<ioc type>|<normalised value>"`, so a
+recently queried question is answered from the cache instead of running the lookup again.
+Whole responses and task documents are deliberately **not** cached; there is no result store
+by id anymore.
+"""
 
 from __future__ import annotations
 
@@ -6,32 +13,47 @@ import time
 from datetime import timedelta
 
 from ravn.core.db import Database
-from ravn.core.models import TaskResult
+from ravn.core.models import IoC, LookupResult
 
 
-class ResultStore:
+def cache_key(lookup: str, ioc: IoC) -> str:
+    """The cache key of one indicator under one lookup function."""
+    return f"{lookup}|{ioc.type.value}|{ioc.value}"
+
+
+class LookupCache:
+    """The `lookup_cache` table: per-indicator lookup answers with a retention TTL."""
+
     def __init__(self, db: Database, retention: timedelta) -> None:
         self._db = db
         self._retention = retention
 
-    async def save(self, result: TaskResult) -> None:
-        await self._db.execute(
-            "INSERT OR REPLACE INTO results (id, created_at, payload) VALUES (?, ?, ?)",
-            (result.id, time.time(), result.model_dump_json()),
-        )
-
-    async def get(self, result_id: str) -> TaskResult | None:
-        """A result by ID. Everyone with the token may fetch any result (ADR-0006)."""
+    async def get(self, lookup: str, ioc: IoC) -> LookupResult | None:
+        """The cached answer for this indicator, or None when absent or expired."""
         row = await self._db.fetchone(
-            "SELECT payload, created_at FROM results WHERE id = ?", (result_id,)
+            "SELECT payload, created_at FROM lookup_cache WHERE key = ?",
+            (cache_key(lookup, ioc),),
         )
-        if row is None or self._expired(row["created_at"]):
+        if row is None:
             return None
-        return TaskResult.model_validate_json(row["payload"])
+        if self._expired(float(row["created_at"])):
+            await self._db.execute(
+                "DELETE FROM lookup_cache WHERE key = ?", (cache_key(lookup, ioc),)
+            )
+            return None
+        return LookupResult.model_validate_json(row["payload"])
+
+    async def put(self, result: LookupResult) -> None:
+        """Cache one lookup answer under its (function, indicator) key."""
+        await self._db.execute(
+            "INSERT OR REPLACE INTO lookup_cache (key, created_at, payload) VALUES (?, ?, ?)",
+            (cache_key(result.lookup, result.ioc), time.time(), result.model_dump_json()),
+        )
 
     async def purge(self) -> None:
+        """Drop expired cache entries."""
         cutoff = time.time() - self._retention.total_seconds()
-        await self._db.execute("DELETE FROM results WHERE created_at < ?", (cutoff,))
+        await self._db.execute("DELETE FROM lookup_cache WHERE created_at < ?", (cutoff,))
 
     def _expired(self, created_at: float) -> bool:
         return created_at < time.time() - self._retention.total_seconds()

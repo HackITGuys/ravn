@@ -1,0 +1,11 @@
+# GitHub Advisory Database (ADR-0028). Key: RAVN_GITHUB_TOKEN.
+# CVE -> GHSA advisories. Enrichment only — the raw answer rides in entries[].data.
+name: github
+description: "GitHub Advisory Database (CVE advisories)"
+base_url: "https://api.github.com"
+accepts: [cve]
+auth_header: "Authorization"
+auth_scheme: "Bearer"
+key_env: "RAVN_GITHUB_TOKEN"
+path_template: "/advisories?cve_id={value}"
+timeout_seconds: 15

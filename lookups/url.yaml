@@ -1,0 +1,6 @@
+# Endpoint: POST /v1/lookup/url  {"value": "https://example.com/login"}
+# Schema: docs/configuration.md#lookup-files
+
+name: url
+description: "Recognise a URL"
+accepts: [url]

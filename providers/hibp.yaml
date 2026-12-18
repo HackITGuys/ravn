@@ -1,0 +1,16 @@
+# Have I Been Pwned (ADR-0028) — one provider, both lookups for an email. Key: RAVN_HIBP_API_KEY.
+# email queries two endpoints and merges them into one entry (data keyed by path):
+#   /breachedaccount/{value}  — the breaches the address appears in
+#   /pastedaccount/{value}    — the pastes/infoleaks it appears in
+# domain queries /breaches?domain= (the site's breaches). Raw answers ride in entries[].data.
+name: hibp
+description: "Have I Been Pwned breach + infoleak (pastes) lookup"
+base_url: "https://haveibeenpwned.com/api/v3"
+accepts: [email, domain]
+auth_header: "hibp-api-key"
+key_env: "RAVN_HIBP_API_KEY"
+path_template: "/breachedaccount/{value}"
+path_map:
+  email: ["/breachedaccount/{value}", "/pastedaccount/{value}"]
+  domain: "/breaches?domain={value}"
+timeout_seconds: 15
