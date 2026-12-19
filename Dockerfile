@@ -38,12 +38,15 @@ LABEL org.opencontainers.image.title="ravn" \
 
 # Keep the trivy gate green: patch Alpine's system packages, and drop any
 # packaging tooling (setuptools/wheel) the base bundles into its system Python —
-# the app runs from the venv and needs only the stdlib. No version pins here, so
-# new CVEs in those tools cannot break the gate; uv skips whatever is not
-# installed. The uv binary is static, so it runs fine on the plain Python base.
+# the app runs from the venv and needs only the stdlib. The base image ships
+# setuptools as the apk package py3-setuptools (trivy reads the apk db, so
+# `uv pip uninstall` alone is not enough); remove both. No version pins here,
+# so new CVEs in those tools cannot break the gate. The uv binary is static,
+# so it runs fine on the plain Python base.
 COPY --from=build /usr/local/bin/uv /usr/local/bin/uv
 RUN apk upgrade --no-cache \
- && uv pip uninstall --system setuptools wheel
+ && (apk del --purge py3-setuptools py3-wheel 2>/dev/null || true) \
+ && (uv pip uninstall --system setuptools wheel 2>/dev/null || true)
 
 RUN addgroup -S -g 10001 ravn \
  && adduser -S -D -H -u 10001 -G ravn -h /app ravn \
