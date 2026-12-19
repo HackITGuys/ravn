@@ -149,9 +149,10 @@ def test_parse_ioc_rejects_wrong_type_for_task() -> None:
     assert info.value.params == {"kind": "domain"}
 
 
-def test_text_tasks_accept_free_text() -> None:
-    assert parse_ioc("Cobalt Strike", accepts=[IoCType.ATTACK, IoCType.TEXT]).type is IoCType.TEXT
-    assert parse_ioc("T1059", accepts=[IoCType.ATTACK, IoCType.TEXT]).type is IoCType.ATTACK
+def test_free_text_is_not_an_indicator() -> None:
+    with pytest.raises(IoCError):
+        parse_ioc("Cobalt Strike", accepts=[IoCType.ATTACK])
+    assert parse_ioc("T1059", accepts=[IoCType.ATTACK]).type is IoCType.ATTACK
 
 
 @pytest.mark.parametrize("value", ["", "   ", "x" * 3000, "not an indicator"])

@@ -669,7 +669,8 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
     @app.post("/bot/{shortcut}", dependencies=[BotAuth])
     async def bot_lookup_shortcut(shortcut: str, body: LookupInput) -> LookupResponse:
         """Per-type shortcuts: `/bot/ip`, `/bot/domain`, `/bot/url`, `/bot/hash`,
-        `/bot/vulnerability` — each maps to the lookup function of the same name."""
+        `/bot/vulnerability`, `/bot/email`, `/bot/asn`, `/bot/phone` — each maps to the
+        lookup function of the same name. All accept `callback_url` like any `/bot` call."""
         if services.lookups.get(shortcut) is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "no such lookup function")
         return await run_lookup_answer(shortcut, body)

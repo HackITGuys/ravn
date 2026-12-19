@@ -1,0 +1,6 @@
+# Endpoint: POST /v1/lookup/asn  {"value": "AS15169"}
+# Schema: docs/configuration.md#lookup-files
+
+name: asn
+description: "Recognise an autonomous system number"
+accepts: [asn]

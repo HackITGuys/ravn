@@ -137,8 +137,6 @@ def normalise(ioc_type: IoCType, value: str) -> str | None:
             return _normalise_phone(value)
         case IoCType.BTC:
             return value if _is_btc(value) else None
-        case IoCType.TEXT:
-            return value or None
 
 
 def _normalise_phone(value: str) -> str | None:
@@ -247,8 +245,6 @@ def parse_ioc(raw: str, accepts: Collection[IoCType] | None = None) -> IoC:
         raise IoCError("That value is too long.")
 
     ioc_type = detect(value)
-    if accepts is not None and IoCType.TEXT in accepts and ioc_type not in accepts:
-        return IoC(type=IoCType.TEXT, value=value, original=original)
     if ioc_type is None:
         raise IoCError("This does not look like an indicator Ravn understands.")
     if accepts is not None and ioc_type not in accepts:

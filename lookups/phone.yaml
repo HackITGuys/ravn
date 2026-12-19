@@ -1,0 +1,6 @@
+# Endpoint: POST /v1/lookup/phone  {"value": "+31612345678"}
+# Schema: docs/configuration.md#lookup-files
+
+name: phone
+description: "Recognise a phone number"
+accepts: [phone]
