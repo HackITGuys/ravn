@@ -17,7 +17,9 @@ dependencies = [
     "pydantic-settings>=2.16.4",
     "pyyaml>=6.0.4",
     "redis>=5.2",
+    "shodan>=1.31.0",
     "uvicorn>=0.56.0",
+    "vt-py>=0.22.0",
 ]
 
 [project.scripts]
@@ -68,6 +70,10 @@ strict = true
 mypy_path = "src"
 packages = ["ravn"]
 plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["shodan", "vt"]
+ignore_missing_imports = true
 
 
 

@@ -192,18 +192,45 @@ def test_provider_path_map_key_must_be_an_ioc_type(tmp_path: Path) -> None:
 
 
 def test_url_for_uses_path_map_and_query_param_key() -> None:
-    providers = load_providers([REPO / "providers"])
-    vt = providers.get("virustotal")
-    assert vt is not None
+    from ravn.core.providers import ProviderDef
+
+    # a path_map REST provider (the old VirusTotal shape) picks the per-type path
+    vt = ProviderDef.model_validate(
+        {
+            "name": "vtmap",
+            "description": "path_map provider",
+            "base_url": "https://www.virustotal.com",
+            "accepts": ["domain", "ipv4"],
+            "key_env": "RAVN_VTMAP_KEY",
+            "auth_header": "x-apikey",
+            "path_template": "/api/v3/files/{value}",
+            "path_map": {
+                "ipv4": "/api/v3/ip_addresses/{value}",
+                "domain": "/api/v3/domains/{value}",
+            },
+        }
+    )
     ioc = IoC(type=IoCType.DOMAIN, value="example.com", original="example.com")
     assert vt.url_for(ioc) == "https://www.virustotal.com/api/v3/domains/example.com"
-    shodan = providers.get("shodan")
-    assert shodan is not None
+    # a query-param-key provider (the old Shodan shape) appends the key only when present
+    from ravn.core.providers import ProviderDef
+
+    qp = ProviderDef.model_validate(
+        {
+            "name": "qprov",
+            "description": "query-param key provider",
+            "base_url": "https://api.shodan.io",
+            "accepts": ["ipv4"],
+            "auth_query_param": "key",
+            "key_env": "RAVN_QPROV_KEY",
+            "path_template": "/shodan/host/{value}",
+        }
+    )
     ip = IoC(type=IoCType.IPV4, value="8.8.8.8", original="8.8.8.8")
-    url = shodan.url_for(ip, key="shodan-key-123")
+    url = qp.url_for(ip, key="shodan-key-123")
     assert url == "https://api.shodan.io/shodan/host/8.8.8.8?key=shodan-key-123"
     # without the key, no query param is appended
-    assert shodan.url_for(ip) == "https://api.shodan.io/shodan/host/8.8.8.8"
+    assert qp.url_for(ip) == "https://api.shodan.io/shodan/host/8.8.8.8"
 
 
 async def test_numeric_verdict_thresholds(prov_services: Services) -> None:
@@ -392,3 +419,186 @@ def test_hibp_answers_email_and_domain() -> None:
     assert hibp.paths_for(domain) == ["/breaches?domain={value}"]
     assert "hibp" in {p.name for p in providers.for_type(IoCType.EMAIL)}
     assert "hibp" in {p.name for p in providers.for_type(IoCType.DOMAIN)}
+
+
+LIBRARY_YAML = """
+name: testlib
+description: "library-backed test provider"
+library: shodan
+accepts: [ipv4, domain]
+key_env: "RAVN_PROVIDER_TESTLIB_API_KEY"
+timeout_seconds: 5
+"""
+
+
+def test_library_provider_loads_without_path_or_base(tmp_path: Path) -> None:
+    (tmp_path / "testlib.yaml").write_text(LIBRARY_YAML, encoding="utf-8")
+    providers = load_providers([tmp_path])
+    definition = providers.get("testlib")
+    assert definition is not None and definition.library == "shodan"
+    assert validate_providers(providers) == []
+
+
+def test_rest_provider_still_needs_path_template(tmp_path: Path) -> None:
+    (tmp_path / "rest.yaml").write_text(
+        PROVIDER_YAML.replace('path_template: "/check/{value}"\n', ""), encoding="utf-8"
+    )
+    with pytest.raises(ProviderError, match="path_template is required"):
+        load_providers([tmp_path])
+
+
+async def test_library_dispatch_uses_registered_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ravn.core.providers as providers_mod
+    from ravn.core.providers import ProviderClient
+
+    (tmp_path / "testlib.yaml").write_text(LIBRARY_YAML, encoding="utf-8")
+    definition = load_providers([tmp_path]).get("testlib")
+    assert definition is not None
+
+    seen: dict[str, object] = {}
+
+    async def fake_adapter(defn, key, ioc):
+        seen["key"] = key
+        return providers_mod.ProviderEntry(
+            provider=defn.name,
+            ioc=ioc,
+            status="ok",
+            verdict=Verdict.UNKNOWN,
+            data={"via": "library"},
+            fetched_at=__import__("ravn.util", fromlist=["utcnow"]).utcnow(),
+        )
+
+    monkeypatch.setitem(providers_mod.LIBRARIES, "shodan", fake_adapter)
+    client = ProviderClient(httpx.AsyncClient())
+    ioc = IoC(type=IoCType.IPV4, value="8.8.8.8", original="8.8.8.8")
+    entry = await client.query(definition, "the-key", ioc)
+    assert entry.status == "ok" and entry.data == {"via": "library"}
+    assert seen["key"] == "the-key"
+
+    monkeypatch.setitem(providers_mod.LIBRARIES, "shodan", fake_adapter)
+    entry = await client.query(definition, None, ioc)
+    assert entry.status == "not_configured"
+
+
+async def test_shodan_library_adapter_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    import shodan
+
+    from ravn.core.provider_libraries import _shodan_query
+    from ravn.core.providers import load_providers
+
+    providers = load_providers([REPO / "providers"])
+    definition = providers.get("shodan")
+    assert definition is not None and definition.library == "shodan"
+    assert set(definition.accepts) == {IoCType.IPV4, IoCType.IPV6, IoCType.DOMAIN}
+
+    calls: list[tuple[str, object]] = []
+
+    class FakeDNS:
+        def domain(self, domain):
+            calls.append(("dns.domain", domain))
+            return {"subdomains": ["www"], "domain": domain}
+
+    class FakeShodan:
+        def __init__(self, key):
+            calls.append(("init", key))
+            self.dns = FakeDNS()
+
+        def host(self, ip):
+            calls.append(("host", ip))
+            return {"ip_str": ip, "ports": [80]}
+
+        def reverse(self, ips):
+            calls.append(("reverse", ips))
+            return {ips[0]: ["ptr.example.com"]}
+
+        def resolve(self, hostnames):
+            calls.append(("resolve", hostnames))
+            return {hostnames[0]: "93.184.216.34"}
+
+    monkeypatch.setattr(shodan, "Shodan", FakeShodan)
+
+    ip = IoC(type=IoCType.IPV4, value="8.8.8.8", original="8.8.8.8")
+    entry = await _shodan_query(definition, "k", ip)
+    assert entry.status == "ok"
+    assert entry.data == {
+        "host": {"ip_str": "8.8.8.8", "ports": [80]},
+        "reverse_dns": ["ptr.example.com"],
+    }
+
+    domain = IoC(type=IoCType.DOMAIN, value="example.com", original="example.com")
+    entry = await _shodan_query(definition, "k", domain)
+    assert entry.status == "ok"
+    assert entry.data == {
+        "dns": {"subdomains": ["www"], "domain": "example.com"},
+        "resolved": "93.184.216.34",
+    }
+    assert ("dns.domain", "example.com") in calls and ("resolve", ["example.com"]) in calls
+
+    entry = await _shodan_query(definition, None, ip)
+    assert entry.status == "not_configured"
+
+    class FailingShodan(FakeShodan):
+        def host(self, ip):
+            raise shodan.APIError("404 No information available")
+
+    monkeypatch.setattr(shodan, "Shodan", FailingShodan)
+    entry = await _shodan_query(definition, "k", ip)
+    assert entry.status == "http"
+
+
+async def test_virustotal_library_adapter_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    import vt
+
+    from ravn.core.provider_libraries import _virustotal_query
+    from ravn.core.providers import load_providers
+
+    providers = load_providers([REPO / "providers"])
+    definition = providers.get("virustotal")
+    assert definition is not None and definition.library == "virustotal"
+    assert IoCType.URL in definition.accepts  # the library adds URL lookups via vt.url_id()
+
+    calls: list[tuple[str, str]] = []
+
+    class FakeObject:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def to_dict(self):
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, key):
+            calls.append(("init", key))
+
+        def get_object(self, path, value):
+            calls.append((path, value))
+            return FakeObject({"data": {"attributes": {"last_analysis_stats": {"malicious": 7}}}})
+
+    monkeypatch.setattr(vt, "Client", FakeClient)
+
+    sha_value = "d507eb2e9eae40720d898a68cde4b5d0a631536bcbb9533aca3acd0874a9c082"
+    sha = IoC(type=IoCType.SHA256, value=sha_value, original=sha_value)
+    entry = await _virustotal_query(definition, "k", sha)
+    assert entry.status == "ok"
+    assert ("/files/{}", sha.value) in calls
+    assert entry.verdict == Verdict.MALICIOUS  # 7 malicious engines >= threshold 5
+
+    url = IoC(type=IoCType.URL, value="http://example.com/x", original="http://example.com/x")
+    entry = await _virustotal_query(definition, "k", url)
+    assert entry.status == "ok"
+    # URLs go through vt.url_id() (base64url), not the raw value
+    url_calls = [c for c in calls if c[0] == "/urls/{}"]
+    assert url_calls and url_calls[0][1] == vt.url_id("http://example.com/x") != url.value
+
+    entry = await _virustotal_query(definition, None, sha)
+    assert entry.status == "not_configured"
+
+    class FailingClient(FakeClient):
+        def get_object(self, path, value):
+            raise vt.APIError("NotFoundError: object not found", 404)
+
+    monkeypatch.setattr(vt, "Client", FailingClient)
+    entry = await _virustotal_query(definition, "k", sha)
+    assert entry.status == "http"

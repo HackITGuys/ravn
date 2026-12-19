@@ -31,6 +31,8 @@ Each significant decision gets a short record covering its context, the decision
 | [0025](0025-fire-and-forget-bots-lookup-cache.md) | Fire-and-forget bots: per-indicator lookup cache, per-function serialization, piece-by-piece callbacks; stored results removed; MCP stays on Streamable HTTP | Accepted |
 | [0026](0026-signed-bot-credentials.md) | Signed bot credentials: bearer tokens and unique webhook URLs issued with the admin secret, 1–365 days or forever | Accepted, amended by 0027 (ML-DSA-65 keys instead of Ed25519) |
 | [0027](0027-pq-signing-keys-mldsa.md) | Post-quantum signing keys: ML-DSA-65 (FIPS 204); ML-KEM/Kyber is a KEM, not a signature scheme | Accepted |
+| [0028](0028-centralised-providers.md) | Centralised providers return: Ravn holds the service keys and performs the queries | Accepted, amended by 0029 (library-backed providers for malpedia/virustotal/shodan) |
+| [0029](0029-provider-libraries-for-complex-apis.md) | Provider implementation strategy: declarative REST by default, official client libraries for complex APIs | Accepted |
 
 Template for new ADRs:
 

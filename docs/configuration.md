@@ -224,7 +224,7 @@ timeout_seconds: 10
 
 | `description` | yes | English text (max 100 characters) |
 
-| `base_url` | one of the two | `https://` only; the key is sent to this host and no other |
+| `base_url` | one of the two, unless `library` | `https://` only; the key is sent to this host and no other |
 
 | `base_url_env` | one of the two | Env var / Docker secret holding the base URL (self-hosted services such as DependencyTrack, still `https://`). Unset: the provider answers `status: "not_configured"` |
 
@@ -244,13 +244,15 @@ timeout_seconds: 10
 
 | `key_env` | no | Env var / Docker secret holding the API key; the value is redacted from all logs. Set but empty: `status: "not_configured"`. **Unset: a keyless public provider** (crt.sh, CAA via DoH, Cert Spotter) that runs unauthenticated |
 
-| `path_template` | yes | Request path; `{ioc_type}` and `{value}` are substituted (URL-encoded) |
+| `path_template` | yes, unless `library` | Request path; `{ioc_type}` and `{value}` are substituted (URL-encoded) |
 
 | `path_map` | no | Per-IoC-type path templates (key = IoC type) overriding `path_template` — for APIs whose endpoint differs per type (VirusTotal: `/ip_addresses` vs `/domains` vs `/files`). A value may be a **list**: each path is queried and the answers merge into one entry with `data` keyed by path (HIBP: `breachedaccount` + `pastedaccount` for one email) |
 
 | `verdict_path` | no | Dot path into the JSON response; empty = enrichment only, verdict stays `unknown` |
 
 | `verdict_map` | no | String response value → verdict mapping; unmapped values become `unknown` |
+
+| `library` | no | Official client library backing the provider (ADR-0029): `library: shodan` for the `shodan` package (achillean/shodan-python, the library behind the shodan CLI), `library: virustotal` for `vt-py`. When set, `path_template`/`path_map`/bodies and `base_url` are optional — the library knows its own endpoint; the key still comes from `key_env` and unset means `not_configured` |
 
 | `verdict_thresholds` | no | Numeric verdict → minimum value at `verdict_path` (e.g. VirusTotal's malicious-engine count: `malicious: 5, suspicious: 1`); the most severe reached threshold wins |
 

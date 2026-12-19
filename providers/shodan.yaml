@@ -1,11 +1,10 @@
-# Shodan (ADR-0028). Key: RAVN_SHODAN_API_KEY.
-# Shodan only accepts the key as the `key` query parameter, hence auth_query_param.
-# Enrichment only (open ports, banners, CVEs on the host) — no verdict is extracted.
+# Shodan (ADR-0028, ADR-0029). Key: RAVN_SHODAN_API_KEY.
+# Served by the official `shodan` client library (achillean/shodan-python, the library behind the
+# shodan CLI), hence `library: shodan` — no path template needed. IPs get host + reverse-DNS,
+# domains get DNS records + resolved addresses. Enrichment only — no verdict is extracted.
 name: shodan
-description: "Shodan host lookup"
-base_url: "https://api.shodan.io"
-accepts: [ipv4, ipv6]
-auth_query_param: "key"
+description: "Shodan host and DNS lookup"
+library: shodan
+accepts: [ipv4, ipv6, domain]
 key_env: "RAVN_SHODAN_API_KEY"
-path_template: "/shodan/host/{value}"
 timeout_seconds: 15
