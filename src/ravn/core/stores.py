@@ -3,8 +3,8 @@
 Only individual lookups are cached (ADR-0025): the answer for one indicator — an IP, a hash,
 a domain name/FQDN, a URL, … — is stored under `"<lookup>|<ioc type>|<normalised value>"`, so a
 recently queried question is answered from the cache instead of running the lookup again.
-Whole responses and task documents are deliberately **not** cached; there is no result store
-by id anymore.
+Whole responses and task documents are deliberately **not** cached, but every cached entry
+carries its `result_id` so a caller can retrieve it later with `get_by_id`.
 """
 
 from __future__ import annotations
@@ -46,9 +46,28 @@ class LookupCache:
     async def put(self, result: LookupResult) -> None:
         """Cache one lookup answer under its (function, indicator) key."""
         await self._db.execute(
-            "INSERT OR REPLACE INTO lookup_cache (key, created_at, payload) VALUES (?, ?, ?)",
-            (cache_key(result.lookup, result.ioc), time.time(), result.model_dump_json()),
+            "INSERT OR REPLACE INTO lookup_cache (key, result_id, created_at, payload)"
+            " VALUES (?, ?, ?, ?)",
+            (
+                cache_key(result.lookup, result.ioc),
+                result.id,
+                time.time(),
+                result.model_dump_json(),
+            ),
         )
+
+    async def get_by_id(self, result_id: str) -> LookupResult | None:
+        """The cached answer with this result id, or None when absent or expired."""
+        row = await self._db.fetchone(
+            "SELECT payload, created_at FROM lookup_cache WHERE result_id = ?",
+            (result_id,),
+        )
+        if row is None:
+            return None
+        if self._expired(float(row["created_at"])):
+            await self._db.execute("DELETE FROM lookup_cache WHERE result_id = ?", (result_id,))
+            return None
+        return LookupResult.model_validate_json(row["payload"])
 
     async def purge(self) -> None:
         """Drop expired cache entries."""

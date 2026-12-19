@@ -76,13 +76,16 @@ def _migrate(conn: sqlite3.Connection) -> None:
         ):
             conn.execute(f"DROP TABLE IF EXISTS {table}")
         if version < 7:
-            cols = {row[1] for row in conn.execute("PRAGMA table_info(lookup_cache)")}
-            if "result_id" not in cols:
-                conn.execute("ALTER TABLE lookup_cache ADD COLUMN result_id TEXT")
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS lookup_cache_result_id"
-                    " ON lookup_cache (result_id)"
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='lookup_cache'"
                 )
+            }
+            if tables:
+                cols = {row[1] for row in conn.execute("PRAGMA table_info(lookup_cache)")}
+                if "result_id" not in cols:
+                    conn.execute("ALTER TABLE lookup_cache ADD COLUMN result_id TEXT")
         conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
 
 
