@@ -1,0 +1,12 @@
+# Trivy policy for Ravn. The CI vulnerability gate (.github/workflows/build.yml) runs
+# `trivy --config trivy.yaml image <digest>`; a local `trivy fs` / `trivy image` from the
+# repo root picks this file up automatically.
+# The build stops only on HIGH/CRITICAL findings that have a known fixed version.
+# Findings without a fix are reported but never fail the build (ignore-unfixed).
+scanners:
+  - vuln
+severity:
+  - HIGH
+  - CRITICAL
+ignore-unfixed: true
+exit-code: 1

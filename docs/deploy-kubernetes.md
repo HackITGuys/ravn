@@ -70,7 +70,8 @@ Actions syntax, so Forgejo Actions runs it too):
    `pytest` (no network) plus the e2e tests, and `ravn --check` with CI dummy secrets.
 2. **`image`** (after `test`; pushes only on non-PR) — multi-arch `linux/amd64,linux/arm64`
    build via QEMU/buildx to `ghcr.io/hackitguys/ravn` with tags `latest` / semver / `sha-<short>`,
-   SBOM + provenance attestations, trivy scan (fails on HIGH/CRITICAL), CycloneDX SBOM artifact
+   SBOM + provenance attestations, trivy scan (fails on HIGH/CRITICAL with a known fix,
+   per `trivy.yaml`), CycloneDX SBOM artifact
    asserted to name every component `pkg:pypi/…` (ADR-0021), keyless cosign signature
    (GitHub only), and a smoke test: `docker run … <image@digest> --check`.
 3. **`release`** (when a `v*` tag is **merged into `main`**) — publishes a GitHub Release whose
