@@ -95,12 +95,16 @@ jobs:
             -v "${{ github.workspace }}:/scan:ro" \
             ghcr.io/aquasecurity/trivy:0.77.0 image \
             --config /scan/trivy.yaml \
+            --ignorefile /scan/.trivyignore \
             ghcr.io/hackitguys/ravn@${{ steps.build.outputs.digest }}
       - name: SBOM of the pushed image (ADR-0021)
         if: github.event_name != 'pull_request'
         run: |
-          docker run --rm ghcr.io/aquasecurity/trivy:0.77.0 image \
-            --format cyclonedx --output ravn-sbom.cdx.json \
+          docker run --rm \
+            -v "${{ github.workspace }}:/scan:rw" \
+            ghcr.io/aquasecurity/trivy:0.77.0 image \
+            --format cyclonedx \
+            --output /scan/ravn-sbom.cdx.json \
             ghcr.io/hackitguys/ravn@${{ steps.build.outputs.digest }}
       - name: Every SBOM component is named by PURL
         if: github.event_name != 'pull_request'
