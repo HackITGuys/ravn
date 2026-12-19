@@ -1,6 +1,6 @@
 [project]
 name = "ravn"
-version = "0.10.5"
+version = "0.10.6"
 description = "HackITGuys' threat-intelligence enrichment API"
 readme = "README.md"
 license = "MIT"
@@ -40,7 +40,7 @@ dev = [
 ]
 
 [build-system]
-requires = ["hatchling>=1.33.0"]
+requires = ["hatchling>=1.33.0", "setuptools>=78.1.1"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
