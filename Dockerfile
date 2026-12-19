@@ -3,7 +3,7 @@
 # Ravn container image (docs/configuration.md#the-image).
 # Build locally with scripts/build-image.sh; CI builds and pushes to GHCR with
 # SBOM + signature (.github/workflows/build.yml). Base tags are minor-pinned and
-# kept current by Dependabot (.github/dependabot.yml).
+# kept current by Renovate (renovate.json).
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.14.0-python3.15-alpine
 ARG PYTHON_IMAGE=python:3.15-alpine
 
