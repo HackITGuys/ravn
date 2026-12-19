@@ -4,7 +4,9 @@
 # Build locally with scripts/build-image.sh, or let CI build and push to GHCR
 # (.github/workflows/build.yml): linux/amd64 + linux/arm64, SBOM-attested, signed.
 
-FROM ghcr.io/astral-sh/uv:0.14.0-alpine AS uv
+# Distroless image: ships the static binary at /uv (derived *-alpine tags pre-install uv
+# at /usr/local/bin instead and have no /uv, which broke COPY --from=uv below).
+FROM ghcr.io/astral-sh/uv:0.14.0 AS uv
 
 FROM python:3.15.3-alpine AS build
 COPY --from=uv /uv /usr/local/bin/uv
