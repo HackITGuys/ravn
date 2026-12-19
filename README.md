@@ -117,9 +117,9 @@ kustomize build deploy/kustomize/overlays/openclaw | kubectl apply -f -
 
 ## Tech stack
 
-Python 3.14 + uv (locked, PURL-named in the SBOM) · FastAPI + Pydantic + uvicorn · the official
+Python 3.15 + uv (locked, PURL-named in the SBOM) · FastAPI + Pydantic + uvicorn · the official
 `mcp` SDK (Streamable HTTP) · ML-DSA-65 via `cryptography` · SQLite (+ optional Redis for the
-event log) · ruff + mypy (strict) + pytest + respx · `python:3.14-alpine` image, non-root,
+event log) · ruff + mypy (strict) + pytest + respx · `python:3.15-alpine` image, non-root,
 consumed by digest (ADR-0021). CI (`.github/workflows/build.yml`) runs lint/types/tests and
 builds a signed, SBOM-attested multi-arch image to GHCR.
 

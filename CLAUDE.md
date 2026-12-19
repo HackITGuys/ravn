@@ -1,6 +1,6 @@
 # CLAUDE.md: working on Ravn
 
-Ravn is HackITGuys' threat-intelligence enrichment API (Python 3.14). This file is for **anyone** changing the code, human or AI assistant. Ravn must stay maintainable without AI tools, so every rule here is also written for a human reader.
+Ravn is HackITGuys' threat-intelligence enrichment API (Python 3.15). This file is for **anyone** changing the code, human or AI assistant. Ravn must stay maintainable without AI tools, so every rule here is also written for a human reader.
 
 **Status:** v0.2. See [TODO.md](TODO.md) for open work. If code and docs disagree, fix one of them in the same change.
 

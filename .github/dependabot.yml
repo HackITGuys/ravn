@@ -35,11 +35,6 @@ updates:
       day: "monday"
       time: "05:00"
       timezone: "Europe/Amsterdam"
-    ignore:
-      # Python stays on the 3.14 line until .python-version and requires-python move with it.
-      - dependency-name: "python"
-        versions:
-          - ">=3.15"
     groups:
       docker:
         patterns:
