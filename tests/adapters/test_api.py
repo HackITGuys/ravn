@@ -41,7 +41,7 @@ def test_v1_requires_a_bearer_token(client: TestClient) -> None:
 
 def test_list_and_get_lookup_functions(client: TestClient) -> None:
     names = {f["name"] for f in client.get("/v1/lookups", headers=TOKEN).json()}
-    assert names == {"ip", "domain", "url", "hash", "vulnerability", "email"}
+    assert names == {"ip", "domain", "url", "hash", "vulnerability", "email", "asn", "phone"}
     detail = client.get("/v1/lookup/ip", headers=TOKEN).json()
     assert detail["accepts"] == ["ipv4", "ipv6"]
     assert client.get("/v1/lookup/nope", headers=TOKEN).status_code == 404
@@ -64,10 +64,12 @@ def test_lookup_runs_and_is_cached(client: TestClient) -> None:
     # a repeat question is answered from the lookup cache: same result id
     again = client.post("/v1/lookup/ip", headers=TOKEN, json={"value": "8.8.8.8"}).json()
     assert again["results"][0]["id"] == body["results"][0]["id"]
-    # results are not stored by id anymore (ADR-0025)
-    assert (
-        client.get(f"/v1/results/{body['results'][0]['id']}/json", headers=TOKEN).status_code == 404
-    )
+    # the cached result is retrievable by its id
+    got = client.get(f"/v1/results/{body['results'][0]['id']}", headers=TOKEN)
+    assert got.status_code == 200
+    assert got.json()["id"] == body["results"][0]["id"]
+    # an unknown id is a 404
+    assert client.get("/v1/results/does-not-exist", headers=TOKEN).status_code == 404
     assert client.post("/v1/lookup/ip", headers=TOKEN, json={"value": "nope"}).status_code == 422
 
 

@@ -18,6 +18,7 @@ import asyncio
 import time
 import uuid
 from collections.abc import Sequence
+from typing import Any
 
 from ravn.config import Settings
 from ravn.core.ioc import parse_ioc, parse_ip_targets
@@ -142,10 +143,11 @@ class Engine:
             return result
 
     async def _query_providers(self, ioc: IoC) -> list[ProviderEntry]:
-        """Ask every provider that accepts this indicator type. One failing provider never
-        fails the lookup: it becomes an entry with a status and an error (ADR-0028)."""
-        entries: list[ProviderEntry] = []
-        for definition in self.providers.for_type(ioc.type):
+        """Ask every provider that accepts this indicator type, concurrently. One failing
+        provider never fails the lookup: it becomes an entry with a status and an error
+        (ADR-0028)."""
+
+        async def query_one(definition: Any) -> ProviderEntry:
             key = self.client.key_for(definition)
             entry = await self.client.query(definition, key, ioc)
             PROVIDER_RUNS.labels(provider=definition.name, status=entry.status).inc()
@@ -158,7 +160,11 @@ class Engine:
                         "ioc_type": ioc.type.value,
                     },
                 )
-            entries.append(entry)
+            return entry
+
+        definitions = self.providers.for_type(ioc.type)
+        entries = list(await asyncio.gather(*(query_one(d) for d in definitions)))
+        entries.sort(key=lambda e: e.provider)
         return entries
 
     @staticmethod

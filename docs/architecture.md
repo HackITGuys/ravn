@@ -211,7 +211,7 @@ Gone with the chat interfaces (ADR-0008). Ravn writes English only.
 | **Configuration disclosure** | `/healthz`, `/readyz`, `/health` are open and return status/timings only; everything else needs a token |
 | **Unwanted callers** | No valid token → 401 on every `/v1` and `/mcp` call, constant-time compare; revoke a token and it stops working on the next request |
 | **DoS** | A task is capped at `RAVN_TASK_MAX_IOCS` indicators and runs at most 3 lookups at a time (same-type lookups serialize on a per-function lock, ADR-0025); a CIDR block is capped at `RAVN_CIDR_MAX_ADDRESSES`; inputs are length-limited. No rate limiting is implemented |
-| **Supply chain** | `uv.lock` with hashes; every library identified by its PURL (`pkg:pypi/…`) in the lock and the image SBOM; images consumed by digest (`name@sha256:…`); pushed images carry an SBOM + provenance attestation, pass a trivy scan and a keyless cosign signature (ADR-0021, CI); Dependabot keeps base-image tags current |
+| **Supply chain** | `uv.lock` with hashes; every library identified by its PURL (`pkg:pypi/…`) in the lock and the image SBOM; images consumed by digest (`name@sha256:…`); pushed images carry an SBOM + provenance attestation, pass a trivy scan and a keyless cosign signature (ADR-0021, CI); Renovate keeps base-image tags current (the Dockerfile names them via `ARG`s), Dependabot keeps the Python packages and Actions current |
 | **Container breakout surface** | Non-root user; read-only root filesystem (writes only to `/data` and `/tmp`); no shell needed at runtime |
 
 ## 13. Logging

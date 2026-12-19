@@ -14,12 +14,14 @@ REPO = Path(__file__).resolve().parents[2]
 
 def test_builtin_functions_load() -> None:
     functions = load_lookups([REPO / "lookups"])
-    assert len(functions) == 6
+    assert len(functions) == 8
     assert functions.get("ip") is not None
     assert functions.function_for(IoCType.IPV4) is not None
     assert functions.function_for(IoCType.IPV4).name == "ip"  # type: ignore[union-attr]
     assert functions.function_for(IoCType.CVE).name == "vulnerability"  # type: ignore[union-attr]
     assert functions.function_for(IoCType.EMAIL).name == "email"  # type: ignore[union-attr]
+    assert functions.function_for(IoCType.ASN).name == "asn"  # type: ignore[union-attr]
+    assert functions.function_for(IoCType.PHONE).name == "phone"  # type: ignore[union-attr]
     assert validate_lookups(functions) == []
 
 

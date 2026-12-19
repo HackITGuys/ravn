@@ -1,10 +1,11 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "description": [
-    "Docker Compose image tags only.",
-    "Dependabot (.github/dependabot.yml) owns the Python packages, the Dockerfile base images",
-    "and the GitHub Actions."
+    "Dockerfile base images and Docker Compose image tags.",
+    "The Dockerfile names its base images via ARG variables (UV_IMAGE/PYTHON_IMAGE), which",
+    "Dependabot's docker manager cannot expand, so Renovate owns the Dockerfile. Dependabot",
+    "(.github/dependabot.yml) owns the Python packages and the GitHub Actions."
   ],
   "extends": ["config:recommended"],
-  "enabledManagers": ["docker-compose"]
+  "enabledManagers": ["dockerfile", "docker-compose"]
 }

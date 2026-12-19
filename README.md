@@ -66,19 +66,17 @@ uv run pytest -q && uv run ruff check . && uv run ruff format --check . && uv ru
 uv run ravn --check
 
 # 2. Bump the version with uv and re-lock (pick patch / minor / major)
-uv version --bump patch        # or: uv version 0.3.0
-$VERSION="v$(uv version --short --bump minor)"
-uv lock                        # uv.lock now carries the new version
+$VERSION="v$(uv version --bump patch --short)"
+uv lock
 
 # 3. Commit and push to develop
-git add -A                     # .env is gitignored — real secrets never get committed
+git add -A
 git commit -m "Automated with Mistral"
 git push origin develop
 
 # 4. Tag the release commit (annotated) and push the tag
 git tag -a $VERSION -m "{$VERSION} — <short summary>"
 git push origin $VERSION
-#    -> tag push runs test + image (GHCR build, trivy scan, SBOM, cosign); no release yet
 ```
 
 5. Pull requests → New pull request → base: main, compare: develop → Create → wait for the test job on the PR to go green → Merge pull request.
@@ -119,9 +117,9 @@ kustomize build deploy/kustomize/overlays/openclaw | kubectl apply -f -
 
 ## Tech stack
 
-Python 3.14 + uv (locked, PURL-named in the SBOM) · FastAPI + Pydantic + uvicorn · the official
+Python 3.15 + uv (locked, PURL-named in the SBOM) · FastAPI + Pydantic + uvicorn · the official
 `mcp` SDK (Streamable HTTP) · ML-DSA-65 via `cryptography` · SQLite (+ optional Redis for the
-event log) · ruff + mypy (strict) + pytest + respx · `python:3.14-alpine` image, non-root,
+event log) · ruff + mypy (strict) + pytest + respx · `python:3.15-alpine` image, non-root,
 consumed by digest (ADR-0021). CI (`.github/workflows/build.yml`) runs lint/types/tests and
 builds a signed, SBOM-attested multi-arch image to GHCR.
 

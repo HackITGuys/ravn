@@ -21,7 +21,7 @@ from ravn.core.models import IoCType
 LOOKUP_NAME_PATTERN = r"^[a-z0-9_-]{1,32}$"
 """Function names are URL path segments, so the set is deliberately small."""
 
-FUNCTION_PREFERENCE = ("ip", "domain", "url", "hash", "vulnerability")
+FUNCTION_PREFERENCE = ("ip", "domain", "url", "hash", "vulnerability", "email", "asn", "phone")
 """Which function answers a type when several could. Keeps `POST /v1/tasks` predictable."""
 
 

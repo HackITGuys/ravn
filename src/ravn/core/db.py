@@ -12,10 +12,12 @@ from typing import Any
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS lookup_cache (
     key TEXT PRIMARY KEY,
+    result_id TEXT,
     created_at REAL NOT NULL,
     payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS lookup_cache_created ON lookup_cache (created_at);
+CREATE INDEX IF NOT EXISTS lookup_cache_result_id ON lookup_cache (result_id);
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
     created_at REAL NOT NULL,
@@ -52,11 +54,12 @@ CREATE TABLE IF NOT EXISTS bot_credentials (
 );
 """
 
-_SCHEMA_VERSION = 6
+_SCHEMA_VERSION = 7
 """4 removed the provider cache, the intel store and the feed state with ADR-0022 and added
 `api_tokens` (ADR-0023). 5 replaced the stored results with the per-indicator lookup cache
 (ADR-0025): results are not stored by id anymore, only individual lookups are cached. 6 added
-`bot_credentials` for signed bot tokens and webhooks (ADR-0026)."""
+`bot_credentials` for signed bot tokens and webhooks (ADR-0026). 7 added `result_id` to
+`lookup_cache` so a cached result can be retrieved by its id."""
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
@@ -72,6 +75,17 @@ def _migrate(conn: sqlite3.Connection) -> None:
             "results",
         ):
             conn.execute(f"DROP TABLE IF EXISTS {table}")
+        if version < 7:
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='lookup_cache'"
+                )
+            }
+            if tables:
+                cols = {row[1] for row in conn.execute("PRAGMA table_info(lookup_cache)")}
+                if "result_id" not in cols:
+                    conn.execute("ALTER TABLE lookup_cache ADD COLUMN result_id TEXT")
         conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
 
 

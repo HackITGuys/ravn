@@ -19,6 +19,8 @@ async def test_one_tool_per_lookup_function(services: Services) -> None:
         "lookup_hash",
         "lookup_vulnerability",
         "lookup_email",
+        "lookup_asn",
+        "lookup_phone",
     }
 
 

@@ -35,7 +35,8 @@ subcommands.
 GitHub Actions builds Ravn and pushes it to **`ghcr.io/hackitguys/ravn`** for `linux/amd64`
 and `linux/arm64`. Every pushed image carries an SBOM (every component named by its
 `pkg:pypi/…` PURL, ADR-0021) and a provenance attestation, is scanned with trivy (the build
-fails on HIGH/CRITICAL findings) and is signed keyless with cosign (`.github/workflows/build.yml`).
+fails on HIGH/CRITICAL findings that have a known fix, per `trivy.yaml`) and is signed
+keyless with cosign (`.github/workflows/build.yml`).
 Locally you build the same image with `scripts/build-image.sh` or `docker compose up --build`.
 **In production, reference the image by digest** — `ghcr.io/hackitguys/ravn@sha256:<digest>` —
 not by tag (ADR-0021).

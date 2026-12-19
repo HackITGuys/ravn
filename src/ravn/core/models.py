@@ -29,8 +29,6 @@ class IoCType(StrEnum):
     PHONE = "phone"
     """An international phone number in E.164 form, e.g. +31612345678."""
 
-    TEXT = "text"
-
 
 HASH_TYPES = frozenset({IoCType.MD5, IoCType.SHA1, IoCType.SHA256, IoCType.SHA512})
 IP_TYPES = frozenset({IoCType.IPV4, IoCType.IPV6})

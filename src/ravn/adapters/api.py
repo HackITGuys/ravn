@@ -56,6 +56,7 @@ from ravn.core.ioc import IoCError
 from ravn.core.jobs import Job, JobKind, JobState
 from ravn.core.keys import ALGORITHM
 from ravn.core.lookups import LookupDef
+from ravn.core.models import LookupResult
 from ravn.core.models import Request as RavnRequest
 from ravn.core.output import LookupResponse, response_of
 from ravn.logging import get_logger
@@ -398,6 +399,15 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
         returned `callback_secret` (ADR-0022)."""
         return await run_lookup_answer(function, body)
 
+    @app.get("/v1/results/{result_id}", dependencies=[Auth])
+    async def get_result(result_id: str) -> LookupResult:
+        """Retrieve one cached lookup result by its id (the `id` in `results[]` of a lookup
+        answer). 404 when the id is unknown or the cache entry has expired."""
+        result = await services.cache.get_by_id(result_id)
+        if result is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "no such cached result")
+        return result
+
     # --- asynchronous tasks
 
     @app.post("/v1/tasks", dependencies=[Auth], status_code=status.HTTP_202_ACCEPTED)
@@ -666,10 +676,19 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
             body.lookup, LookupInput(value=body.value, callback_url=body.callback_url)
         )
 
+    @app.get("/bot/results/{result_id}", dependencies=[BotAuth])
+    async def bot_get_result(result_id: str) -> dict[str, Any]:
+        """Retrieve one cached lookup result by id, for bots."""
+        result = await services.cache.get_by_id(result_id)
+        if result is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "no such cached result")
+        return result.model_dump(mode="json")
+
     @app.post("/bot/{shortcut}", dependencies=[BotAuth])
     async def bot_lookup_shortcut(shortcut: str, body: LookupInput) -> LookupResponse:
         """Per-type shortcuts: `/bot/ip`, `/bot/domain`, `/bot/url`, `/bot/hash`,
-        `/bot/vulnerability` — each maps to the lookup function of the same name."""
+        `/bot/vulnerability`, `/bot/email`, `/bot/asn`, `/bot/phone` — each maps to the
+        lookup function of the same name. All accept `callback_url` like any `/bot` call."""
         if services.lookups.get(shortcut) is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "no such lookup function")
         return await run_lookup_answer(shortcut, body)
