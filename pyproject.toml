@@ -1,6 +1,6 @@
 [project]
 name = "ravn"
-version = "0.6.0"
+version = "0.7.0"
 description = "HackITGuys' threat-intelligence enrichment API"
 readme = "README.md"
 license = "MIT"

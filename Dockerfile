@@ -4,9 +4,9 @@
 # Build locally with scripts/build-image.sh, or let CI build and push to GHCR
 # (.github/workflows/build.yml): linux/amd64 + linux/arm64, SBOM-attested, signed.
 
-FROM ghcr.io/astral-sh/uv:0.13 AS uv
+FROM ghcr.io/astral-sh/uv:0.14.0-alpine AS uv
 
-FROM python:3.14-alpine AS build
+FROM python:3.15.3-alpine AS build
 COPY --from=uv /uv /usr/local/bin/uv
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
@@ -27,12 +27,17 @@ COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-editable
 
-FROM python:3.14-alpine AS runtime
+FROM python:3.15.3-alpine AS runtime
 LABEL org.opencontainers.image.title="ravn" \
       org.opencontainers.image.description="HackITGuys' threat-intelligence enrichment API" \
       org.opencontainers.image.source="https://github.com/HackITGuys/ravn" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.vendor="HackITGuys"
+# Patch the base image's system packages at build time (busybox, sqlite-libs CVEs) so the
+# CI trivy gate passes even when the floating base tag lags Alpine's fixes, and raise the
+# setuptools bundled in the base image above CVE-2025-47273. The app runs from the uv venv.
+RUN apk upgrade --no-cache \
+ && python -m pip install --no-cache-dir "setuptools>=78.1.1"
 RUN addgroup -S -g 10001 ravn \
  && adduser -S -D -H -u 10001 -G ravn -h /app ravn \
  && mkdir -p /data /config \

@@ -22,9 +22,18 @@ services:
     environment:
       # Inside compose, Redis is the bundled service for the task event log. Comment this out
       # (and set RAVN_REDIS_URL in .env) to use an external Redis instead.
-      RAVN_REDIS_URL: redis://redis:6379/0
-    ports:
-      - "8080:8080"
+      RAVN_REDIS_URL: redis://${REDIS_USER}:${REDIS_PASSWORD}@redis:6379/0
+    # No published port: the API is reached through Traefik on the shared network below.
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.services.ravn.loadbalancer.server.port=8080"
+      # The Host rule, entrypoint and certresolver must match the Traefik instance's config, e.g.:
+      # - "traefik.http.routers.ravn.rule=Host(`ravn.example.com`)"
+      # - "traefik.http.routers.ravn.entrypoints=websecure"
+      # - "traefik.http.routers.ravn.tls.certresolver=letsencrypt"
+    networks:
+      - default
+      - traefik
     volumes:
       - ravn-data:/data
       - ./config:/config:ro
@@ -35,19 +44,43 @@ services:
       redis:
         condition: service_healthy
     restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 512M
 
   redis:
     image: redis:8-alpine
-    command: ["redis-server", "--save", "60", "1"]
+    command:
+      - redis-server
+      - --save
+      - "60"
+      - "1"
+      - --requirepass
+      - ${REDIS_PASSWORD}
+      # Named ACL user matching RAVN_REDIS_URL (default user is covered by --requirepass alone).
+      - --user
+      - "${REDIS_USER} on >${REDIS_PASSWORD} ~* &* +@all"
     volumes:
       - redis-data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD", "redis-cli", "--user", "${REDIS_USER}", "-a", "${REDIS_PASSWORD}", "--no-auth-warning", "ping"]
       interval: 5s
       timeout: 3s
       retries: 5
     restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
 
 volumes:
   ravn-data:
   redis-data:
+
+# Shared with the Traefik container; the name must match the network Traefik joins.
+networks:
+  traefik:
+    external: true
