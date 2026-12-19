@@ -103,7 +103,6 @@ jobs:
           docker run --rm \
             -v "${{ github.workspace }}:/scan:rw" \
             ghcr.io/aquasecurity/trivy:0.77.0 image \
-            --scanners sbom \
             --format cyclonedx \
             --output /scan/ravn-sbom.cdx.json \
             ghcr.io/hackitguys/ravn@${{ steps.build.outputs.digest }}
