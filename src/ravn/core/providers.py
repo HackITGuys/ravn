@@ -23,6 +23,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ravn.core.models import IoC, IoCType, ProviderEntry, Verdict
+from ravn.core.provider_libraries import LIBRARIES
 from ravn.logging import get_logger
 from ravn.util import load_json_limited, read_secret, utcnow
 
@@ -65,8 +66,14 @@ class ProviderDef(BaseModel):
     Unset: a public provider that needs no key (crt.sh, CAA via DoH, Cert Spotter) — it runs
     unauthenticated. Set but empty: the provider answers `status: "not_configured"`."""
 
-    path_template: str = Field(min_length=1, max_length=500)
-    """GET path appended to base_url; `{ioc_type}` and `{value}` are substituted (quoted)."""
+    library: str | None = Field(default=None, pattern=r"^[a-z0-9_-]{1,32}$")
+    """Official client library backing this provider (ADR-0029), e.g. `shodan`. The library
+    adapter implements the same query contract as the REST path; path/body fields and base_url
+    are then optional (the library knows its own endpoint)."""
+
+    path_template: str = Field(default="", max_length=500)
+    """GET path appended to base_url; `{ioc_type}` and `{value}` are substituted (quoted).
+    Required unless `library` is set."""
 
     path_map: dict[str, str | list[str]] = Field(default_factory=dict)
     """Per-IoC-type path templates (key = IoC type, e.g. `ipv4`) overriding path_template.
@@ -99,8 +106,11 @@ class ProviderDef(BaseModel):
             raise ValueError("auth_header and auth_query_param are mutually exclusive")
         if (self.auth_header or self.auth_query_param) and not self.key_env:
             raise ValueError("auth_header/auth_query_param need a key_env to carry")
-        if bool(self.base_url) == bool(self.base_url_env):
-            raise ValueError("exactly one of base_url or base_url_env is required")
+        if not self.library:
+            if bool(self.base_url) == bool(self.base_url_env):
+                raise ValueError("exactly one of base_url or base_url_env is required")
+            if not self.path_template:
+                raise ValueError("path_template is required for REST providers")
         if self.method == "POST" and bool(self.body_json) == bool(self.body_form):
             raise ValueError("POST needs exactly one of body_json or body_form")
         if self.method == "GET" and (self.body_json or self.body_form):
@@ -205,6 +215,8 @@ def validate_providers(providers: ProviderSet) -> list[str]:
     """Problems with the loaded providers, as readable messages (empty list = all good)."""
     problems: list[str] = []
     for definition in providers:
+        if definition.library:
+            continue  # library-backed providers (ADR-0029) need no path template
         if definition.method == "GET":
             raw_paths = [definition.path_template]
             for value in definition.path_map.values():
@@ -257,6 +269,13 @@ class ProviderClient:
                 error=f"{definition.key_env} is not set",
                 fetched_at=utcnow(),
             )
+        if definition.library:
+            adapter = LIBRARIES.get(definition.library)
+            if adapter is None:
+                return self._entry(
+                    definition, ioc, "error", f"unknown library {definition.library!r}"
+                )
+            return await adapter(definition, key, ioc)
         headers = {}
         if definition.auth_header and key is not None:
             auth_value = f"{definition.auth_scheme} {key}" if definition.auth_scheme else key

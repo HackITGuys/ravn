@@ -1,6 +1,6 @@
 # ADR-0028: Centralised providers return — Ravn holds the service keys and performs the queries for bots and MCP clients
 
-- **Status:** Accepted
+- **Status:** Accepted, amended by [ADR-0029](0029-provider-libraries-for-complex-apis.md) (implementation mechanism: official client libraries for malpedia/virustotal/shodan)
 - **Date:** 2026-12-17
 - **Amends:** [ADR-0022](0022-remove-providers-feeds-subscribers.md) — only the provider removal
   is reversed; feed ingestion and alerting sinks stay with bot applications. Supersedes the
