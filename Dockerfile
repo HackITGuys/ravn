@@ -36,11 +36,17 @@ LABEL org.opencontainers.image.title="ravn" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.vendor="HackITGuys"
 # Patch the base image's system packages at build time (busybox, sqlite-libs CVEs) so the
-# CI trivy gate passes even when the floating base tag lags Alpine's fixes, and raise the
-# packaging tools bundled in the base image above their CVEs (setuptools CVE-2025-47273,
-# wheel CVE-2026-24049, jaraco.context CVE-2026-23949). The app runs from the uv venv.
-RUN apk upgrade --no-cache \
- && python -m pip install --no-cache-dir "setuptools==78.1.1" "wheel==0.46.2" "jaraco.context==6.1.0"
+# CI trivy gate passes even when the floating base tag lags Alpine's fixes. The base-image
+# tags themselves are bumped by Dependabot (.github/dependabot.yml).
+RUN apk upgrade --no-cache
+
+# The app runs from the uv venv copied in below, so the system interpreter only needs the
+# stdlib (the healthcheck uses urllib). Strip the packaging tooling the base image bundles
+# into its system Python (setuptools, wheel, jaraco.context) instead of pinning fixed
+# versions here: no version pins live in this file, so a new CVE in those tools cannot
+# break the trivy gate again, and pip skips anything the base image no longer ships.
+RUN python -m pip uninstall -y setuptools wheel jaraco.context
+
 RUN addgroup -S -g 10001 ravn \
  && adduser -S -D -H -u 10001 -G ravn -h /app ravn \
  && mkdir -p /data /config \

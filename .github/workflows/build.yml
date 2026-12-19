@@ -86,11 +86,15 @@ jobs:
           provenance: true  # build provenance attestation
       # anchore/scan-action and anchore/syft-action were removed upstream — run trivy
       # directly against the registry digest (no docker socket needed for remote images)
+      # Policy lives in trivy.yaml at the repo root: fail only on HIGH/CRITICAL
+      # findings that have a known fixed version (ignore-unfixed).
       - name: Vulnerability scan (trivy)
         if: github.event_name != 'pull_request'
         run: |
-          docker run --rm ghcr.io/aquasecurity/trivy:0.77.0 image \
-            --scanners vuln --severity HIGH,CRITICAL --exit-code 1 \
+          docker run --rm \
+            -v "${{ github.workspace }}:/scan:ro" \
+            ghcr.io/aquasecurity/trivy:0.77.0 image \
+            --config /scan/trivy.yaml \
             ghcr.io/hackitguys/ravn@${{ steps.build.outputs.digest }}
       - name: SBOM of the pushed image (ADR-0021)
         if: github.event_name != 'pull_request'

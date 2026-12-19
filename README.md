@@ -66,19 +66,17 @@ uv run pytest -q && uv run ruff check . && uv run ruff format --check . && uv ru
 uv run ravn --check
 
 # 2. Bump the version with uv and re-lock (pick patch / minor / major)
-uv version --bump patch        # or: uv version 0.3.0
-$VERSION="v$(uv version --short --bump minor)"
-uv lock                        # uv.lock now carries the new version
+$VERSION="v$(uv version --bump patch --short)"
+uv lock
 
 # 3. Commit and push to develop
-git add -A                     # .env is gitignored — real secrets never get committed
+git add -A
 git commit -m "Automated with Mistral"
 git push origin develop
 
 # 4. Tag the release commit (annotated) and push the tag
 git tag -a $VERSION -m "{$VERSION} — <short summary>"
 git push origin $VERSION
-#    -> tag push runs test + image (GHCR build, trivy scan, SBOM, cosign); no release yet
 ```
 
 5. Pull requests → New pull request → base: main, compare: develop → Create → wait for the test job on the PR to go green → Merge pull request.
