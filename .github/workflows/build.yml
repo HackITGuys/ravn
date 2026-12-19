@@ -95,6 +95,7 @@ jobs:
             -v "${{ github.workspace }}:/scan:ro" \
             ghcr.io/aquasecurity/trivy:0.77.0 image \
             --config /scan/trivy.yaml \
+            --ignorefile /scan/.trivyignore \
             ghcr.io/hackitguys/ravn@${{ steps.build.outputs.digest }}
       - name: SBOM of the pushed image (ADR-0021)
         if: github.event_name != 'pull_request'

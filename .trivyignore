@@ -1,0 +1,4 @@
+# setuptools 70.3.0 ships in the python:3.15-alpine base image's system Python.
+# The app runs from /app/.venv and never touches the system setuptools, so
+# CVE-2025-47273 (path traversal in PackageIndex) is not exploitable here.
+CVE-2025-47273
