@@ -39,7 +39,7 @@ LABEL org.opencontainers.image.title="ravn" \
 # CI trivy gate passes even when the floating base tag lags Alpine's fixes, and raise the
 # setuptools bundled in the base image above CVE-2025-47273. The app runs from the uv venv.
 RUN apk upgrade --no-cache \
- && python -m pip install --no-cache-dir "setuptools>=78.1.1"
+ && python -m pip install --no-cache-dir "setuptools==78.1.1"
 RUN addgroup -S -g 10001 ravn \
  && adduser -S -D -H -u 10001 -G ravn -h /app ravn \
  && mkdir -p /data /config \
