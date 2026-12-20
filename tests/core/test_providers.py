@@ -496,8 +496,9 @@ async def test_shodan_library_adapter_calls(monkeypatch: pytest.MonkeyPatch) -> 
     calls: list[tuple[str, object]] = []
 
     class FakeDNS:
-        def domain(self, domain):
-            calls.append(("dns.domain", domain))
+        # the real shodan 1.31.0 Dns class only has domain_info (no domain/reverse/resolve)
+        def domain_info(self, domain):
+            calls.append(("dns.domain_info", domain))
             return {"subdomains": ["www"], "domain": domain}
 
     class FakeShodan:
@@ -509,18 +510,17 @@ async def test_shodan_library_adapter_calls(monkeypatch: pytest.MonkeyPatch) -> 
             calls.append(("host", ip))
             return {"ip_str": ip, "ports": [80]}
 
-        def reverse(self, ips):
-            calls.append(("reverse", ips))
-            return {ips[0]: ["ptr.example.com"]}
-
-        def resolve(self, hostnames):
-            calls.append(("resolve", hostnames))
-            return {hostnames[0]: "93.184.216.34"}
-
     monkeypatch.setattr(shodan, "Shodan", FakeShodan)
 
     ip = IoC(type=IoCType.IPV4, value="8.8.8.8", original="8.8.8.8")
-    entry = await _shodan_query(definition, "k", ip)
+    with respx.mock:
+        reverse_route = respx.get("https://api.shodan.io/dns/reverse").mock(
+            return_value=httpx.Response(200, json={"8.8.8.8": ["ptr.example.com"]})
+        )
+        entry = await _shodan_query(definition, "k", ip)
+        assert reverse_route.called
+        params = reverse_route.calls[0].request.url.params
+        assert params["ips"] == "8.8.8.8" and params["key"] == "k"
     assert entry.status == "ok"
     assert entry.data == {
         "host": {"ip_str": "8.8.8.8", "ports": [80]},
@@ -528,13 +528,20 @@ async def test_shodan_library_adapter_calls(monkeypatch: pytest.MonkeyPatch) -> 
     }
 
     domain = IoC(type=IoCType.DOMAIN, value="example.com", original="example.com")
-    entry = await _shodan_query(definition, "k", domain)
+    with respx.mock:
+        resolve_route = respx.get("https://api.shodan.io/dns/resolve").mock(
+            return_value=httpx.Response(200, json={"example.com": "93.184.216.34"})
+        )
+        entry = await _shodan_query(definition, "k", domain)
+        assert resolve_route.called
+        params = resolve_route.calls[0].request.url.params
+        assert params["hostnames"] == "example.com" and params["key"] == "k"
     assert entry.status == "ok"
     assert entry.data == {
         "dns": {"subdomains": ["www"], "domain": "example.com"},
         "resolved": "93.184.216.34",
     }
-    assert ("dns.domain", "example.com") in calls and ("resolve", ["example.com"]) in calls
+    assert ("dns.domain_info", "example.com") in calls
 
     entry = await _shodan_query(definition, None, ip)
     assert entry.status == "not_configured"
@@ -569,12 +576,17 @@ async def test_virustotal_library_adapter_calls(monkeypatch: pytest.MonkeyPatch)
             return self._payload
 
     class FakeClient:
-        def __init__(self, key):
+        # vt-py is aiohttp-based: ravn must use the async API on the running loop, never
+        # the sync make_sync() wrappers via asyncio.to_thread (cross-loop connector bug)
+        def __init__(self, key, timeout=300):
             calls.append(("init", key))
 
-        def get_object(self, path, value):
+        async def get_object_async(self, path, value):
             calls.append((path, value))
             return FakeObject({"data": {"attributes": {"last_analysis_stats": {"malicious": 7}}}})
+
+        async def close_async(self):
+            calls.append(("close", ""))
 
     monkeypatch.setattr(vt, "Client", FakeClient)
 
@@ -596,7 +608,7 @@ async def test_virustotal_library_adapter_calls(monkeypatch: pytest.MonkeyPatch)
     assert entry.status == "not_configured"
 
     class FailingClient(FakeClient):
-        def get_object(self, path, value):
+        async def get_object_async(self, path, value):
             raise vt.APIError("NotFoundError: object not found", 404)
 
     monkeypatch.setattr(vt, "Client", FailingClient)
