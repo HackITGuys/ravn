@@ -2,8 +2,12 @@
 # Served by the official `shodan` client library (achillean/shodan-python, the library behind the
 # shodan CLI), hence `library: shodan` — no path template needed. IPs get host + reverse-DNS,
 # domains get DNS records + resolved addresses. Enrichment only — no verdict is extracted.
+# ADR-0029 §5 fallback: shodan 1.31.0 exposes only host() and dns.domain_info(), so the
+# /dns/reverse and /dns/resolve lookups go through plain httpx against base_url (key as `key`).
 name: shodan
 description: "Shodan host and DNS lookup"
+base_url: "https://api.shodan.io"
+auth_query_param: "key"
 library: shodan
 accepts: [ipv4, ipv6, domain]
 key_env: "RAVN_SHODAN_API_KEY"
