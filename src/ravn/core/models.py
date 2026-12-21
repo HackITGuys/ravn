@@ -12,6 +12,9 @@ from pydantic import BaseModel, ConfigDict
 class IoCType(StrEnum):
     IPV4 = "ipv4"
     IPV6 = "ipv6"
+    CIDR = "cidr"
+    """A whole address block, queried as one range (ADR-0030)."""
+
     DOMAIN = "domain"
     URL = "url"
     MD5 = "md5"
@@ -32,6 +35,8 @@ class IoCType(StrEnum):
 
 HASH_TYPES = frozenset({IoCType.MD5, IoCType.SHA1, IoCType.SHA256, IoCType.SHA512})
 IP_TYPES = frozenset({IoCType.IPV4, IoCType.IPV6})
+IP_LIKE_TYPES = IP_TYPES | {IoCType.CIDR}
+"""Types the `ip` lookup answers; a CIDR value is queried as one whole range by default."""
 
 
 class IoC(BaseModel):
@@ -65,6 +70,10 @@ class Request(BaseModel):
 
     lookup: str
     """The lookup function that answers it, e.g. ``ip``."""
+
+    provider: str | None = None
+    """Set on the dedicated per-provider calls (ADR-0030): only this provider is queried and the
+    answer is cached under its own key, so it never mixes with the combined fan-out."""
 
 
 class ProviderEntry(BaseModel):

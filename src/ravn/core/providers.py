@@ -38,6 +38,28 @@ class ProviderError(ValueError):
     """The provider file is not acceptable (bad name, non-https base_url, …)."""
 
 
+class PathOverride(BaseModel):
+    """A per-IoC-type request override inside `path_map` (ADR-0030).
+
+    Lets one provider answer one type differently from the rest — e.g. ipinfo answers single
+    addresses with `GET /{value}/json` but a whole CIDR block with `POST /batch` and the block
+    in a JSON array body.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str | list[str] = Field(min_length=1)
+    """The request path(s) for this IoC type; a list queries each and merges the answers."""
+
+    method: Literal["GET", "POST"] | None = None
+    """Null: inherit the provider's top-level `method`."""
+
+    body_json: dict[str, str] | list[str] | None = None
+    """POST body for this type: a JSON object, or a JSON array when it is a list."""
+
+    body_form: dict[str, str] | None = None
+
+
 class ProviderDef(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -75,13 +97,16 @@ class ProviderDef(BaseModel):
     """GET path appended to base_url; `{ioc_type}` and `{value}` are substituted (quoted).
     Required unless `library` is set."""
 
-    path_map: dict[str, str | list[str]] = Field(default_factory=dict)
-    """Per-IoC-type path templates (key = IoC type, e.g. `ipv4`) overriding path_template.
-    A value may be a list: the provider then queries each path and merges the answers into one
-    entry (e.g. HIBP breachedaccount + pastedaccount for one email)."""
+    path_map: dict[str, str | list[str] | PathOverride] = Field(default_factory=dict)
+    """Per-IoC-type overrides (key = IoC type, e.g. `ipv4`). A string value is a path template
+    overriding path_template; a list queries each path and merges the answers into one entry
+    (e.g. HIBP breachedaccount + pastedaccount for one email); a mapping is a full per-type
+    request override (path, method, body) — e.g. a whole-CIDR endpoint next to per-IP paths
+    (ADR-0030)."""
 
-    body_json: dict[str, str] | None = Field(default=None)
-    """POST body as a JSON object; keys and values are templates ({ioc_type}, {value})."""
+    body_json: dict[str, str] | list[str] | None = Field(default=None)
+    """POST body as a JSON object — or a JSON array when the value is a list (e.g. ipinfo's
+    `/batch` takes `["203.0.113.0/24"]`); entries are templates ({ioc_type}, {value})."""
 
     body_form: dict[str, str] | None = Field(default=None)
     """POST body as urlencoded form fields; keys and values are templates. Exactly one of
@@ -116,9 +141,17 @@ class ProviderDef(BaseModel):
         if self.method == "GET" and (self.body_json or self.body_form):
             raise ValueError("body_json/body_form require method POST")
         valid_types = {t.value for t in IoCType}
-        for ioc_type in self.path_map:
+        for ioc_type, value in self.path_map.items():
             if ioc_type not in valid_types:
                 raise ValueError(f"path_map key {ioc_type!r} is not an IoC type")
+            if isinstance(value, PathOverride):
+                method = value.method or self.method
+                if method == "POST" and bool(value.body_json) == bool(value.body_form):
+                    raise ValueError(
+                        "a POST path override needs exactly one of body_json or body_form"
+                    )
+                if method == "GET" and (value.body_json or value.body_form):
+                    raise ValueError("body_json/body_form require method POST")
         return self
 
     def base(self) -> str:
@@ -127,11 +160,30 @@ class ProviderDef(BaseModel):
             return self.base_url
         return read_secret(self.base_url_env or "") or ""
 
+    def _override_for(self, ioc: IoC) -> PathOverride | None:
+        raw = self.path_map.get(ioc.type.value)
+        return raw if isinstance(raw, PathOverride) else None
+
     def paths_for(self, ioc: IoC) -> list[str]:
         """The request paths for this indicator: path_map wins over path_template; a list value
         means several endpoints are queried and merged into one entry."""
         raw = self.path_map.get(ioc.type.value, self.path_template)
+        if isinstance(raw, PathOverride):
+            raw = raw.path
         return [raw] if isinstance(raw, str) else list(raw)
+
+    def method_for(self, ioc: IoC) -> Literal["GET", "POST"]:
+        """The HTTP method for this indicator: a path override may set its own."""
+        override = self._override_for(ioc)
+        return (override.method if override is not None else None) or self.method
+
+    def _bodies_for(
+        self, ioc: IoC
+    ) -> tuple[dict[str, str] | list[str] | None, dict[str, str] | None]:
+        override = self._override_for(ioc)
+        if override is not None and (override.body_json or override.body_form):
+            return override.body_json, override.body_form
+        return self.body_json, self.body_form
 
     def path_for(self, ioc: IoC) -> str:
         """The first request path for this indicator."""
@@ -140,7 +192,9 @@ class ProviderDef(BaseModel):
     def url_for_path(
         self, path: str, ioc: IoC, key: str | None = None, base: str | None = None
     ) -> str:
-        rendered = path.format(ioc_type=ioc.type.value, value=quote(ioc.value, safe=""))
+        # a CIDR keeps its slash: /v1/cidr/report/203.0.113.0/24, not %2F
+        safe = "/" if ioc.type is IoCType.CIDR else ""
+        rendered = path.format(ioc_type=ioc.type.value, value=quote(ioc.value, safe=safe))
         if not rendered.startswith("/"):
             rendered = "/" + rendered
         url = (base if base is not None else self.base()).rstrip("/") + rendered
@@ -154,18 +208,29 @@ class ProviderDef(BaseModel):
 
     def body_for(self, ioc: IoC) -> tuple[bytes, str] | None:
         """The POST body and its content type, templated with {ioc_type}/{value}."""
-        fields = self.body_json or self.body_form
-        if fields is None:
-            return None
-        rendered = {
-            key.format(ioc_type=ioc.type.value, value=ioc.value): value.format(
-                ioc_type=ioc.type.value, value=ioc.value
-            )
-            for key, value in fields.items()
-        }
-        if self.body_json:
+        body_json, body_form = self._bodies_for(ioc)
+        if body_json is not None:
+            if isinstance(body_json, list):  # a JSON array body, e.g. ipinfo /batch
+                rendered_list = [
+                    item.format(ioc_type=ioc.type.value, value=ioc.value) for item in body_json
+                ]
+                return json.dumps(rendered_list).encode(), "application/json"
+            rendered = {
+                key.format(ioc_type=ioc.type.value, value=ioc.value): value.format(
+                    ioc_type=ioc.type.value, value=ioc.value
+                )
+                for key, value in body_json.items()
+            }
             return json.dumps(rendered).encode(), "application/json"
-        return urlencode(rendered).encode(), "application/x-www-form-urlencoded"
+        if body_form is not None:
+            rendered = {
+                key.format(ioc_type=ioc.type.value, value=ioc.value): value.format(
+                    ioc_type=ioc.type.value, value=ioc.value
+                )
+                for key, value in body_form.items()
+            }
+            return urlencode(rendered).encode(), "application/x-www-form-urlencoded"
+        return None
 
 
 class ProviderSet:
@@ -217,18 +282,32 @@ def validate_providers(providers: ProviderSet) -> list[str]:
     for definition in providers:
         if definition.library:
             continue  # library-backed providers (ADR-0029) need no path template
-        if definition.method == "GET":
-            raw_paths = [definition.path_template]
-            for value in definition.path_map.values():
-                raw_paths.extend(value if isinstance(value, list) else [value])
-            for path in raw_paths:
+        # (method, path, body) per request shape: the top-level one plus one per path_map entry
+        shapes: list[tuple[str, str, dict[str, str] | list[str]]] = [
+            (
+                definition.method,
+                definition.path_template,
+                definition.body_json or definition.body_form or {},
+            )
+        ]
+        for value in definition.path_map.values():
+            if isinstance(value, PathOverride):
+                paths = value.path if isinstance(value.path, list) else [value.path]
+                method = value.method or definition.method
+                body = value.body_json or value.body_form or {}
+            else:
+                paths = value if isinstance(value, list) else [value]
+                method = definition.method
+                body = definition.body_json or definition.body_form or {}
+            shapes.extend((method, path, body) for path in paths)
+        for verb, path, body in shapes:
+            if verb == "GET":
                 if "{value}" not in path:
                     problems.append(f"{definition.name}: every path must contain {{value}}")
-                    break
-        else:
-            fields = definition.body_json or definition.body_form or {}
-            if not any("{value}" in v for v in fields.values()):
-                problems.append(f"{definition.name}: a POST body field must contain {{value}}")
+            else:
+                items = body if isinstance(body, list) else list(body.values())
+                if not any("{value}" in str(item) for item in items):
+                    problems.append(f"{definition.name}: a POST body field must contain {{value}}")
     return problems
 
 
@@ -292,7 +371,8 @@ class ProviderClient:
             )
         if urlsplit(base).scheme != "https":
             return self._entry(definition, ioc, "error", "base_url must be https://")
-        body = definition.body_for(ioc) if definition.method == "POST" else None
+        method = definition.method_for(ioc)
+        body = definition.body_for(ioc) if method == "POST" else None
         if body is not None:
             content, content_type = body
             headers["Content-Type"] = content_type
@@ -306,6 +386,10 @@ class ProviderClient:
                 if body is not None:
                     response = await self._http.post(
                         url, headers=headers, content=content, timeout=definition.timeout_seconds
+                    )
+                elif method == "POST":
+                    response = await self._http.post(
+                        url, headers=headers, timeout=definition.timeout_seconds
                     )
                 else:
                     response = await self._http.get(

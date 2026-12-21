@@ -19,6 +19,11 @@ owner issues bot bearer tokens (`ravn_bt_…`) and unique webhook URLs from
 `GET /v1/bot/jwks`). Bots query through `/bot/lookup/{function}`, the per-type shortcuts
 `/bot/ip` `/bot/domain` `/bot/url` `/bot/hash` `/bot/vulnerability`, `/bot/tasks`, or a webhook
 capability URL `/bot/hook/<id>.<sig>`; signed bot tokens also work on `/v1` and `/mcp`.
+
+Per-provider calls (ADR-0030): `POST /v1/provider/{provider}/lookup/{function}` and
+`/bot/provider/{provider}/lookup/{function}` run one provider only (`GET /v1/providers`
+lists them), and a CIDR block given to a function that accepts `cidr` is queried as one
+whole range by default — `"explode": true` expands it into individual addresses.
 """
 
 # No `from __future__ import annotations` here: FastAPI must resolve the closure-local
@@ -73,6 +78,11 @@ JobFilter = Literal["open", "all", "queued", "running", "finished", "failed"]
 class LookupInput(BaseModel):
     value: str = Field(min_length=1, max_length=2048)
     """One indicator; `/lookup/ip` also takes a CIDR block or an `a-b` range."""
+
+    explode: bool = False
+    """For a CIDR block on a function that accepts `cidr` (ADR-0030): false (default) queries
+    the whole range in one call; true expands it into individual addresses (capped at
+    RAVN_CIDR_MAX_ADDRESSES). Ignored for other values and functions."""
 
     callback_url: str | None = Field(default=None, max_length=2048)
     """https URL Ravn POSTs the signed answer to when the call is done (ADR-0022)."""
@@ -165,6 +175,12 @@ class HookInput(BaseModel):
     lookup: str = Field(min_length=1, max_length=32)
     """The lookup function that answers, e.g. ``ip``."""
 
+    provider: str | None = Field(default=None, max_length=32)
+    """Optional (ADR-0030): only this provider answers, e.g. ``shodan``."""
+
+    explode: bool = False
+    """For a CIDR block on a function that accepts `cidr`: true expands it into addresses."""
+
     value: str = Field(min_length=1, max_length=2048)
     callback_url: str | None = Field(default=None, max_length=2048)
 
@@ -188,6 +204,12 @@ class EventPage(BaseModel):
 
 
 class FunctionInfo(BaseModel):
+    name: str
+    description: str
+    accepts: list[str]
+
+
+class ProviderInfo(BaseModel):
     name: str
     description: str
     accepts: list[str]
@@ -278,8 +300,8 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
 
     BotAuth = Depends(bot_authenticated)
 
-    def build_request(function: str) -> RavnRequest:
-        return RavnRequest(lookup=function)
+    def build_request(function: str, provider: str | None = None) -> RavnRequest:
+        return RavnRequest(lookup=function, provider=provider)
 
     def _refusal(exc: LookupRefusedError) -> HTTPException:
         return HTTPException(status.HTTP_403_FORBIDDEN, exc.message.format(**exc.params))
@@ -294,6 +316,16 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
         if definition is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "no such lookup function")
         return definition
+
+    def provider_infos() -> list[ProviderInfo]:
+        return [
+            ProviderInfo(
+                name=definition.name,
+                description=definition.description,
+                accepts=[a.value for a in definition.accepts],
+            )
+            for definition in services.providers
+        ]
 
     def register_callback(callback_url: str | None, call_id: str) -> str | None:
         """Convert a callback registration into its shared secret (returned once)."""
@@ -374,13 +406,23 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
             accepts=[a.value for a in definition.accepts],
         )
 
-    async def run_lookup_answer(function: str, body: LookupInput) -> LookupResponse:
-        """Run one lookup function and build its answer; shared by `/v1/lookup/*` and `/bot/*`."""
+    async def run_lookup_answer(
+        function: str, body: LookupInput, *, provider: str | None = None
+    ) -> LookupResponse:
+        """Run one lookup function and build its answer; shared by `/v1/lookup/*`, `/bot/*`
+        and the per-provider calls (ADR-0030). With `provider`, only that provider answers."""
         definition = definition_or_404(function)
-        request = build_request(definition.name)
+        if provider is not None and services.providers.get(provider) is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "no such provider")
+        request = build_request(definition.name, provider)
         try:
-            targets = engine.targets(definition, body.value)
-            results = await engine.run_targets(request, targets)
+            if provider is None:
+                targets = engine.targets(definition, body.value, explode=body.explode)
+                results = await engine.run_targets(request, targets)
+            else:
+                results = await engine.run_provider(
+                    request, provider, body.value, explode=body.explode
+                )
         except LookupRefusedError as exc:
             raise _refusal(exc) from exc
         except IoCError as exc:
@@ -398,6 +440,21 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
         When `callback_url` is set, the same answer is also POSTed there, signed with the
         returned `callback_secret` (ADR-0022)."""
         return await run_lookup_answer(function, body)
+
+    @app.get("/v1/providers", dependencies=[Auth])
+    async def list_providers() -> list[ProviderInfo]:
+        """Every loaded provider with the IoC types it answers (ADR-0028/0030); the
+        per-provider calls are `POST /v1/provider/{provider}/lookup/{function}`."""
+        return provider_infos()
+
+    @app.post("/v1/provider/{provider}/lookup/{function}", dependencies=[Auth])
+    async def run_provider_lookup(
+        provider: str, function: str, body: LookupInput
+    ) -> LookupResponse:
+        """One provider answers one question (ADR-0030): e.g. only Shodan for an IP or a whole
+        CIDR range, without running every provider the function fans out to. The answer is
+        cached under the provider's own scope and the response carries `provider`."""
+        return await run_lookup_answer(function, body, provider=provider)
 
     @app.get("/v1/results/{result_id}", dependencies=[Auth])
     async def get_result(result_id: str) -> LookupResult:
@@ -643,6 +700,19 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
         """One question about one indicator for a bot, answered synchronously (ADR-0025/0026)."""
         return await run_lookup_answer(function, body)
 
+    @app.get("/bot/providers", dependencies=[BotAuth])
+    async def bot_list_providers() -> list[ProviderInfo]:
+        """Every loaded provider with the IoC types it answers, for bots (ADR-0030)."""
+        return provider_infos()
+
+    @app.post("/bot/provider/{provider}/lookup/{function}", dependencies=[BotAuth])
+    async def bot_provider_lookup(
+        provider: str, function: str, body: LookupInput
+    ) -> LookupResponse:
+        """The per-provider call for bots (ADR-0030): `/bot/provider/shodan/lookup/ip` runs
+        only Shodan, `/bot/provider/ipinfo/lookup/ip` only ipinfo, and so on."""
+        return await run_lookup_answer(function, body, provider=provider)
+
     @app.post("/bot/tasks", dependencies=[BotAuth], status_code=status.HTTP_202_ACCEPTED)
     async def bot_start_task(body: TaskInput, response: Response) -> TaskAccepted | Job:
         """The bulk entry point for bots. With `callback_url`: 202 straight away, signed pieces
@@ -673,7 +743,9 @@ def create_app(services: Services, *, readiness: Callable[[], bool] | None = Non
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid webhook")
         log.notice("bot webhook used", extra={"id": wh_id})
         return await run_lookup_answer(
-            body.lookup, LookupInput(value=body.value, callback_url=body.callback_url)
+            body.lookup,
+            LookupInput(value=body.value, callback_url=body.callback_url, explode=body.explode),
+            provider=body.provider,
         )
 
     @app.get("/bot/results/{result_id}", dependencies=[BotAuth])

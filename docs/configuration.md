@@ -179,7 +179,7 @@ Each function is one YAML file. Built-in functions live in `lookups/` in the ima
 ```yaml
 name: ip                       # 1-32 chars, lowercase, a-z 0-9 - _
 description: "Recognise an IP address, a CIDR block or a range"   # max 100 characters
-accepts: [ipv4, ipv6]          # IoC types from architecture.md §4
+accepts: [ipv4, ipv6, cidr]    # IoC types from architecture.md §4
 ```
 
 | Key | Required | Meaning |
@@ -190,7 +190,7 @@ accepts: [ipv4, ipv6]          # IoC types from architecture.md §4
 
 | `description` | yes | English text, returned unchanged (max 100 characters) |
 
-| `accepts` | yes | One or more IoC types from [architecture.md §4](architecture.md#4-data-model) |
+| `accepts` | yes | One or more IoC types from [architecture.md §4](architecture.md#4-data-model). `cidr` (a whole block such as `203.0.113.0/24`) is queried as one range by default — ADR-0030 |
 
 `ravn --check` validates every file at startup and in CI. A lookup that loads is an MCP tool
 automatically (ADR-0012), so nothing else needs changing.
@@ -231,11 +231,11 @@ timeout_seconds: 10
 
 | `method` | no | `GET` (default) or `POST` |
 
-| `body_json` | POST only | POST body as a JSON object; keys and values are templates (`{ioc_type}`, `{value}`) |
+| `body_json` | POST only | POST body as a JSON object — or a JSON array when the value is a list (e.g. ipinfo's `/batch` takes `["{value}"]`, ADR-0030); entries are templates (`{ioc_type}`, `{value}`) |
 
 | `body_form` | POST only | POST body as urlencoded form fields; keys and values are templates. Exactly one of `body_json`/`body_form` when `method: POST` |
 
-| `accepts` | yes | IoC types this provider answers |
+| `accepts` | yes | IoC types this provider answers — including `cidr` when the provider has a whole-range endpoint (ADR-0030) |
 
 | `auth_header` | no | Header carrying the key (needs `key_env`) |
 
@@ -247,7 +247,7 @@ timeout_seconds: 10
 
 | `path_template` | yes, unless `library` | Request path; `{ioc_type}` and `{value}` are substituted (URL-encoded) |
 
-| `path_map` | no | Per-IoC-type path templates (key = IoC type) overriding `path_template` — for APIs whose endpoint differs per type (VirusTotal: `/ip_addresses` vs `/domains` vs `/files`). A value may be a **list**: each path is queried and the answers merge into one entry with `data` keyed by path (HIBP: `breachedaccount` + `pastedaccount` for one email) |
+| `path_map` | no | Per-IoC-type overrides (key = IoC type) overriding `path_template` — for APIs whose endpoint differs per type (VirusTotal: `/ip_addresses` vs `/domains` vs `/files`). A string value is a path template; a **list** queries each path and merges the answers into one entry with `data` keyed by path (HIBP: `breachedaccount` + `pastedaccount` for one email); a **mapping** is a full per-type request override `{path, method, body_json, body_form}` — e.g. ipinfo answers IPs with `GET /{value}/json` but a CIDR with `POST /batch` and the block in a JSON array body (ADR-0030). A CIDR `{value}` keeps its `/` literal in the path |
 
 | `verdict_path` | no | Dot path into the JSON response; empty = enrichment only, verdict stays `unknown` |
 
@@ -271,7 +271,10 @@ Spotter CT logs), and the inert `example` template. **MISP, FreshRSS, CIRCL and 
 removed as providers** (TODO lists them as future providers) — feed sources / dropped. c99,
 urlquery, malpedia, vulncheck and DependencyTrack have best-effort endpoint shapes or empty
 keys — verify against the live APIs before relying on their data (a wrong endpoint shows up as
-an `http` status entry, never as a failed lookup).
+an `http` status entry, never as a failed lookup). Whole-CIDR queries (ADR-0030) are wired for
+`shodan` (one `net:` search for the whole block), `criminalip` (`/v1/cidr/report/{cidr}`) and
+`ipinfo` (`POST /batch` with the block in a JSON array); any other provider can opt in with
+`accepts: [cidr]` plus a `path_map.cidr` entry or a library branch.
 
 ## Removed configuration
 

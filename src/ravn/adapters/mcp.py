@@ -1,7 +1,9 @@
-"""MCP over Streamable HTTP: one tool per lookup function (ADR-0012, ADR-0025).
+"""MCP over Streamable HTTP: one tool per lookup function, one per provider (ADR-0012/0025/0030).
 
 The tools come from the loaded lookup set, so a function an operator adds to
-`RAVN_LOOKUPS_DIR` is a tool on the next start, with the name `lookup_<function>`. A call runs
+`RAVN_LOOKUPS_DIR` is a tool on the next start, with the name `lookup_<function>`; for
+every provider that can answer a function there is also a dedicated per-provider tool
+`provider_<provider>_<function>` (ADR-0030). A call runs
 the same engine as `POST /v1/lookup/{function}` and returns the same response envelope. Since
 ADR-0022 there are no in-process sources to stream, so the tool answers when the lookup is
 done; enrichment is delivered to the call's callback by a bot.
@@ -38,8 +40,10 @@ from ravn import __version__
 from ravn.core.engine import LookupRefusedError
 from ravn.core.ioc import IoCError
 from ravn.core.lookups import LookupDef
+from ravn.core.models import IP_LIKE_TYPES
 from ravn.core.models import Request as RavnRequest
 from ravn.core.output import response_of
+from ravn.core.providers import ProviderDef
 from ravn.services import Services
 
 MCP_PATH = "/mcp"
@@ -53,6 +57,17 @@ Indicator = Annotated[
             "The indicator to look up: an address, a CIDR block or an address range, a domain, "
             "a URL, a file hash or a CVE. See the tool description for the types it accepts."
         ),
+    ),
+]
+
+Explode = Annotated[
+    bool,
+    Field(
+        description=(
+            "For a CIDR block on a range-accepting tool: false (default) queries the whole "
+            "range in one call; true expands it into individual addresses (capped by "
+            "RAVN_CIDR_MAX_ADDRESSES)."
+        )
     ),
 ]
 
@@ -74,30 +89,73 @@ def build_mcp(services: Services) -> MCPServer:
         ),
     )
 
-    async def ask(definition: LookupDef, value: str) -> dict[str, Any]:
+    async def ask(
+        definition: LookupDef,
+        value: str,
+        *,
+        explode: bool = False,
+        provider: str | None = None,
+    ) -> dict[str, Any]:
         try:
-            request = RavnRequest(lookup=definition.name)
-            targets = engine.targets(definition, value)
-            results = await engine.run_targets(request, targets)
+            request = RavnRequest(lookup=definition.name, provider=provider)
+            if provider is None:
+                targets = engine.targets(definition, value, explode=explode)
+                results = await engine.run_targets(request, targets)
+            else:
+                results = await engine.run_provider(request, provider, value, explode=explode)
         except (LookupRefusedError, IoCError, ValueError) as exc:
             raise ToolError(_caller_message(exc)) from exc
         return response_of(results).model_dump(mode="json")
 
     def register(definition: LookupDef) -> None:
-        async def tool(
-            value: Indicator,
-        ) -> dict[str, Any]:
-            return await ask(definition, value)
+        async def tool(value: Indicator, explode: Explode = False) -> dict[str, Any]:
+            return await ask(definition, value, explode=explode)
+
+        takes_ranges = bool(set(definition.accepts) & IP_LIKE_TYPES)
 
         accepts = ", ".join(item.value for item in definition.accepts)
+        note = (
+            " A CIDR block is queried as one whole range unless explode=true."
+            if takes_ranges
+            else ""
+        )
         server.add_tool(
             tool,
             name=f"lookup_{definition.name}",
-            description=f"{definition.description.rstrip('.')}. Accepts: {accepts}.",
+            description=f"{definition.description.rstrip('.')}. Accepts: {accepts}.{note}",
+        )
+
+    def register_provider(provider: ProviderDef, definition: LookupDef) -> None:
+        """One MCP tool per (provider, function) pair the provider can answer (ADR-0030)."""
+
+        async def tool(value: Indicator, explode: Explode = False) -> dict[str, Any]:
+            return await ask(definition, value, explode=explode, provider=provider.name)
+
+        shared = sorted(set(provider.accepts) & set(definition.accepts), key=lambda t: t.value)
+        accepts = ", ".join(t.value for t in shared)
+        takes_ranges = bool(set(definition.accepts) & IP_LIKE_TYPES)
+        note = (
+            " A CIDR block is queried as one whole range unless explode=true."
+            if takes_ranges
+            else ""
+        )
+        server.add_tool(
+            tool,
+            name=f"provider_{provider.name}_{definition.name}",
+            description=(
+                f"Run only {provider.name} ({provider.description.rstrip('.')}) for one "
+                f"{definition.name} indicator. Accepts: {accepts}.{note}"
+            ),
         )
 
     for definition in services.lookups.lookups.values():
         register(definition)
+
+    # the dedicated per-provider tools (ADR-0030): provider_<provider>_<function>
+    for provider in services.providers:
+        for definition in services.lookups.lookups.values():
+            if set(provider.accepts) & set(definition.accepts):
+                register_provider(provider, definition)
     return server
 
 

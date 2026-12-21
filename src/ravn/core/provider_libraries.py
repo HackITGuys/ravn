@@ -67,9 +67,10 @@ async def _shodan_query(definition: Any, key: str | None, ioc: IoC) -> ProviderE
     """Shodan via the official `shodan` client (achillean/shodan-python, ADR-0029).
 
     IPs get a host lookup plus reverse DNS; domains get their DNS record set plus the
-    resolved addresses — the OSINT surface beyond the plain host endpoint. Enrichment only:
-    no verdict is extracted (the REST provider behaved the same). The library answers
-    `host` and `dns.domain_info`; the `/dns/reverse` and `/dns/resolve` calls go through
+    resolved addresses; a CIDR block gets one whole-range `net:` search — the entire block
+    in a single query, at query-credit cost (ADR-0030). Enrichment only: no verdict is
+    extracted (the REST provider behaved the same). The library answers `host`,
+    `dns.domain_info` and `search`; the `/dns/reverse` and `/dns/resolve` calls go through
     `_shodan_rest` (ADR-0029 §5 fallback, noted in providers/shodan.yaml).
     """
     if definition.key_env and key is None:
@@ -80,7 +81,9 @@ async def _shodan_query(definition: Any, key: str | None, ioc: IoC) -> ProviderE
     api = shodan.Shodan(key)
 
     try:
-        if ioc.type in (IoCType.IPV4, IoCType.IPV6):
+        if ioc.type is IoCType.CIDR:
+            data = await asyncio.to_thread(api.search, f"net:{ioc.value}")
+        elif ioc.type in (IoCType.IPV4, IoCType.IPV6):
             host = await asyncio.to_thread(api.host, ioc.value)
             reverse = await _shodan_rest(definition, key, ioc, "/dns/reverse", "ips")
             data = {"host": host, "reverse_dns": reverse.get(ioc.value, [])}

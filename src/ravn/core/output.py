@@ -32,6 +32,10 @@ class LookupResponse(BaseModel):
     """The envelope every lookup answer uses: metadata plus one summary per indicator."""
 
     lookup: str
+    provider: str | None = None
+    """Set on the dedicated per-provider calls (ADR-0030): only this provider answered.
+    Null on the combined fan-out, where every provider accepting the type answers."""
+
     targets: int
     """How many indicators were looked up: 1, except for an expanded CIDR block or range."""
 
@@ -55,6 +59,7 @@ def response_of(
     first = results[0]
     return LookupResponse(
         lookup=first.lookup,
+        provider=first.request.provider,
         targets=len(results),
         results=[
             ResultSummary(

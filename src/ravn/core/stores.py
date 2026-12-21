@@ -1,8 +1,10 @@
-"""The lookup cache: one cached entry per (function, indicator), keyed by core value.
+"""The lookup cache: one cached entry per (function, provider, indicator), keyed by value.
 
-Only individual lookups are cached (ADR-0025): the answer for one indicator — an IP, a hash,
-a domain name/FQDN, a URL, … — is stored under `"<lookup>|<ioc type>|<normalised value>"`, so a
-recently queried question is answered from the cache instead of running the lookup again.
+Only individual lookups are cached (ADR-0025): the answer for one indicator — an IP, a CIDR
+block, a hash, a domain name/FQDN, a URL, … — is stored under
+`"<lookup>|<provider or *>|<ioc type>|<normalised value>"`, so a recently queried question is
+answered from the cache instead of running the lookup again. The provider scope (ADR-0030)
+keeps a single-provider answer apart from the combined fan-out for the same indicator.
 Whole responses and task documents are deliberately **not** cached, but every cached entry
 carries its `result_id` so a caller can retrieve it later with `get_by_id`.
 """
@@ -16,9 +18,9 @@ from ravn.core.db import Database
 from ravn.core.models import IoC, LookupResult
 
 
-def cache_key(lookup: str, ioc: IoC) -> str:
-    """The cache key of one indicator under one lookup function."""
-    return f"{lookup}|{ioc.type.value}|{ioc.value}"
+def cache_key(lookup: str, ioc: IoC, provider: str | None = None) -> str:
+    """The cache key of one indicator under one lookup function, optionally one provider only."""
+    return f"{lookup}|{provider or '*'}|{ioc.type.value}|{ioc.value}"
 
 
 class LookupCache:
@@ -28,28 +30,27 @@ class LookupCache:
         self._db = db
         self._retention = retention
 
-    async def get(self, lookup: str, ioc: IoC) -> LookupResult | None:
+    async def get(self, lookup: str, ioc: IoC, provider: str | None = None) -> LookupResult | None:
         """The cached answer for this indicator, or None when absent or expired."""
+        key = cache_key(lookup, ioc, provider)
         row = await self._db.fetchone(
             "SELECT payload, created_at FROM lookup_cache WHERE key = ?",
-            (cache_key(lookup, ioc),),
+            (key,),
         )
         if row is None:
             return None
         if self._expired(float(row["created_at"])):
-            await self._db.execute(
-                "DELETE FROM lookup_cache WHERE key = ?", (cache_key(lookup, ioc),)
-            )
+            await self._db.execute("DELETE FROM lookup_cache WHERE key = ?", (key,))
             return None
         return LookupResult.model_validate_json(row["payload"])
 
     async def put(self, result: LookupResult) -> None:
-        """Cache one lookup answer under its (function, indicator) key."""
+        """Cache one lookup answer under its (function, provider scope, indicator) key."""
         await self._db.execute(
             "INSERT OR REPLACE INTO lookup_cache (key, result_id, created_at, payload)"
             " VALUES (?, ?, ?, ?)",
             (
-                cache_key(result.lookup, result.ioc),
+                cache_key(result.lookup, result.ioc, result.request.provider),
                 result.id,
                 time.time(),
                 result.model_dump_json(),

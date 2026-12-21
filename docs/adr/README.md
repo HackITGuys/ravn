@@ -33,6 +33,7 @@ Each significant decision gets a short record covering its context, the decision
 | [0027](0027-pq-signing-keys-mldsa.md) | Post-quantum signing keys: ML-DSA-65 (FIPS 204); ML-KEM/Kyber is a KEM, not a signature scheme | Accepted |
 | [0028](0028-centralised-providers.md) | Centralised providers return: Ravn holds the service keys and performs the queries | Accepted, amended by 0029 (library-backed providers for malpedia/virustotal/shodan) |
 | [0029](0029-provider-libraries-for-complex-apis.md) | Provider implementation strategy: declarative REST by default, official client libraries for complex APIs | Accepted |
+| [0030](0030-per-provider-calls-and-whole-cidr-lookups.md) | Per-provider calls on REST/bot/MCP and whole-CIDR lookups (one range query by default, `explode` to expand) | Accepted |
 
 Template for new ADRs:
 

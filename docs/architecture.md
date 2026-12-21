@@ -75,15 +75,15 @@ tests/                   no network; respx for the callback deliveries
 
 | Object | Meaning |
 |---|---|
-| `IoC` | One indicator: `type` (`ipv4`, `domain`, `url`, `md5`/`sha1`/`sha256`/`sha512`, `email`, `cve`, `kb`, `asn`, `btc`, `attack`, `phone`, …), normalised+refanged `value`, and the `original` text |
-| `Request` | One question: the lookup function name |
+| `IoC` | One indicator: `type` (`ipv4`, `ipv6`, `cidr`, `domain`, `url`, `md5`/`sha1`/`sha256`/`sha512`, `email`, `cve`, `kb`, `asn`, `btc`, `attack`, `phone`, …), normalised+refanged `value`, and the `original` text |
+| `Request` | One question: the lookup function name, plus an optional `provider` scope on the per-provider calls (ADR-0030) |
 | `LookupResult` | One answer: the IoC, the request, the verdict (`unknown` in-process — enrichment is the bots'), timestamps, a UUIDv7 id (the id of its lookup-cache entry) |
 | `Target` | One indicator inside a task, with its own UUIDv4, state and result id |
 | `Job` | One asynchronous task: UUIDv4, state, targets, event log, optional `callback_url` + `callback_secret_hash` |
 | `TaskEvent` | One step of a task, in its event log |
 | `api_tokens` row | One API token: `access_key`, SHA-256 of the token, description, created/revoked/last-used |
 | `bot_credentials` row | One signed bot credential (token or webhook): id, kind, description, start_date, registered_days (NULL = forever), SHA-256 of the credential, revoked/last-used (ADR-0026) |
-| `lookup_cache` row | One cached lookup answer: key `"<function>\|<ioc type>\|<value>"`, created_at, payload (ADR-0025) |
+| `lookup_cache` row | One cached lookup answer: key `"<function>\|<provider or *>\|<ioc type>\|<value>"`, created_at, payload (ADR-0025, provider scope added by ADR-0030) |
 
 Naming rule (ADR-0009, amended by 0022): a **lookup function** is one question
 (`POST /v1/lookup/{name}`); a **task** is an asynchronous job (`POST /v1/tasks`). There is no
@@ -113,10 +113,13 @@ aggregated worst of them.
 
 ### The lookup function
 
-`POST /v1/lookup/{function}` takes `{"value": …, "callback_url": …}`. The value is
-parsed against the function's `accepts` (an `ip` function also expands a CIDR block or `a-b`
-range, capped at `RAVN_CIDR_MAX_ADDRESSES`). One result per distinct target is returned in the
-standard envelope (`ravn.core.output.LookupResponse`): `lookup`, `targets`,
+`POST /v1/lookup/{function}` takes `{"value": …, "callback_url": …, "explode": …}`. The value is
+parsed against the function's `accepts` (an `ip` function also takes a CIDR block or `a-b`
+range; a CIDR block is **one whole-range target** by default — only `cidr`-accepting providers
+are queried, uncapped — and `"explode": true` expands it into addresses, capped at
+`RAVN_CIDR_MAX_ADDRESSES`; ADR-0030). One result per distinct target is returned in the
+standard envelope (`ravn.core.output.LookupResponse`): `lookup`, `provider` (set on the
+per-provider calls `POST /v1/provider/{provider}/lookup/{function}`, ADR-0030), `targets`,
 `results[]` with `id`, `ioc`, `verdict`, timestamps, plus a flat `entries[]` list with one
 `ProviderEntry` per queried provider (`provider`, `status`, `verdict`, timings — the raw
 service response is not echoed), and `callback_secret` when a callback was registered. With a
@@ -125,7 +128,7 @@ out to every configured provider accepting the IoC type (`_query_providers`), ea
 per-function lock, and aggregates the worst verdict.
 
 Since ADR-0025 every answer is first looked up in the **lookup cache**
-(`"<function>|<ioc type>|<normalised value>"`, TTL `RAVN_RESULT_RETENTION`) — a recently asked
+(`"<function>|<provider or *>|<ioc type>|<normalised value>"`, TTL `RAVN_RESULT_RETENTION`) — a recently asked
 question about the same IP, hash, domain/FQDN, URL, … is answered from the cache with the same
 result id. The cache is checked and filled under a **per-function lock**, so lookups of the
 same type are serialized and never run twice concurrently; different functions run in parallel.

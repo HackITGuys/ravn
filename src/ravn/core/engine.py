@@ -23,8 +23,8 @@ from typing import Any
 from ravn.config import Settings
 from ravn.core.ioc import parse_ioc, parse_ip_targets
 from ravn.core.lookups import LookupDef, LookupSet
-from ravn.core.models import IP_TYPES, IoC, LookupResult, ProviderEntry, Request
-from ravn.core.providers import ProviderClient, ProviderSet, aggregate_verdict
+from ravn.core.models import IP_LIKE_TYPES, IoC, LookupResult, ProviderEntry, Request
+from ravn.core.providers import ProviderClient, ProviderDef, ProviderSet, aggregate_verdict
 from ravn.core.stores import LookupCache
 from ravn.logging import get_logger
 from ravn.metrics import LOOKUP_CACHE, LOOKUP_DURATION, LOOKUP_RUNS, PROVIDER_RUNS, REFUSALS
@@ -67,13 +67,14 @@ class Engine:
             raise self._refuse("Unknown lookup function.", "unknown")
         return definition
 
-    def targets(self, definition: LookupDef, raw_value: str) -> list[IoC]:
-        """One indicator, or every address of a CIDR block or range (FR-IOC-06).
+    def targets(self, definition: LookupDef, raw_value: str, *, explode: bool = False) -> list[IoC]:
+        """One indicator, a whole CIDR block, or every address of an exploded block/range.
 
-        Raises `IoCError` when the value is unusable or expands past the configured cap.
+        A CIDR block is one whole-range target unless `explode=True` (ADR-0030); only an
+        expansion past the configured cap raises `IoCError`.
         """
-        if set(definition.accepts) & IP_TYPES:
-            return parse_ip_targets(raw_value, self.settings.cidr_max_addresses)
+        if set(definition.accepts) & IP_LIKE_TYPES:
+            return parse_ip_targets(raw_value, self.settings.cidr_max_addresses, explode=explode)
         return [parse_ioc(raw_value, definition.accepts)]
 
     async def run(self, request: Request, raw_value: str) -> LookupResult:
@@ -81,7 +82,40 @@ class Engine:
         ioc = parse_ioc(raw_value, definition.accepts)
         return await self.execute(definition, ioc, request)
 
-    async def run_targets(self, request: Request, targets: Sequence[IoC]) -> list[LookupResult]:
+    async def run_provider(
+        self, request: Request, provider_name: str, raw_value: str, *, explode: bool = False
+    ) -> list[LookupResult]:
+        """The dedicated per-provider call (ADR-0030): only this provider answers the question.
+
+        The answer is cached under the provider's own scope, never mixed with the combined
+        fan-out. Raises `LookupRefusedError` for an unknown provider, or when the provider
+        does not accept the indicator's type.
+        """
+        definition = self.definition(request)
+        provider = self.providers.get(provider_name)
+        if provider is None:
+            raise self._refuse(
+                "Unknown provider: {provider}.", "unknown-provider", provider=provider_name
+            )
+        targets = self.targets(definition, raw_value, explode=explode)
+        for ioc in targets:
+            if ioc.type not in provider.accepts:
+                raise self._refuse(
+                    "Provider {provider} does not answer {kind} values.",
+                    "provider-type-mismatch",
+                    provider=provider.name,
+                    kind=ioc.type.value,
+                )
+        scoped = request.model_copy(update={"provider": provider.name})
+        return await self.run_targets(scoped, targets, providers=[provider])
+
+    async def run_targets(
+        self,
+        request: Request,
+        targets: Sequence[IoC],
+        *,
+        providers: Sequence[ProviderDef] | None = None,
+    ) -> list[LookupResult]:
         """One result per distinct target, e.g. every address in a CIDR block (FR-IOC-06)."""
         definition = self.definition(request)
         results: list[LookupResult] = []
@@ -90,10 +124,17 @@ class Engine:
             if (ioc.type.value, ioc.value) in seen:
                 continue
             seen.add((ioc.type.value, ioc.value))
-            results.append(await self.execute(definition, ioc, request))
+            results.append(await self.execute(definition, ioc, request, providers=providers))
         return results
 
-    async def execute(self, definition: LookupDef, ioc: IoC, request: Request) -> LookupResult:
+    async def execute(
+        self,
+        definition: LookupDef,
+        ioc: IoC,
+        request: Request,
+        *,
+        providers: Sequence[ProviderDef] | None = None,
+    ) -> LookupResult:
         """Answer one indicator: from the cache when present, else run the lookup and cache it.
 
         The per-function lock serializes same-type lookups, so two concurrent calls for the
@@ -101,7 +142,7 @@ class Engine:
         """
         lock = self._locks.setdefault(definition.name, asyncio.Lock())
         async with lock:
-            cached = await self.cache.get(definition.name, ioc)
+            cached = await self.cache.get(definition.name, ioc, request.provider)
             if cached is not None:
                 LOOKUP_CACHE.labels(outcome="hit").inc()
                 log.info(
@@ -116,7 +157,7 @@ class Engine:
                 return cached
             LOOKUP_CACHE.labels(outcome="miss").inc()
             started, clock = utcnow(), time.monotonic()
-            entries = await self._query_providers(ioc)
+            entries = await self._query_providers(ioc, providers)
             result = LookupResult(
                 id=str(uuid.uuid7()),
                 lookup=definition.name,
@@ -142,7 +183,9 @@ class Engine:
             log.info("lookup indicator", extra={"result_id": result.id, "ioc": ioc.value})
             return result
 
-    async def _query_providers(self, ioc: IoC) -> list[ProviderEntry]:
+    async def _query_providers(
+        self, ioc: IoC, providers: Sequence[ProviderDef] | None = None
+    ) -> list[ProviderEntry]:
         """Ask every provider that accepts this indicator type, concurrently. One failing
         provider never fails the lookup: it becomes an entry with a status and an error
         (ADR-0028)."""
@@ -162,7 +205,9 @@ class Engine:
                 )
             return entry
 
-        definitions = self.providers.for_type(ioc.type)
+        definitions = (
+            list(providers) if providers is not None else self.providers.for_type(ioc.type)
+        )
         entries = list(await asyncio.gather(*(query_one(d) for d in definitions)))
         entries.sort(key=lambda e: e.provider)
         return entries
