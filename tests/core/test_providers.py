@@ -87,6 +87,9 @@ def test_builtin_providers_load() -> None:
     assert validate_providers(providers) == []
     ipv4_names = [p.name for p in providers.for_type(IoCType.IPV4)]
     assert ipv4_names == sorted(ipv4_names)  # stable name order
+    # ADR-0030: only the providers wired for whole-range queries answer `cidr`
+    cidr_names = [p.name for p in providers.for_type(IoCType.CIDR)]
+    assert cidr_names == ["criminalip", "ipinfo", "shodan"]
 
 
 def test_provider_base_url_xor_env(tmp_path: Path) -> None:
@@ -231,6 +234,89 @@ def test_url_for_uses_path_map_and_query_param_key() -> None:
     assert url == "https://api.shodan.io/shodan/host/8.8.8.8?key=shodan-key-123"
     # without the key, no query param is appended
     assert qp.url_for(ip) == "https://api.shodan.io/shodan/host/8.8.8.8"
+
+
+def test_path_override_method_body_and_cidr_slash() -> None:
+    """ADR-0030: a path_map mapping overrides path, method and body per IoC type; a CIDR
+    value keeps its slash in the request path."""
+    from ravn.core.providers import ProviderDef
+
+    definition = ProviderDef.model_validate(
+        {
+            "name": "batchprov",
+            "description": "per-type override provider",
+            "base_url": "https://api.example.com",
+            "accepts": ["ipv4", "cidr"],
+            "auth_header": "Authorization",
+            "auth_scheme": "Bearer",
+            "key_env": "RAVN_BATCHPROV_TOKEN",
+            "path_template": "/{value}/json",
+            "path_map": {"cidr": {"path": "/batch", "method": "POST", "body_json": ["{value}"]}},
+        }
+    )
+    ip = IoC(type=IoCType.IPV4, value="8.8.8.8", original="8.8.8.8")
+    cidr = IoC(type=IoCType.CIDR, value="8.8.8.0/24", original="8.8.8.0/24")
+    assert definition.method_for(ip) == "GET"
+    assert definition.paths_for(ip) == ["/{value}/json"]
+    assert definition.body_for(ip) is None
+    assert definition.method_for(cidr) == "POST"
+    assert definition.paths_for(cidr) == ["/batch"]
+    assert definition.body_for(cidr) == (b'["8.8.8.0/24"]', "application/json")
+    assert definition.url_for(ip, key="t") == "https://api.example.com/8.8.8.8/json"
+    # the CIDR slash stays literal in the path (no %2F)...
+    assert definition.url_for_path("/cidr/report/{value}", cidr, key="t") == (
+        "https://api.example.com/cidr/report/8.8.8.0/24"
+    )
+    # ...while other values are still fully quoted
+    url = IoC(type=IoCType.URL, value="https://example.com/a/b", original="https://example.com/a/b")
+    assert "%2F" in definition.url_for_path("/x/{value}", url)
+
+
+def test_path_override_validation() -> None:
+    from ravn.core.providers import ProviderDef
+
+    base = {
+        "description": "x",
+        "base_url": "https://api.example.com",
+        "accepts": ["cidr"],
+        "path_template": "/{value}",
+    }
+    # a POST override needs exactly one body
+    with pytest.raises(ValueError, match="exactly one of body_json or body_form"):
+        ProviderDef.model_validate(
+            {**base, "name": "bad1", "path_map": {"cidr": {"path": "/batch", "method": "POST"}}}
+        )
+    # a GET override must not carry a body
+    with pytest.raises(ValueError, match="require method POST"):
+        ProviderDef.model_validate(
+            {
+                **base,
+                "name": "bad2",
+                "path_map": {"cidr": {"path": "/batch", "method": "GET", "body_json": ["{value}"]}},
+            }
+        )
+
+
+async def test_query_uses_the_per_type_override(prov_services: Services) -> None:
+    """The client sends the override's method and JSON-array body for a CIDR target."""
+    from ravn.core.providers import PathOverride
+
+    definition = prov_services.providers.get("testprov")
+    assert definition is not None
+    definition.accepts.append(IoCType.CIDR)
+    definition.path_map["cidr"] = PathOverride(path="/batch", method="POST", body_json=["{value}"])
+    client = prov_services.provider_client
+    cidr = IoC(type=IoCType.CIDR, value="8.8.8.0/24", original="8.8.8.0/24")
+    with respx.mock:
+        route = respx.post("https://prov.example.com/batch").mock(
+            return_value=httpx.Response(200, json={"verdict": "clean"})
+        )
+        entry = await client.query(definition, "secret-provider-key-123", cidr)
+    assert route.called
+    assert route.calls[0].request.content == b'["8.8.8.0/24"]'
+    assert route.calls[0].request.headers["Content-Type"] == "application/json"
+    assert route.calls[0].request.headers["X-API-Key"] == "secret-provider-key-123"
+    assert entry.status == "ok" and entry.verdict == Verdict.HARMLESS
 
 
 async def test_numeric_verdict_thresholds(prov_services: Services) -> None:
@@ -491,7 +577,7 @@ async def test_shodan_library_adapter_calls(monkeypatch: pytest.MonkeyPatch) -> 
     providers = load_providers([REPO / "providers"])
     definition = providers.get("shodan")
     assert definition is not None and definition.library == "shodan"
-    assert set(definition.accepts) == {IoCType.IPV4, IoCType.IPV6, IoCType.DOMAIN}
+    assert set(definition.accepts) == {IoCType.IPV4, IoCType.IPV6, IoCType.DOMAIN, IoCType.CIDR}
 
     calls: list[tuple[str, object]] = []
 
@@ -553,6 +639,34 @@ async def test_shodan_library_adapter_calls(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(shodan, "Shodan", FailingShodan)
     entry = await _shodan_query(definition, "k", ip)
     assert entry.status == "http"
+
+
+async def test_shodan_library_whole_cidr_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ADR-0030: a CIDR block is one whole-range `net:` search through the shodan library."""
+    import shodan
+
+    from ravn.core.provider_libraries import _shodan_query
+    from ravn.core.providers import load_providers
+
+    definition = load_providers([REPO / "providers"]).get("shodan")
+    assert definition is not None
+
+    calls: list[tuple[str, object]] = []
+
+    class FakeShodan:
+        def __init__(self, key):
+            calls.append(("init", key))
+
+        def search(self, query, **kwargs):
+            calls.append(("search", query))
+            return {"total": 2, "matches": [{"ip_str": "8.8.8.1"}, {"ip_str": "8.8.8.2"}]}
+
+    monkeypatch.setattr(shodan, "Shodan", FakeShodan)
+    cidr = IoC(type=IoCType.CIDR, value="8.8.8.0/30", original="8.8.8.0/30")
+    entry = await _shodan_query(definition, "k", cidr)
+    assert entry.status == "ok"
+    assert ("search", "net:8.8.8.0/30") in calls
+    assert entry.data == {"total": 2, "matches": [{"ip_str": "8.8.8.1"}, {"ip_str": "8.8.8.2"}]}
 
 
 async def test_virustotal_library_adapter_calls(monkeypatch: pytest.MonkeyPatch) -> None:

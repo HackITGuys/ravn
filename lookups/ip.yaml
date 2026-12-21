@@ -1,7 +1,10 @@
 # Endpoint: POST /v1/lookup/ip  {"value": "203.0.113.42"}
-# The value may also be a CIDR block or an a-b range, up to RAVN_CIDR_MAX_ADDRESSES.
+# The value may also be a CIDR block or an a-b range. A CIDR block is queried as ONE whole
+# range by default (providers that accept `cidr`); add "explode": true to expand it into its
+# individual addresses instead (capped at RAVN_CIDR_MAX_ADDRESSES). An a-b range always expands.
 # Schema: docs/configuration.md#lookup-files
 
 name: ip
 description: "Recognise an IP address, a CIDR block or a range"
-accepts: [ipv4, ipv6]
+
+accepts: [ipv4, ipv6, cidr]

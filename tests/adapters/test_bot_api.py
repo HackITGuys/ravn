@@ -191,6 +191,30 @@ def test_bot_shortcuts_cache_and_tasks(
         )
 
 
+def test_bot_per_provider_lookup_and_providers_list(client: TestClient) -> None:
+    """ADR-0030 on the bot surface: /bot/providers lists, /bot/provider/* runs one provider."""
+    headers = {"Authorization": f"Bearer {mint_bot_token(client)['token']}"}
+    assert client.get("/bot/providers").status_code == 401
+    response = client.get("/bot/providers", headers=headers)
+    assert response.status_code == 200
+    assert "shodan" in {p["name"] for p in response.json()}
+    body = client.post(
+        "/bot/provider/ipinfo/lookup/ip", headers=headers, json={"value": "8.8.8.0/24"}
+    ).json()
+    assert body["provider"] == "ipinfo" and body["targets"] == 1
+    assert body["results"][0]["ioc"]["type"] == "cidr"
+    assert [e["provider"] for e in body["entries"]] == ["ipinfo"]
+    assert (
+        client.post("/bot/provider/ipinfo/lookup/ip", json={"value": "8.8.8.8"}).status_code == 401
+    )
+    assert (
+        client.post(
+            "/bot/provider/nope/lookup/ip", headers=headers, json={"value": "8.8.8.8"}
+        ).status_code
+        == 404
+    )
+
+
 def test_webhook_url_answers_and_rejects_bad_urls(client: TestClient) -> None:
     created = client.post(
         "/v1/bot/webhooks", headers=ADMIN, json={"description": "hook-bot", "days": 30}
@@ -202,6 +226,13 @@ def test_webhook_url_answers_and_rejects_bad_urls(client: TestClient) -> None:
     # no bearer header needed: the URL itself is the credential
     ok = client.post(url, json={"lookup": "ip", "value": "8.8.8.8"})
     assert ok.status_code == 200 and ok.json()["results"][0]["ioc"]["value"] == "8.8.8.8"
+    # the webhook can also run one provider only, and a whole CIDR range (ADR-0030)
+    scoped = client.post(url, json={"lookup": "ip", "provider": "shodan", "value": "8.8.8.0/24"})
+    assert scoped.status_code == 200
+    scoped_body = scoped.json()
+    assert scoped_body["provider"] == "shodan" and scoped_body["targets"] == 1
+    assert scoped_body["results"][0]["ioc"]["type"] == "cidr"
+    assert [e["provider"] for e in scoped_body["entries"]] == ["shodan"]
     # tampered signature -> 401 (flip the first char: the last char of a base64url value can
     # carry unused padding bits, so flipping it may decode to the same bytes)
     head, _, sig = url.rpartition(".")

@@ -27,6 +27,8 @@ BECH32_BTC = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"
         ("8.8.8.8", IoCType.IPV4),
         ("2001:4860:4860::8888", IoCType.IPV6),
         ("[2001:4860:4860::8888]", IoCType.IPV6),
+        ("8.8.8.0/24", IoCType.CIDR),
+        ("2606:4700::/32", IoCType.CIDR),
         ("example.com", IoCType.DOMAIN),
         ("xn--bcher-kva.example", IoCType.DOMAIN),
         ("https://example.com/path?q=1", IoCType.URL),
@@ -241,10 +243,23 @@ def test_a_single_address_is_one_target() -> None:
     assert [t.value for t in targets] == ["8.8.8.8"]
 
 
-def test_a_cidr_block_expands_to_its_usable_hosts() -> None:
-    assert [t.value for t in parse_ip_targets("8.8.8.0/30", limit=16)] == ["8.8.8.1", "8.8.8.2"]
-    assert [t.value for t in parse_ip_targets("8.8.8.8/32", limit=16)] == ["8.8.8.8"]
-    assert [t.value for t in parse_ip_targets("2606:4700::/127", limit=16)] == [
+def test_a_cidr_block_is_one_whole_range_target_by_default() -> None:
+    """ADR-0030: a CIDR is queried as one whole range, with no size cap (8.0.0.0/8 included)."""
+    targets = parse_ip_targets("8.8.8.0/30", limit=16)
+    assert [(t.type.value, t.value) for t in targets] == [("cidr", "8.8.8.0/30")]
+    assert [t.value for t in parse_ip_targets("8.8.8.8/32", limit=16)] == ["8.8.8.8/32"]
+    assert [t.value for t in parse_ip_targets("2606:4700::/127", limit=16)] == ["2606:4700::/127"]
+    huge = parse_ip_targets("8.0.0.0/8", limit=16)  # no cap in whole-range mode
+    assert [(t.type.value, t.value) for t in huge] == [("cidr", "8.0.0.0/8")]
+
+
+def test_a_cidr_block_explodes_to_its_usable_hosts_when_asked() -> None:
+    assert [t.value for t in parse_ip_targets("8.8.8.0/30", limit=16, explode=True)] == [
+        "8.8.8.1",
+        "8.8.8.2",
+    ]
+    assert [t.value for t in parse_ip_targets("8.8.8.8/32", limit=16, explode=True)] == ["8.8.8.8"]
+    assert [t.value for t in parse_ip_targets("2606:4700::/127", limit=16, explode=True)] == [
         "2606:4700::",
         "2606:4700::1",
     ]
@@ -263,8 +278,6 @@ def test_a_range_expands_inclusively() -> None:
 @pytest.mark.parametrize(
     "value",
     [
-        "8.8.8.0/24",  # more than the limit
-        "2606:4700::/64",  # vast, and must not be materialised
         "8.8.8.9-8.8.8.1",  # backwards
         "8.8.8.1-2606:4700::1",  # mixed families
         "8.8.8.1-9",  # shorthand is not accepted
@@ -278,6 +291,36 @@ def test_a_range_expands_inclusively() -> None:
 def test_oversized_or_invalid_targets_are_refused(value: str) -> None:
     with pytest.raises(IoCError):
         parse_ip_targets(value, limit=16)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "8.8.8.0/24",  # more than the limit when exploded
+        "2606:4700::/64",  # vast, and must not be materialised when exploded
+        "8.0.0.0/8",  # huge
+    ],
+)
+def test_oversized_explosions_are_refused(value: str) -> None:
+    """ADR-0030: the cap applies to exploded addresses only; whole-range mode has no cap."""
+    with pytest.raises(IoCError):
+        parse_ip_targets(value, limit=16, explode=True)
+
+
+def test_cidr_detection_normalisation_and_public_guard() -> None:
+    assert detect("8.8.8.0/24") is IoCType.CIDR
+    assert parse_ioc("8.8.8.8/24").value == "8.8.8.0/24"  # host bits cleared
+    assert normalise(IoCType.CIDR, "2606:4700:0:0::/32") == "2606:4700::/32"
+    assert normalise(IoCType.CIDR, "8.8.8.0/33") is None  # not a prefix length
+    assert detect("https://example.com/8.8.8.0/24") is IoCType.URL  # URLs are not CIDRs
+    with pytest.raises(IoCError):  # private/reserved ranges are refused, whole or exploded
+        parse_ip_targets("10.0.0.0/8", limit=16)
+    with pytest.raises(IoCError):
+        parse_ip_targets("192.168.0.0/16", limit=16)
+    with pytest.raises(IoCError):
+        parse_ip_targets("fe80::/10", limit=16)
+    with pytest.raises(IoCError):
+        parse_ip_targets("10.0.0.0/30", limit=16, explode=True)
 
 
 # --- edge cases: lengths, refang variants, hash/IP/domain corners, target boundaries -----
@@ -421,21 +464,21 @@ def test_identifier_boundaries(raw: str, expected: str | None) -> None:
 
 def test_cidr_and_range_limits_are_inclusive() -> None:
     """FR-IOC-06: exactly `limit` addresses are fine, one more is a refusal."""
-    assert len(parse_ip_targets("8.8.8.0/29", limit=6)) == 6  # /29 has 6 usable hosts
+    assert len(parse_ip_targets("8.8.8.0/29", limit=6, explode=True)) == 6  # 6 usable hosts
     with pytest.raises(IoCError) as info:
-        parse_ip_targets("8.8.8.0/29", limit=5)
+        parse_ip_targets("8.8.8.0/29", limit=5, explode=True)
     assert info.value.params == {"count": "6", "limit": "5"}
     assert len(parse_ip_targets("8.8.8.1-8.8.8.16", limit=16)) == 16
     with pytest.raises(IoCError) as info:
         parse_ip_targets("8.8.8.1-8.8.8.16", limit=15)
     assert info.value.params == {"count": "16", "limit": "15"}
-    assert len(parse_ip_targets("8.8.8.0/31", limit=2)) == 2  # a point-to-point link
+    assert len(parse_ip_targets("8.8.8.0/31", limit=2, explode=True)) == 2  # point-to-point
 
 
-def test_a_huge_cidr_is_refused_before_it_is_materialised() -> None:
+def test_a_huge_cidr_is_refused_before_it_is_materialised_when_exploded() -> None:
     """FR-IOC-06: the count is checked first, so a /8 answers immediately with the count."""
     with pytest.raises(IoCError) as info:
-        parse_ip_targets("8.0.0.0/8", limit=16)
+        parse_ip_targets("8.0.0.0/8", limit=16, explode=True)
     assert info.value.params["count"] == str(2**24 - 2)  # hosts of a /8, never materialised
 
 

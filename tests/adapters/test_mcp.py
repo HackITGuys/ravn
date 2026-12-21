@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from typing import Any
 
 from ravn.adapters.mcp import MCP_PATH, _BearerAuth, build_mcp
 from ravn.services import Services
 
 
-async def test_one_tool_per_lookup_function(services: Services) -> None:
+async def test_one_tool_per_lookup_function_plus_per_provider(services: Services) -> None:
     server = build_mcp(services)
     tools = await server.list_tools()
     names = {t.name for t in tools}
-    assert names == {
+    assert {
         "lookup_ip",
         "lookup_domain",
         "lookup_url",
@@ -21,7 +23,46 @@ async def test_one_tool_per_lookup_function(services: Services) -> None:
         "lookup_email",
         "lookup_asn",
         "lookup_phone",
-    }
+    } <= names
+    # ADR-0030: one dedicated tool per (provider, function) the provider can answer
+    assert "provider_shodan_ip" in names
+    assert "provider_criminalip_ip" in names
+    assert "provider_ipinfo_ip" in names
+    assert "provider_virustotal_hash" in names
+    assert "provider_abuseipdb_domain" not in names  # abuseipdb answers no domain
+    assert "provider_abuseipdb_ip" in names
+
+
+def _payload(result: object) -> Any:
+    structured = getattr(result, "structured_content", None)
+    if structured is not None:
+        return structured
+    payload = result[1] if isinstance(result, tuple) else result  # type: ignore[index]
+    text = payload if isinstance(payload, str) else str(payload)
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
+
+
+async def test_provider_tool_runs_only_that_provider(services: Services) -> None:
+    server = build_mcp(services)
+    body = _payload(await server.call_tool("provider_shodan_ip", {"value": "8.8.8.8"}))
+    assert isinstance(body, dict)
+    assert body["provider"] == "shodan"
+    assert [e["provider"] for e in body["entries"]] == ["shodan"]
+    assert body["results"][0]["ioc"]["value"] == "8.8.8.8"
+
+
+async def test_lookup_ip_takes_an_explode_argument(services: Services) -> None:
+    server = build_mcp(services)
+    whole = _payload(await server.call_tool("lookup_ip", {"value": "8.8.8.0/30"}))
+    assert isinstance(whole, dict) and whole["targets"] == 1
+    assert whole["results"][0]["ioc"]["type"] == "cidr"
+    exploded = _payload(
+        await server.call_tool("lookup_ip", {"value": "8.8.8.0/30", "explode": True})
+    )
+    assert isinstance(exploded, dict) and exploded["targets"] == 2
 
 
 async def test_tool_runs_the_engine(services: Services) -> None:

@@ -37,8 +37,8 @@ A valid credential can do everything (ADR-0006): run every lookup, start every t
 
 | Surface | Endpoints |
 |---|---|
-| Bot query surface | `GET /bot/lookups`, `POST /bot/lookup/{function}`, shortcuts `POST /bot/ip` `/bot/domain` `/bot/url` `/bot/hash` `/bot/vulnerability`, `POST /bot/tasks`, `POST /bot/hook/<id>.<sig>` |
-| General API (any token) | `POST /v1/lookup/{function}`, `POST /v1/tasks`, … |
+| Bot query surface | `GET /bot/lookups`, `POST /bot/lookup/{function}`, shortcuts `POST /bot/ip` `/bot/domain` `/bot/url` `/bot/hash` `/bot/vulnerability`, `POST /bot/tasks`, `POST /bot/hook/<id>.<sig>`, plus ADR-0030: `GET /bot/providers`, `POST /bot/provider/{provider}/lookup/{function}` |
+| General API (any token) | `POST /v1/lookup/{function}`, `POST /v1/tasks`, `GET /v1/providers`, `POST /v1/provider/{provider}/lookup/{function}`, … |
 
 The `/bot/*` surface runs the same engine, lookup cache and fire-and-forget semantics as `/v1`.
 
@@ -49,6 +49,23 @@ A single question is a **lookup function**:
 ```json
 POST /v1/lookup/ip
 {"value": "8.8.8.8", "callback_url": "https://bot.example.com/ravn/hook"}
+```
+
+A CIDR block is queried as **one whole range** by default (ADR-0030) — only the providers with
+a range endpoint answer it, in a single call each, with no size cap:
+
+```json
+POST /v1/lookup/ip
+{"value": "203.0.113.0/24"}
+```
+
+Add `"explode": true` to expand the block into its individual addresses instead (capped at
+`RAVN_CIDR_MAX_ADDRESSES`). To run **one provider only** — e.g. just Shodan for a range — use
+the per-provider call, on `/v1`, `/bot` or a webhook (`"provider": "shodan"`):
+
+```json
+POST /v1/provider/shodan/lookup/ip
+{"value": "203.0.113.0/24"}
 ```
 
 A larger question is a **task**: a block of text that Ravn maps to the right lookup function per
@@ -137,7 +154,10 @@ own feed ingestion and alerting. Progress while a task runs:
 
 The same lookup functions are MCP tools at `/mcp` (Streamable HTTP, same bearer token), one
 tool per lookup function (`lookup_ip`, `lookup_domain`, …), for AI assistants (ADR-0012,
-ADR-0025). The 2026-07-28 MCP specification standardizes stdio and Streamable HTTP only — there
+ADR-0025) — plus one dedicated tool per provider, `provider_<provider>_<function>`
+(e.g. `provider_shodan_ip`), so an assistant can run a single tool without the whole fan-out
+(ADR-0030). Range-accepting tools (`lookup_ip`, `provider_*_ip`) take an `explode` argument:
+false (default) queries a CIDR as one whole range, true expands it into addresses. The 2026-07-28 MCP specification standardizes stdio and Streamable HTTP only — there
 is no WebSocket transport — so `/mcp` stays on Streamable HTTP and bots use REST, not
 WebSockets. An assistant may send several tool calls simultaneously: each `POST /mcp` is handled
 individually and concurrently, with the same per-function serialization and lookup cache as

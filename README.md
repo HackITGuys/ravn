@@ -27,11 +27,15 @@ the MCP endpoint, deploy the service, and what the CI/CD pipeline does.
 - One HTTP service (port 8080): REST API under `/v1`, bot surface under `/bot`, MCP at `/mcp`,
   health endpoints. Everything but `/healthz`, `/readyz`, `/health` and `/v1/bot/jwks` needs a
   bearer token.
-- Six lookup functions ship (`ip`, `domain`, `url`, `hash`, `vulnerability`, `email`), defined as YAML
-  in `lookups/` — adding one needs no Python. Each lookup is fanned out to the configured
-  **providers** (YAML in `providers/`, keys held centrally by Ravn, ADR-0028) and the answer
-  carries one `entries[]` verdict per provider. Repeat questions are answered from a
-  per-indicator lookup cache; results are not stored by id (ADR-0025).
+- Eight lookup functions ship (`ip`, `domain`, `url`, `hash`, `vulnerability`, `email`, `asn`,
+  `phone`), defined as YAML in `lookups/` — adding one needs no Python. Each lookup is fanned out
+  to the configured **providers** (YAML in `providers/`, keys held centrally by Ravn, ADR-0028)
+  and the answer carries one `entries[]` verdict per provider — or you run **one provider only**
+  via `POST /v1/provider/{provider}/lookup/{function}` (bot: `/bot/provider/…`, MCP:
+  `provider_<provider>_<function>`). A CIDR block given to the `ip` lookup is queried as **one
+  whole range** by default (`"explode": true` expands it into addresses) (ADR-0030). Repeat
+  questions are answered from a per-indicator lookup cache; results are not stored by id
+  (ADR-0025).
 - Fire-and-forget tasks with signed, piece-by-piece callback deliveries (ADR-0022/0025).
 - Managed tokens (`RAVN_ADMIN_SECRET` → `/v1/tokens`) and **signed bot credentials** — ML-DSA-65
   post-quantum bearer tokens and unique webhook URLs, 1–365 days or forever, verified with the
